@@ -1,0 +1,183 @@
+# Azahar VR (the PC VR build): Linux x86-64 and Windows (MSVC) builds of this tree. Not a release:
+# the artifacts are for testing on a PC with SteamVR. Runs on a push to a ci/** branch or by hand
+# only; the Steam Frame's own build (portable.yml) is untouched. Modelled on upstream Azahar's
+# build.yml (its build container and its MSVC set-up).
+name: pcvr
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (e.g. 1.5.2); leave empty for unversioned test artifact
+        default: ''
+  push:
+    branches: ['ci/**']
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    container:
+      image: opensauce04/azahar-build-environment:latest
+      options: -u 1001
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0                # git describe needs the tags
+      - name: Cache the compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: pcvr-linux-${{ github.sha }}
+          restore-keys: pcvr-linux-
+      - name: Build
+        run: |
+          V="${{ github.event.inputs.version }}"
+          if [ -z "$V" ] && [ "$GITHUB_REF_TYPE" = tag ]; then V="${GITHUB_REF_NAME#v}"; fi
+          echo "$V" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || V=""
+          echo "RELEASE_VERSION=$V" >> "$GITHUB_ENV"
+          pc/build-linux.sh build -- \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DAZAHARFRAME_TEST_HOOKS=OFF \
+            ${V:+-DGIT_TAG="$V"}
+      - name: Unit tests (the PC controller schemes; then the VR frontend's)
+        run: |
+          QT_QPA_PLATFORM=offscreen build/bin/Release/tests "[pcvr]"
+          QT_QPA_PLATFORM=offscreen build/bin/Release/tests "[frame_xr]"
+      - name: Pack
+        run: |
+          mkdir -p artifacts/azahar-vr
+          cp build/bin/Release/azahar artifacts/azahar-vr/
+          cp LICENSE.txt artifacts/azahar-vr/
+          mkdir -p artifacts/azahar-vr/art artifacts/azahar-vr/shaders
+          cp steam-frame/art/*.png steam-frame/art/CREDITS.md dist/pcvr/art/NotoSans-* artifacts/azahar-vr/art/
+          cp steam-frame/shaders/*.slang steam-frame/shaders/*.slangp artifacts/azahar-vr/shaders/
+          OUT_NAME="azahar-vr${RELEASE_VERSION:+-$RELEASE_VERSION}-linux-x86_64.tar.gz"
+          tar -C artifacts -czf "artifacts/$OUT_NAME" azahar-vr
+          (cd artifacts && sha256sum "$OUT_NAME" > SHA256SUMS-linux.txt)
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: azahar-vr-linux-x86_64
+          path: |
+            artifacts/azahar-vr*-linux-x86_64.tar.gz
+            artifacts/SHA256SUMS-linux.txt
+
+  windows-msvc:
+    runs-on: windows-2025
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        # First: does the tree build on Windows at all (the OpenXR frontend off). Then with it on,
+        # shipping Khronos's OpenXR loader beside the program.
+        frame_xr: ['OFF', 'ON']
+    defaults:
+      run:
+        shell: bash
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros
+      OPENXR_SDK_VERSION: '1.1.49'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - name: Cache the compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: pcvr-windows-${{ matrix.frame_xr }}-${{ github.sha }}
+          restore-keys: pcvr-windows-${{ matrix.frame_xr }}-
+      - name: Set up MSVC
+        uses: azahar-emu/msvc-dev-cmd@v1
+      - name: Install tools
+        run: choco install ccache ninja wget
+      - name: Install the Vulkan SDK
+        run: |
+          wget https://sdk.lunarg.com/sdk/download/1.4.304.1/windows/VulkanSDK-1.4.304.1-Installer.exe -O D:/a/_temp/vulkan.exe
+          D:/a/_temp/vulkan.exe --accept-licenses --default-answer --confirm-command install
+      # The image's Visual Studio 2026 STL wants clang-cl 22 or newer, and its LLVM is 20: LLVM
+      # 23.1.6 (the version the Windows builds are made with), unpacked, not installed.
+      - name: clang-cl, for the DS and GBA cores
+        if: ${{ matrix.frame_xr == 'ON' }}
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $msi = "$env:RUNNER_TEMP\llvm.msi"
+          Invoke-WebRequest https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.6/LLVM-23.1.6-win64.msi -OutFile $msi
+          if ((Get-FileHash $msi -Algorithm SHA256).Hash -ne '81F7EB520CA698EB2D5CD8BC4B8F24F7ADD9ED66ED40A6F722A6E6F060737C00') { throw 'LLVM: the download does not match its checksum' }
+          $p = Start-Process msiexec -ArgumentList '/a', "`"$msi`"", '/qn', "TARGETDIR=`"$env:RUNNER_TEMP\llvm`"" -Wait -NoNewWindow -PassThru
+          if ($p.ExitCode -ne 0) { throw "LLVM: msiexec exit $($p.ExitCode)" }
+          $cl = Get-ChildItem "$env:RUNNER_TEMP\llvm" -Recurse -Filter clang-cl.exe | Select-Object -First 1
+          if (-not $cl) { throw 'LLVM: no clang-cl.exe' }
+          & $cl.FullName --version
+          "CLANG_CL_EXECUTABLE=$($cl.FullName.Replace('\', '/'))" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Disable line ending translation
+        run: git config --global core.autocrlf input
+      - name: Build
+        run: |
+          V="${{ github.event.inputs.version }}"
+          if [ -z "$V" ] && [ "$GITHUB_REF_TYPE" = tag ]; then V="${GITHUB_REF_NAME#v}"; fi
+          echo "$V" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || V=""
+          echo "RELEASE_VERSION=$V" >> "$GITHUB_ENV"
+          mkdir build && cd build
+          cmake .. -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DENABLE_FRAME_XR=${{ matrix.frame_xr }} \
+            -DENABLE_ALT_CORES=${{ matrix.frame_xr }} \
+            -DAZAHARVR_PC=ON \
+            ${CLANG_CL_EXECUTABLE:+-DCLANG_CL_EXECUTABLE="$CLANG_CL_EXECUTABLE"} \
+            ${V:+-DGIT_TAG="$V"} \
+            -DAZAHARFRAME_SENTRY=OFF \
+            -DAZAHARFRAME_TEST_HOOKS=OFF \
+            -DCITRA_WARNINGS_AS_ERRORS=OFF \
+            -DENABLE_FFMPEG=OFF \
+            -DENABLE_DISCORD_RPC=OFF \
+            -DENABLE_QT_UPDATE_CHECKER=ON \
+            -DENABLE_WEB_SERVICE=OFF
+          ninja
+          ninja bundle
+      - name: Unit tests
+        run: |
+          cd build
+          ctest -VV -C Release || echo "::error ::Test error occurred on Windows build"
+      - name: Unit tests of the DS and GBA cores
+        if: ${{ matrix.frame_xr == 'ON' }}
+        run: build/bin/Release/tests.exe "[frame_cores]"
+      - name: Pack, with the OpenXR loader
+        if: ${{ matrix.frame_xr == 'ON' }}
+        run: |
+          wget "https://github.com/KhronosGroup/OpenXR-SDK-Source/releases/download/release-${OPENXR_SDK_VERSION}/openxr_loader_windows-${OPENXR_SDK_VERSION}.zip" -O D:/a/_temp/openxr.zip
+          mkdir -p D:/a/_temp/openxr && cd D:/a/_temp/openxr && 7z x ../openxr.zip > /dev/null
+          cd "$GITHUB_WORKSPACE"
+          cp "$(find D:/a/_temp/openxr -path '*/x64/bin/*' -name openxr_loader.dll | head -1)" build/bundle/
+          mkdir -p build/bundle/art artifacts
+          cp steam-frame/art/*.png steam-frame/art/CREDITS.md dist/pcvr/art/NotoSans-* build/bundle/art/
+          mkdir -p build/bundle/certs build/bundle/shaders
+          cp dist/pcvr/certs/cacert.pem build/bundle/certs/
+          cp steam-frame/shaders/*.slang steam-frame/shaders/*.slangp build/bundle/shaders/
+          OUT_NAME="azahar-vr${RELEASE_VERSION:+-$RELEASE_VERSION}-windows-x86_64.zip"
+          (cd build/bundle && 7z a -tzip "$GITHUB_WORKSPACE/artifacts/$OUT_NAME" . > /dev/null)
+          (cd "$GITHUB_WORKSPACE/artifacts" && sha256sum "$OUT_NAME" > SHA256SUMS-windows.txt)
+      - name: Upload
+        if: ${{ matrix.frame_xr == 'ON' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: azahar-vr-windows-x86_64
+          path: |
+            artifacts/azahar-vr*-windows-x86_64.zip
+            artifacts/SHA256SUMS-windows.txt

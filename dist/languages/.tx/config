@@ -1,0 +1,9 @@
+[main]
+host = https://www.transifex.com
+
+[o:azahar:p:azahar:r:qt]
+file_filter = <lang>.ts
+source_file = en.ts
+source_lang = en
+type        = QT
+lang_map    = ca@valencia:ca_ES_valencia
