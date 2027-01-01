@@ -1066,7 +1066,7 @@ inline Player FindPlayer(const Reader& m, const KiuTurn::Build& build = KiuTurn:
     }
     static constexpr char kName[] = "CHID_PIT";
     const uint32_t who = others ? OtherPlayer(m) : 0u;
-    const auto* const stands =
+    const auto stands =
         std::find_if(kStands.begin(), kStands.end(), [&](const Stands& s) { return s.who == who; });
     const char* const is = stands != kStands.end() ? stands->name : kName;
     for (uint32_t i = 0;; ++i) { // the NUL too: not "CHID_PIT:<a bullet>"
