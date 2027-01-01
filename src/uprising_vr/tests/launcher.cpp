@@ -77,7 +77,8 @@ bool MakeShortcut(const std::string& file, std::string target) {
 struct TestFolder { // not "Folder": the Windows shell has one of its own
     TestFolder() {
         static int count = 0;
-        dir = (fs::temp_directory_path() /
+        // canonical: Windows may have its short name here (RUNNER~1), a shortcut gives the long one
+        dir = (fs::canonical(fs::temp_directory_path()) /
                fmt::format("uprising-finder-{}-{}", Platform::ProcessId(), count++))
                   .generic_string() +
               "/";
