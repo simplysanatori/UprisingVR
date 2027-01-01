@@ -8,6 +8,7 @@
 #include "common/archives.h"
 #include "common/common_types.h"
 #include "common/logging/log.h"
+#include "core/file_sys/errors.h"
 #include "core/file_sys/ivfc_archive.h"
 
 SERIALIZE_EXPORT_IMPL(FileSys::IVFCFile)
@@ -98,6 +99,10 @@ IVFCFile::IVFCFile(std::shared_ptr<RomFSReader> file,
 ResultVal<std::size_t> IVFCFile::Read(const u64 offset, const std::size_t length,
                                       u8* buffer) const {
     LOG_TRACE(Service_FS, "called offset={}, length={}", offset, length);
+    if (!romfs_file->IsOpen()) { // AzaharVR
+        LOG_ERROR(Service_FS, "The RomFS the save state read from isn't here");
+        return ResultRomfsNotFound;
+    }
     return romfs_file->ReadFile(offset, length, buffer);
 }
 

@@ -13,6 +13,7 @@
 #include "citra_qt/update_checker.h"
 #include "citra_qt/update_version.h"
 #include "common/file_util.h"
+#include "common/frame_app.h"
 #include "common/logging/log.h"
 #include "common/quest_ca_bundle.h"
 #ifdef _WIN32
@@ -69,9 +70,14 @@ std::optional<std::string> UpdateChecker::GetLatestRelease() {
 
 std::optional<std::string> UpdateChecker::GetLatestRelease(Mods::Transfer::Stopper& stopper) {
     constexpr const char* host = "https://api.github.com";
-    constexpr const char* path = "/repos/simplysanatori/AzaharVR/releases/latest";
+    const std::string path =
+        std::string("/repos/") + Common::FrameApp::Get().update_repo + "/releases/latest";
     constexpr std::size_t max_body = 1024 * 1024;
 
+    if (!Common::FrameApp::Get().HasUpdates()) {
+        LOG_INFO(Frontend, "Update check: off, this app has no releases to look at");
+        return std::nullopt;
+    }
     if (stopper.Stopped()) {
         return std::nullopt;
     }
@@ -116,7 +122,7 @@ std::optional<std::string> UpdateChecker::GetLatestRelease(Mods::Transfer::Stopp
             LOG_INFO(Frontend, "Update check: status {}", res->status);
             return std::nullopt;
         }
-        auto tag = TagFromReleaseJson(body);
+        auto tag = TagFromLatestReply(res->status, body);
 #ifdef AZAHARVR_QUEST
         // Only a release with this headset's APK is an update here.
         if (tag && !ReleaseHasFile(body, ApkName(*tag, kApkFlavor))) {

@@ -36,12 +36,14 @@ struct CheatText {
 
 struct CheatFileText {
     std::vector<CheatText> cheats; ///< the valid ones, in file order
-    int skipped = 0;               ///< cheats with a line that is not a code
+    int skipped = 0;               ///< cheats with a wrong code or none
+    int wrong = 0;                 ///< AzaharVR: those of them with a wrong code
 };
 
 /// A cheat file's cheats: "[Name]" starts one, "*citra_enabled" turns it on, other "*" lines are
 /// notes, the rest is code. Code lines before any "[Name]" make one cheat called `fallback_name`
-/// (a plain list of code lines). A cheat with a line that is not a code is skipped (counted).
+/// (a plain list of code lines). A cheat whose code NormalizeCheatCode would refuse is skipped
+/// (counted).
 CheatFileText ParseCheatFile(const std::string& text, const std::string& fallback_name);
 
 /// Of an archive's files (paths inside it), the cheat file to read: "<TITLEID>.txt" for the
@@ -52,6 +54,7 @@ std::string PickCheatFile(const std::vector<std::string>& files, uint64_t title_
 bool IsTitleIdName(const std::string& stem);
 
 /// "3 Cheats Added", "1 Cheat Added", "No New Cheats" (all were there already), for the toast.
-std::string CheatsAddedText(int added);
+/// AzaharVR: with `wrong` ones left out, "3 Cheats Added, 1 Wrong Code".
+std::string CheatsAddedText(int added, int wrong = 0);
 
 } // namespace FrameXr::Menu

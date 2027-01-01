@@ -30,6 +30,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
+#include <utility>
+#include <vector>
 
 namespace VideoCore::KiuHud {
 
@@ -43,7 +46,11 @@ struct Wanted {
     float score_across = 20.0f, score_height = 22.0f;
     float subtitle_height = -18.0f;
     int subtitle_size = 130;
+    float subtitle_across = 0.0f; ///< AzaharVR: g_subtitle_across
 };
+/// AzaharVR: how far to the right of straight ahead the subtitles are, degrees. Set by a program
+/// that has a row for it.
+inline std::atomic<float> g_subtitle_across{0.0f};
 
 /// How the HUD's frame is drawn, in the screen's own coordinates (-1 to 1 over the picture shown):
 /// half sizes, its middle's height, and each top group's offset (where the frame's middle would
@@ -53,6 +60,7 @@ struct Place {
     bool page = false; ///< not the HUD: a page's 2D, whole, over the game's own frame (PagePlace)
     bool cards = false; ///< the hub's: its cards go with its 2D (MayBeCard)
     bool room = false;  ///< the hub's: fixed in the room, not to the head (InRoom)
+    bool words = false; ///< subtitle_* say where the battle's words are (on a page too: WithWords)
     float half_across = 1.0f, half_up = 1.0f;
     float middle_up = 0.0f;
     float bar_across = 0.0f, bar_up = 0.0f;
@@ -60,6 +68,7 @@ struct Place {
     float subtitle_up = 0.0f, subtitle_half_across = 0.0f, subtitle_half_up = 0.0f;
     /// AzaharFrame kiuhs3: the frame the direction marks sit at the edges of (MoveMarks).
     float edge_half_across = 1.0f, edge_half_up = 1.0f, edge_up = 0.0f;
+    float subtitle_across = 0.0f; ///< AzaharVR: to the right
 };
 
 /// Degrees across at HUD Size 100 %, and the height of the frame's middle.
@@ -95,7 +104,7 @@ inline Place PlaceFor(const Wanted& w, float tan_half_x, float tan_half_y, float
         return std::tan(std::clamp(std::clamp(deg, -50.0f, 50.0f) * kDeg - pitch_rad, -1.2f, 1.2f)) /
                tan_half_y;
     };
-    p.on = true;
+    p.on = p.words = true;
     p.half_across = t / tan_half_x;
     p.half_up = t / kFrameAspect / tan_half_y;
     p.middle_up = up_at(kMiddleDeg);
@@ -104,6 +113,7 @@ inline Place PlaceFor(const Wanted& w, float tan_half_x, float tan_half_y, float
     p.subtitle_half_across = st / tan_half_x;
     p.subtitle_half_up = st / kFrameAspect / tan_half_y;
     p.subtitle_up = up_at(w.subtitle_height);
+    p.subtitle_across = across_at(w.subtitle_across);
     const float game = std::tan(0.5f * kGameHighDeg * kDeg);
     p.edge_half_across = std::min(game * kFrameAspect / tan_half_x, 1.0f);
     constexpr float kBarMiddle = 0.5f * (kBarLeft + kBarRight);
@@ -151,6 +161,19 @@ inline Place PagePlace(float factor_across, float factor_up) {
     p.half_across = 1.0f / factor_across;
     p.half_up = 1.0f / factor_up;
     return p;
+}
+
+/// AzaharFrame kiutip: a page, with where the battle's words are (`battle`: PlaceFor's): Midstage Loading's
+/// tip goes there. No camera is there between a chapter's air, land and boss, the
+/// screen is still as wide as the battle's, so the page is the whole view (112 degrees high) and
+/// words at its foot are 44 to 59 degrees down.
+inline Place WithWords(Place page, const Place& battle) {
+    page.words = page.on && battle.on;
+    page.subtitle_up = battle.subtitle_up;
+    page.subtitle_across = battle.subtitle_across;
+    page.subtitle_half_across = battle.subtitle_half_across;
+    page.subtitle_half_up = battle.subtitle_half_up;
+    return page;
 }
 
 /// AzaharFrame kiu1s: a page while the battle's camera is still in (the results as they start): the
@@ -205,6 +228,13 @@ constexpr bool IsSubtitle(const Draw& d) {
            d.format == 0;
 }
 
+/// AzaharVR: a film's picture, one quad over the whole screen (How to Play's and the title's, a
+/// desktop draw log).
+constexpr bool IsFilmPicture(const Draw& d) {
+    return d.top_viewport && !d.depth_test && d.textured && d.vertices == 6 && d.width == 512 &&
+           d.height == 256 && d.format == 1 && !(d.texture >= kVramStart && d.texture < kVramEnd);
+}
+
 /// The same texture drawn as other than one line and its shadow (the results' list): a piece.
 constexpr bool IsText(const Draw& d) {
     return d.top_viewport && !d.depth_test && d.blended && d.textured && d.vertices >= 6 &&
@@ -215,6 +245,11 @@ constexpr bool IsText(const Draw& d) {
 constexpr bool IsTextTarget(float width, float height) {
     return width > height && height > 0.0f;
 }
+
+/// AzaharVR: a line of text is drawn once into its texture and stays there as it was. A draw of it
+/// that is left out while its shader is built (Async Shader Compilation) leaves its letters out of
+/// the whole line, so with this set it waits. Off: as any other draw.
+inline std::atomic<bool> g_text_waits{false};
 
 /// AzaharFrame kiu1s: the battle UI's own 2D batch (frame_xr/kiu_ui.h): every draw of the game's
 /// 2D context names its first quad by its index offset, off one vertex base, so a draw of it is
@@ -240,6 +275,28 @@ constexpr bool IsBattery(const Draw& d) {
     return MayBeHud(d) && d.vertices == 6 && d.width == 256 && d.height == 128 && d.format == 9;
 }
 
+/// AzaharVR: the console's marks in one draw of their own, the battery among them or not: Wi-Fi,
+/// saving, and in the middle no connection (EUR 0x724C78: up to ten quads).
+constexpr bool IsConsole(const Draw& d) {
+    return MayBeHud(d) && d.vertices % 6 == 0 && d.vertices <= 10 * 6 && d.width == 256 &&
+           d.height == 128 && d.format == 9;
+}
+
+/// AzaharVR: the How to Play film's own 2D on the top screen (a draw log, EUR): its picture (RGB8),
+/// the words, the battery, and the lesson's title, one quad of an image. In the middle as the
+/// lesson begins, then in the right upper corner until it ends.
+constexpr bool MayBeFilmTitle(const Draw& d) {
+    return MayBeHud(d) && d.vertices == 6 && d.format != 1 && !IsBattery(d);
+}
+constexpr bool InTitleCorner(float x0, float y1) { // the quad's left and foot, in pixels
+    return x0 >= 200.0f && y1 <= 56.0f;
+}
+/// Where its words are, from where the game's setting for the top screen has them (from 50 to 350
+/// across at most, down to 231): beside the drawing of the console's controls, which the film has
+/// in its lower right corner from 256 on, and 8 higher, as it can have a line of its own at the
+/// foot. A pixel goes to `size` times it and these.
+inline constexpr float kFilmWordsSize = 0.82f, kFilmWordsLeft = -35.0f, kFilmWordsTop = 33.6f;
+
 /// AzaharFrame kiuhud: what a draw of the top screen is, by what is known of the game's 2D.
 enum class As : uint8_t {
     Not,       ///< not the 2D's: as the game draws it (the world, a pass over the whole picture)
@@ -247,8 +304,11 @@ enum class As : uint8_t {
     Piece,     ///< a whole draw of the battle UI's batch: one piece, never apart
     WithScore, ///< whole, with the score (the console's battery)
     Subtitle,
-    Page,      ///< a page's (the results, a menu): the page's frame, every quad alike
-    Card,      ///< a menu's, drawn as a card in its room (the hub's veil and heart bag): as Page
+    Page,    ///< a page's (the results, a menu): the page's frame, every quad alike
+    Card,    ///< a menu's, drawn as a card in its room (the hub's veil and heart bag): as Page
+    Tip,     ///< Midstage Loading's tip, if its place says so too (MoveTip)
+    Reticle, ///< AzaharVR: the hand's reticle, in a picture wider than the game's (g_wide)
+    Marks,   ///< AzaharVR: the direction marks (MayBeMarks), a piece at the picture's edges (g_wide)
 };
 /// `in_batch`: the draw is the battle UI's own (InBatch); `batch_known`: its batch is known at all;
 /// `page`: the 2D on view is a page, not the HUD; `reticle`: the hand's reticle, never the HUD's.
@@ -271,6 +331,22 @@ constexpr As Decide(const Draw& d, bool in_batch, bool batch_known, bool page, b
            : IsBattery(d)              ? As::WithScore
            : IsText(d) || MayBeHud(d) ? As::Guess
                                        : As::Not;
+}
+
+/// AzaharFrame kiutip: what the emulation thread knows of the moment, set each VBlank from the game's
+/// memory (kiu_hooks.cpp) and read at each draw, so no frame of it is drawn by the last one's.
+struct Moment {
+    std::atomic<bool> loading{false}; ///< Midstage Loading is drawn, by the game's own flag
+};
+inline Moment g_moment;
+
+/// Midstage Loading's 2D (a census of the one before the Chapter 2 boss): the tip's bar, one grey
+/// quad with no texture, the whole frame wide, rows 181 to 240; its words, a draw a sheet of the
+/// game's letters (128 x 32, 8 bit), in those rows; the turning orb above. Asked only while it is on.
+constexpr bool MayBeTip(const Draw& d) {
+    const bool bar =
+        d.top_viewport && !d.depth_test && d.blended && !d.textured && d.vertices == 6;
+    return bar || (!IsSubtitle(d) && (IsText(d) || MayBeHud(d)));
 }
 
 struct Vertex {
@@ -501,7 +577,27 @@ inline bool MoveSubtitle(Vertex* v, std::size_t n, const Place& p, float factor_
         const float up = v[i].x / v[i].w - mid_up, across = v[i].y / v[i].w - mid_across;
         const float z = v[i].z / v[i].w;
         v[i] = {2.0f * (p.subtitle_up + p.subtitle_half_up * up) * factor_up,
-                2.0f * p.subtitle_half_across * across * factor_across, 2.0f * z, 2.0f};
+                2.0f * (p.subtitle_half_across * across - p.subtitle_across) * factor_across,
+                2.0f * z, 2.0f};
+    }
+    return n != 0;
+}
+
+/// AzaharFrame kiutip: a draw in the tip's rows (its bar or its words) moved as the subtitles are: the
+/// bar's middle at their height, their size. False (nothing moved): not the tip's.
+inline constexpr float kTipTop = -(181.0f - 120.0f) / 120.0f, kTipMiddle = 0.5f * (kTipTop - 1.0f);
+inline bool MoveTip(Vertex* v, std::size_t n, const Place& p, float factor_across,
+                    float factor_up) {
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!(std::abs(v[i].w - 1.0f) < 1e-4f) || !std::isfinite(v[i].y) ||
+            !(v[i].x < kTipTop + 0.02f) || !(v[i].x > -1.02f)) {
+            return false;
+        }
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        v[i] = {2.0f * (p.subtitle_up + p.subtitle_half_up * (v[i].x - kTipMiddle)) * factor_up,
+                2.0f * (p.subtitle_half_across * v[i].y - p.subtitle_across) * factor_across,
+                2.0f * v[i].z, 2.0f};
     }
     return n != 0;
 }
@@ -591,20 +687,21 @@ inline std::array<VeilVertex, 54> SoftVeil(const Vertex* in, std::size_t n) {
 /// The place in force. One writer (the XR thread, once a frame), read by the emulation thread a
 /// draw; a read across a write mixes two frames' numbers, which are the same or next to it.
 struct Live {
-    std::array<std::atomic<float>, 13> f{};
-    std::atomic<bool> on{false}, page{false}, cards{false}, room{false};
+    std::array<std::atomic<float>, 14> f{};
+    std::atomic<bool> on{false}, page{false}, cards{false}, room{false}, words{false};
 
     void Set(const Place& p) {
-        const float v[13] = {p.half_across, p.half_up,      p.middle_up, p.bar_across,
+        const float v[14] = {p.half_across, p.half_up,      p.middle_up, p.bar_across,
                             p.bar_up,      p.score_across, p.score_up,  p.subtitle_up,
                              p.subtitle_half_across, p.subtitle_half_up,
-                             p.edge_half_across, p.edge_half_up, p.edge_up};
-        for (int i = 0; i < 13; ++i) {
+                             p.edge_half_across, p.edge_half_up, p.edge_up, p.subtitle_across};
+        for (int i = 0; i < 14; ++i) {
             f[i].store(v[i], std::memory_order_relaxed);
         }
         page.store(p.page, std::memory_order_relaxed);
         cards.store(p.cards, std::memory_order_relaxed);
         room.store(p.room, std::memory_order_relaxed);
+        words.store(p.words, std::memory_order_relaxed);
         on.store(p.on, std::memory_order_release);
     }
     Place Get() const {
@@ -613,17 +710,52 @@ struct Live {
         p.page = page.load(std::memory_order_relaxed);
         p.cards = cards.load(std::memory_order_relaxed);
         p.room = room.load(std::memory_order_relaxed);
-        float* const v[13] = {&p.half_across, &p.half_up,      &p.middle_up, &p.bar_across,
+        p.words = words.load(std::memory_order_relaxed);
+        float* const v[14] = {&p.half_across, &p.half_up,      &p.middle_up, &p.bar_across,
                              &p.bar_up,      &p.score_across, &p.score_up,  &p.subtitle_up,
                              &p.subtitle_half_across, &p.subtitle_half_up,
-                             &p.edge_half_across, &p.edge_half_up, &p.edge_up};
-        for (int i = 0; i < 13; ++i) {
+                             &p.edge_half_across, &p.edge_half_up, &p.edge_up,
+                             &p.subtitle_across};
+        for (int i = 0; i < 14; ++i) {
             *v[i] = f[i].load(std::memory_order_relaxed);
         }
         return p;
     }
 };
 inline Live g_live;
+
+/// AzaharFrame kiutip: test aid (AZAHARFRAME_KIU_WORDS_TRACE=1): where words were drawn on the top screen
+/// since the last VBlank, in the screen's own height (-1 to 1), each eye's picture apart.
+struct WordsTrace {
+    struct Seen {
+        const char* kind = "";
+        uint32_t picture = 0; ///< the colour buffer
+        float low = 0.0f, high = 0.0f, across = 0.0f, alpha = 0.0f;
+    };
+    std::atomic<bool> on{false};
+    std::mutex mutex;
+    std::vector<Seen> seen;
+    void Add(const Seen& s) {
+        const std::scoped_lock lock{mutex};
+        for (Seen& o : seen) {
+            if (o.picture == s.picture && o.kind == s.kind) {
+                o.low = std::min(o.low, s.low);
+                o.high = std::max(o.high, s.high);
+                o.across = std::max(o.across, s.across);
+                o.alpha = std::max(o.alpha, s.alpha);
+                return;
+            }
+        }
+        if (seen.size() < 32) {
+            seen.push_back(s);
+        }
+    }
+    std::vector<Seen> Take() {
+        const std::scoped_lock lock{mutex};
+        return std::exchange(seen, {});
+    }
+};
+inline WordsTrace g_words_trace;
 
 /// AzaharFrame kiu1s: the batch in force (AZAHARFRAME_KIU_HUD_EXACT, on unless 0; the emulation thread sets it
 /// each VBlank and reads it at each draw).
@@ -642,5 +774,26 @@ struct LiveBatch {
     }
 };
 inline LiveBatch g_batch;
+
+/// AzaharVR: the 2D of a picture `factor` times as wide as the game's own, squeezed into its 400 x
+/// 240 and stretched again where it is shown (Common::FrameWay::Picture): `place` puts each 2D
+/// draw, so it comes out unstretched. Only where g_live has no say. Set by the program that has
+/// such pictures (Uprising VR: src/uprising_vr/one_screen/shape/hud_place.h); none: as the game
+/// draws it. `factor` is the emulation thread's, as the draws are.
+using WidePlace = bool (*)(Vertex* v, std::size_t n, As as, float factor); ///< true: moved
+struct Wide {
+    std::atomic<float> factor{1.0f};
+    std::atomic<WidePlace> place{nullptr};
+    std::atomic<bool> always{false}; ///< in a picture as wide as the game's too
+    std::atomic<bool> rules{false};  ///< Together's practice arena: the match's rules along the top
+
+    WidePlace Now() const {
+        return factor.load(std::memory_order_relaxed) != 1.0f ||
+                       always.load(std::memory_order_relaxed)
+                   ? place.load(std::memory_order_relaxed)
+                   : nullptr;
+    }
+};
+inline Wide g_wide;
 
 } // namespace VideoCore::KiuHud

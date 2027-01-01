@@ -3,10 +3,10 @@
 // Refer to the license.txt file included.
 
 // AzaharFrame fixa: a per-game change from the in-game menu sticks (frame_xr/per_game_keys.h).
-// citra_qt.cpp FrameMenuRequest sets the game's value, constructs the game's QtConfig (which reads
-// the game's file back into the settings), puts the menu's values back (KeepMenuKeys) and saves.
-// Here the file is read and written as QtConfig::ReadGlobalSetting and WriteGlobalSetting do for a
-// game's file (the key's "use_global", and its value when the game has its own), with QSettings.
+// citra_qt.cpp FrameMenuRequest sets the game's value and saves through the game's QtConfig, which
+// reads the game's file into the settings first, all but the menu's own (IsMenuKey). Here the file
+// is read and written as QtConfig::ReadGlobalSetting and WriteGlobalSetting do for a game's file
+// (the key's "use_global", and its value when the game has its own), with QSettings.
 
 #include "common/frame_product.h"
 #include <algorithm>
@@ -62,9 +62,23 @@ T FromVariant(const QVariant& v) {
     }
 }
 
+/// QtConfig::Reads::WhileRunning.
+bool g_game_runs = false;
+struct GameRuns {
+    GameRuns() {
+        g_game_runs = true;
+    }
+    ~GameRuns() {
+        g_game_runs = false;
+    }
+};
+
 /// QtConfig::ReadGlobalSetting for a game's file.
 template <typename T, bool R>
 void ReadGame(QSettings& ini, Settings::SwitchableSetting<T, R>& s) {
+    if (g_game_runs && FrameXr::PerGame::IsMenuKey(s.GetLabel())) {
+        return;
+    }
     const QString name = QString::fromStdString(s.GetLabel());
     const bool use_global = ini.value(name + QStringLiteral("/use_global"), true).toBool();
     s.SetGlobal(use_global);
@@ -148,7 +162,8 @@ TEST_CASE("Per-Game: every per-game row's key is kept across the read of the gam
             if (group == Settings::ConsoleGroup::N3DS &&
                 (id == Id::LayerDepth || id == Id::InvertDepth || id == Id::DepthEdges ||
                  id == Id::StereoStyle || id == Id::DominantEye || id == Id::DioramaVolume ||
-                 id == Id::DioramaAutoDepth || id == Id::ColorCorrection ||
+                 id == Id::DioramaAutoDepth || id == Id::DioramaShadows ||
+                 id == Id::ColorCorrection ||
                  id == Id::DioramaShader)) {
                 continue; // a 3DS game has no such row
             }
@@ -204,13 +219,13 @@ TEST_CASE("Per-Game: a value the menu writes sticks after the game's file is rea
         // The menu, Per-Game scope: the game's own value.
         REQUIRE(SetOtherGameValue(s));
         const T wanted = s.GetValue();
-        // FrameMenuRequest: the game's QtConfig reads the file, the keeps put the menu's values
-        // back, and the file is saved.
+        // FrameMenuRequest: the game's QtConfig reads the file around the menu's values, and the
+        // file is saved.
         {
             QSettings ini(path, QSettings::IniFormat);
             ini.beginGroup(QStringLiteral("VR"));
             {
-                FrameXr::PerGame::KeepMenuKeys keep;
+                const GameRuns runs;
                 ReadAll(ini);
             }
             CHECK(!s.UsingGlobal());
@@ -302,7 +317,7 @@ TEST_CASE("Per-Game: a preset's mode 3 registers survive a change made in the me
         QSettings ini(path, QSettings::IniFormat);
         ini.beginGroup(QStringLiteral("VR"));
         {
-            FrameXr::PerGame::KeepMenuKeys keep;
+            const GameRuns runs;
             // QtConfig reads every key of the file, the two registers whatever the list holds.
             ReadAll(ini);
             ReadGame(ini, offset);
@@ -331,23 +346,6 @@ TEST_CASE("Per-Game: a preset's mode 3 registers survive a change made in the me
     CHECK(eye.GetValue() == "87,2");
     offset.SetGlobal(true);
     eye.SetGlobal(true);
-}
-
-TEST_CASE("Per-Game: KeepMenuKeys puts the values back once, at Restore or at the end",
-          "[frame_xr][fixa]") {
-    AllGlobal reset;
-    auto& s = Settings::values.vr_motion_clarity_immersive;
-    s.SetGlobal(false);
-    s.SetValue(true);
-    {
-        FrameXr::PerGame::KeepMenuKeys keep;
-        s.SetGlobal(true);
-        keep.Restore();
-        CHECK(!s.UsingGlobal());
-        CHECK(s.GetValue());
-        s.SetGlobal(true); // after Restore: not put back again
-    }
-    CHECK(s.UsingGlobal());
 }
 
 namespace {
@@ -501,6 +499,13 @@ TEST_CASE("Per-Game: a moved row keeps its key", "[frame_xr][tabmenu]") {
         {Id::MatchBottom, {"vr_motion_clarity_match_bottom"}},
         {Id::ScreenAsPanel, {"vr_screens_in_projection"}},
         {Id::RefreshRate, {"vr_refresh_rate"}},
+        {Id::MetaSuperResolution, {"vr_meta_super_resolution"}},
+        {Id::FrameGen, {"vr_frame_gen"}},
+        {Id::FrameGenFlow, {"vr_frame_gen_flow"}},
+        {Id::EyeTrackedConvergence, {"vr_eye_tracked_convergence"}},
+        {Id::EyeConvergenceSpeed, {"vr_eye_convergence_speed"}},
+        {Id::GazeDimSecondary, {"vr_gaze_dim_secondary"}},
+        {Id::GazeDimAmount, {"vr_gaze_dim_amount"}},
         {Id::FoveatedRendering, {"vr_foveated_rendering"}},
         {Id::FoveationInnerRadius, {"vr_foveation_inner_radius"}},
         {Id::FoveationMiddleRadius, {"vr_foveation_middle_radius"}},
@@ -555,6 +560,9 @@ void WriteGameAsQtConfig(QSettings& ini, const Settings::SwitchableSetting<T, R>
 template <typename T, bool R>
 void ReadGameAny(QSettings& ini, Settings::SwitchableSetting<T, R>& s) {
     if constexpr (std::is_same_v<T, std::string>) {
+        if (g_game_runs && FrameXr::PerGame::IsMenuKey(s.GetLabel())) {
+            return;
+        }
         const QString name = QString::fromStdString(s.GetLabel());
         const bool use_global = ini.value(name + QStringLiteral("/use_global"), true).toBool();
         s.SetGlobal(use_global);
@@ -609,7 +617,7 @@ TEST_CASE("Per-Game: a save during Angel's Aim stores mode 4 and no registers",
             QSettings ini(path, QSettings::IniFormat);
             ini.beginGroup(QStringLiteral("VR"));
             {
-                FrameXr::PerGame::KeepMenuKeys keep;
+                const GameRuns runs;
                 ReadAll(ini);
                 ReadGameAny(ini, reg);
                 ReadGameAny(ini, eye);
@@ -698,10 +706,12 @@ TEST_CASE("Per-Game: the Angel's Aim page's own rows write the settings they alw
         {Id::KiuPowerMenuHeight, {"vr_kiu_power_menu_height"}},
         {Id::KiuPowerMenuOpacity, {"vr_kiu_power_menu_opacity"}},
         {Id::KiuStickClick, {"vr_kiu_stick_click"}},
+        {Id::KiuDodge, {"vr_kiu_dodge"}},
         {Id::Kiu60Fps, {"vr_kiu_60fps"}}, // AzaharFrame kiu60
         {Id::KiuHideOffHand, {"vr_kiu_hide_off_hand"}},
         {Id::KiuTalkPortraits, {"vr_kiu_talk_portraits"}},
         {Id::KiuTalkPortraitsOpacity, {"vr_kiu_talk_portraits_opacity"}},
+        {Id::KiuPortraitsBoth, {"vr_kiu_portraits_both"}},
         {Id::KiuPortraitsLinked, {"vr_kiu_portraits_linked"}},
         {Id::KiuPortraitsAcross, {"vr_kiu_portraits_across"}},
         {Id::KiuPortraitsHeight, {"vr_kiu_portraits_height"}},
@@ -817,6 +827,7 @@ TEST_CASE("Per-Game: Angel's Aim's first-person keys, off by default", "[frame_x
     // AzaharFrame kiu1s: the talk's portraits and their opacity (1.4.0 defaults, cf5c53dc8).
     CHECK(Settings::values.vr_kiu_talk_portraits.GetDefault());
     CHECK(Settings::values.vr_kiu_talk_portraits_opacity.GetDefault() == 50u);
+    CHECK(Settings::values.vr_kiu_portraits_both.GetDefault());
     CHECK_FALSE(Settings::values.vr_kiu_portraits_linked.GetDefault());
     CHECK(Settings::values.vr_kiu_portraits_across.GetDefault() == 12);
     CHECK(Settings::values.vr_kiu_portraits_height.GetDefault() == -25);
@@ -826,6 +837,7 @@ TEST_CASE("Per-Game: Angel's Aim's first-person keys, off by default", "[frame_x
     CHECK(Settings::values.vr_kiu_power_menu_across.GetDefault() == 0);
     CHECK(Settings::values.vr_kiu_power_menu_height.GetDefault() == -5);
     for (const char* key : {"vr_kiu_talk_portraits", "vr_kiu_talk_portraits_opacity",
+                            "vr_kiu_portraits_both",
                             "vr_kiu_portraits_linked", "vr_kiu_portraits_across",
                             "vr_kiu_portraits_height",
                             "vr_kiu_power_menu", "vr_kiu_power_menu_opacity",
@@ -835,6 +847,8 @@ TEST_CASE("Per-Game: Angel's Aim's first-person keys, off by default", "[frame_x
     }
     CHECK(Settings::values.vr_kiu_stick_click.GetDefault() == 0u); // AzaharFrame kiucam
     CHECK(std::find(labels.begin(), labels.end(), "vr_kiu_stick_click") != labels.end());
+    CHECK(Settings::values.vr_kiu_dodge.GetDefault() == 0u); // no button
+    CHECK(std::find(labels.begin(), labels.end(), "vr_kiu_dodge") != labels.end());
     CHECK(Settings::values.vr_wrist_side.GetDefault() == 0u); // Back
     CHECK(Settings::values.vr_kiu_reticle_size.GetDefault() == 30u);
     for (const char* key : {"vr_kiu_bottom_x", "vr_kiu_bottom_y", "vr_kiu_wrist_screen",
@@ -1007,17 +1021,21 @@ TEST_CASE("Per-Game: a stopped game's DS and GBA values go", "[frame_xr][altcore
     CHECK(v.layer_depth.GetValue() == 0u);
 }
 
-TEST_CASE("Per-Game: PokeDaisy 3DS mod keys are kept, mapped, and off by default",
+TEST_CASE("Per-Game: PokeDaisy keys are kept and mapped; the Companion's are the 3DS and DS games'",
           "[frame_xr][pokedaisy3ds]") {
     AllGlobal reset;
     auto& v = Settings::values;
     CHECK_FALSE(v.vr_pd3ds_camera.GetDefault());
     CHECK(v.vr_pd3ds_zoom.GetDefault() == 0u);
-    CHECK(v.vr_pd3ds_companion_location.GetDefault() == 0u);
+    // One Companion for both: on (it only reads the game), as the Side Panel, not in Flat.
+    CHECK(v.vr_pd3ds_companion.GetDefault());
+    CHECK(v.vr_pd3ds_companion_location.GetDefault() == 1u);
+    CHECK_FALSE(v.pd_companion_flat.GetDefault());
 
     std::vector<std::string> labels;
     FrameXr::PerGame::ForEachMenuKey([&](auto& s) { labels.push_back(s.GetLabel()); });
-    for (const char* key : {"vr_pd3ds_camera", "vr_pd3ds_zoom", "vr_pd3ds_companion_location"}) {
+    for (const char* key : {"vr_pd3ds_camera", "vr_pd3ds_zoom", "vr_pd3ds_companion",
+                            "vr_pd3ds_companion_location", "pd_companion_flat"}) {
         INFO(key);
         CHECK(std::find(labels.begin(), labels.end(), key) != labels.end());
     }
@@ -1026,15 +1044,20 @@ TEST_CASE("Per-Game: PokeDaisy 3DS mod keys are kept, mapped, and off by default
     CHECK(FrameXr::PerGame::KeysOf(Id::Pd3dsZoom) == std::vector<std::string>{"vr_pd3ds_zoom"});
     CHECK(FrameXr::PerGame::KeysOf(Id::Pd3dsCompanion) ==
           std::vector<std::string>{"vr_pd3ds_companion"});
+    CHECK(FrameXr::PerGame::KeysOf(Id::PdCompanionFlat) ==
+          std::vector<std::string>{"pd_companion_flat"});
 
     v.vr_pd3ds_camera.SetGlobal(false);
     v.vr_pd3ds_camera.SetValue(true);
     v.vr_pd3ds_zoom.SetGlobal(false);
     v.vr_pd3ds_zoom.SetValue(2u);
     v.vr_pd3ds_companion_location.SetGlobal(false);
-    v.vr_pd3ds_companion_location.SetValue(1u);
+    v.vr_pd3ds_companion_location.SetValue(0u);
+    v.pd_companion_flat.SetGlobal(false);
+    v.pd_companion_flat.SetValue(true);
     Settings::RestoreGlobalState(false);
     CHECK_FALSE(v.vr_pd3ds_camera.GetValue());
     CHECK(v.vr_pd3ds_zoom.GetValue() == 0u);
-    CHECK(v.vr_pd3ds_companion_location.GetValue() == 0u);
+    CHECK(v.vr_pd3ds_companion_location.GetValue() == 1u);
+    CHECK_FALSE(v.pd_companion_flat.GetValue());
 }

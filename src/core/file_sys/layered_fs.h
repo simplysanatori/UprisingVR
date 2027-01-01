@@ -14,6 +14,7 @@
 #include <boost/serialization/shared_ptr.hpp>
 #include <boost/serialization/string.hpp>
 #include "common/common_types.h"
+#include "common/state_paths.h"
 #include "common/swap.h"
 #include "core/file_sys/romfs_reader.h"
 
@@ -60,6 +61,13 @@ public:
     bool CacheReady(std::size_t file_offset, std::size_t length) override {
         return false;
     }
+
+    bool IsOpen() const override { // AzaharVR
+        return romfs->IsOpen();
+    }
+
+    /// AzaharVR: a mod's file is among them (one left out of this run isn't).
+    bool HasMods() const;
 
 private:
     struct File;
@@ -146,7 +154,14 @@ private:
         ar & patch_ext_path;
         ar & load_relocations;
         if (Archive::is_loading::value) {
-            Load();
+            // AzaharVR: our mods (common/state_paths.h), and nothing to read when the RomFS isn't
+            // here
+            const auto roots = Common::StatePaths::OurRoots();
+            patch_path = Common::StatePaths::ModsHere(patch_path, roots);
+            patch_ext_path = Common::StatePaths::ModsHere(patch_ext_path, roots);
+            if (IsOpen()) {
+                Load();
+            }
         }
         // NOTE: Everything else is essentially cached, updated when we call Load
     }

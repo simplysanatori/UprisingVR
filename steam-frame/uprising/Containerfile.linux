@@ -1,0 +1,45 @@
+# The build environment for Uprising VR's Linux PC package (package-linux.sh builds and runs it):
+# Ubuntu 24.04 (glibc 2.39, so the package starts on that and anything newer) and the Qt Company's own
+# Qt 6.10.3, which the package carries. As ../portable/Containerfile, which is the Steam Frame's (arm64).
+FROM docker.io/library/ubuntu:24.04@sha256:78d4744ead1f5b19b04d0df558ab182a5300903900755e515b2ca4d10eb2044d
+
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
+
+# Build tools, and the development files of the libraries the program only loads from the system
+# (the glvnd GL libraries, xkbcommon) or opens at run time (Vulkan, PulseAudio, ALSA, udev, X11, Wayland: SDL2 and the
+# audio code are built with their support but open the libraries when they run).  Nothing here ends up
+# in the package unless stage-bundle.sh copies it, and it only copies what host-libs-linux.allow does not list.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential cmake ninja-build pkg-config python3 python3-venv git ca-certificates curl rsync \
+        patchelf file binutils ccache xz-utils \
+        libgl-dev libglx-dev libopengl-dev libegl-dev libvulkan-dev libxkbcommon-dev \
+        libx11-dev libxext-dev libxcursor-dev libxi-dev libxrandr-dev libxfixes-dev libxinerama-dev libxss-dev \
+        libwayland-dev wayland-protocols libdbus-1-dev libudev-dev libpulse-dev libasound2-dev \
+        libpipewire-0.3-dev libfontconfig1-dev libfreetype-dev libglib2.0-dev \
+        libxcb1-dev libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
+        libxcb-xkb1 libxcb-shape0 libxcb-xinerama0 libxcb-randr0 libxcb-xfixes0 libxcb-sync1 libxcb-shm0 \
+        libxcb-glx0 libxcb-xinput0 libxkbcommon-x11-0 libwayland-cursor0 libwayland-egl1 \
+        libxcb-util1 libxcb-render0 libxcb-present-dev libdrm-dev libgbm-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Qt from the Qt Company's own builds (aqtinstall), the same 6.10 series the program was made and tried with.
+ARG AQT_VERSION=3.3.0
+ARG QT_VERSION=6.10.3
+# The hash of the installed Qt tree (sorted file list with hashes).  Empty: just print it, so it can be
+# copied here.  The build stops if a set value differs.
+ARG QT_TREE_SHA256=
+RUN python3 -m venv /opt/aqt-venv \
+    && /opt/aqt-venv/bin/pip install --no-cache-dir "aqtinstall==${AQT_VERSION}" \
+    && /opt/aqt-venv/bin/aqt install-qt linux desktop "${QT_VERSION}" linux_gcc_64 \
+           -m qtmultimedia qtshadertools --outputdir /opt/qt \
+    && cd /opt/qt && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1 > /opt/qt-tree.sha256 \
+    && echo "Qt tree sha256: $(cat /opt/qt-tree.sha256)" \
+    && if [ -n "${QT_TREE_SHA256}" ] && [ "$(cat /opt/qt-tree.sha256)" != "${QT_TREE_SHA256}" ]; then \
+         echo "the Qt tree does not match QT_TREE_SHA256" >&2; exit 1; fi \
+    && ln -s "/opt/qt/${QT_VERSION}/gcc_64" /opt/qt/prefix \
+    && rm -rf /opt/aqt-venv /root/.cache
+ENV QT_PREFIX=/opt/qt/prefix
+
+# Khronos's OpenXR loader, which the package carries: a PC's distribution may have none, and SteamVR's
+# own folder isn't searched on x86_64.
+RUN apt-get update && apt-get install -y --no-install-recommends libopenxr-loader1 && rm -rf /var/lib/apt/lists/*

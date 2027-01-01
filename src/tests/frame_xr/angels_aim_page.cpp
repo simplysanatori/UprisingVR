@@ -11,6 +11,7 @@
 #include <tuple>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
+#include "common/frame_app.h"
 #include "frame_xr/immersive_names.h"
 #include "frame_xr/menu/angels_aim_tab.h"
 #include "frame_xr/menu/tab_menu.h"
@@ -30,7 +31,7 @@ MenuModel ModelFor(Case c) {
     m.immersive_mode = c == Case::ModeOn ? 4 : 2;
     m.mods.angels_aim.shown = c != Case::OtherGame;
     m.mods.angels_aim.mapped = c == Case::ModeOff || c == Case::ModeOn;
-    m.mods.angels_aim.report_url = kAngelsAimIssuesUrl;
+    m.mods.angels_aim.report_url = AngelsAimIssuesUrl();
     m.gyro_aim = 2; // Direct Aim
     m.recoil = m.weapon_in_hand = m.muzzle_flash = m.projectiles = true;
     m.kiu_bottom_screen = 2; // Wrist
@@ -255,6 +256,13 @@ TEST_CASE("Angel's Aim page: counts, and every row reachable", "[frame_xr][kiuai
                         before.push_back(Id::FoveationMiddleRate);
                         before.push_back(Id::FoveationOuterRate);
                     }
+                    before.push_back(Id::SuperResolution);
+                    if (m.super_resolution > 0) {
+                        before.push_back(Id::SuperResolutionSharpness);
+                    }
+                    if (m.has_meta_super_resolution) {
+                        before.push_back(Id::MetaSuperResolution);
+                    }
                 }
             }
             std::vector<Id> now = PageIds(m);
@@ -271,18 +279,19 @@ TEST_CASE("Angel's Aim page: counts, and every row reachable", "[frame_xr][kiuai
           std::vector<Id>{Id::GyroAim, Id::TriggerLayout, Id::KiuReticleSize, Id::KiuMarkerSize,
                           Id::LaserSight});
     CHECK(AimPageRows(m, AimGroup::Aiming).more ==
-          std::vector<Id>{Id::KeepOnScreen, Id::GripFreesAim, Id::TurnZoneFrom, Id::TurnZone,
-                          Id::TurnSpeed, Id::TurnSpeedVertical, Id::CalibrateAim});
+          std::vector<Id>{Id::KiuDodge, Id::KeepOnScreen, Id::GripFreesAim, Id::TurnZoneFrom,
+                          Id::TurnZone, Id::TurnSpeed, Id::TurnSpeedVertical, Id::CalibrateAim});
     CHECK(AimPageRows(m, AimGroup::View).rows ==
           std::vector<Id>{Id::KiuOverShoulder, Id::KiuSnapTurn, Id::KiuCutscenes,
                           Id::KiuStickClick, Id::Kiu60Fps, Id::FoveatedRendering});
-    CHECK(AimPageRows(m, AimGroup::View).more.empty());
+    CHECK(AimPageRows(m, AimGroup::View).more == std::vector<Id>{Id::SuperResolution});
     {
         MenuModel mf = m;
         mf.foveated_rendering = 2;
         CHECK(AimPageRows(mf, AimGroup::View).more ==
-              std::vector<Id>{Id::FoveationInnerRadius, Id::FoveationMiddleRadius,
-                              Id::FoveationMiddleRate, Id::FoveationOuterRate});
+              std::vector<Id>{Id::SuperResolution, Id::FoveationInnerRadius,
+                              Id::FoveationMiddleRadius, Id::FoveationMiddleRate,
+                              Id::FoveationOuterRate});
     }
     CHECK(AimPageRows(m, AimGroup::Hud).rows ==
           std::vector<Id>{Id::KiuHud, Id::KiuHudSize, Id::KiuHudOpacity, Id::KiuSubtitleSize,
@@ -305,12 +314,15 @@ TEST_CASE("Angel's Aim page: counts, and every row reachable", "[frame_xr][kiuai
                           Id::KiuWristAngle, Id::KiuWristAlong});
     // AzaharVR: Character Portraits shown and Separate by default (the owner's defaults)
     CHECK(AimPageRows(m, AimGroup::BottomScreen).more ==
-          std::vector<Id>{Id::KiuTalkPortraits, Id::KiuTalkPortraitsOpacity, Id::KiuPortraitsLinked,
+          std::vector<Id>{Id::KiuTalkPortraits, Id::KiuTalkPortraitsOpacity, Id::KiuPortraitsBoth,
+                          Id::KiuPortraitsLinked,
                           Id::KiuPortraitsAcross, Id::KiuPortraitsHeight});
     for (const int shown : {0, 1}) {
         MenuModel p = m;
         p.kiu_talk_portraits = shown;
         CHECK(Has(AimPageRows(p, AimGroup::BottomScreen).more, Id::KiuTalkPortraitsOpacity) ==
+              (shown != 0));
+        CHECK(Has(AimPageRows(p, AimGroup::BottomScreen).more, Id::KiuPortraitsBoth) ==
               (shown != 0));
         for (const int hud : {0, 1}) { // Linked is with Subtitle Height: HUD: In View
             for (const int linked : {0, 1}) {
@@ -633,7 +645,7 @@ MenuModel ModelOf(const Copy& copy, int mode) {
     m.mods.angels_aim.shown = true;
     m.mods.angels_aim.mapped = copy.mapped;
     m.mods.angels_aim.recommended = copy.recommended;
-    m.mods.angels_aim.report_url = kAngelsAimIssuesUrl;
+    m.mods.angels_aim.report_url = AngelsAimIssuesUrl();
     m.immersive_mode = mode;
     return m;
 }
@@ -876,7 +888,22 @@ TEST_CASE("Angel's Aim page: the general tabs have none of its rows",
         if (m.gyro_aim == 2) {
             MenuModel cal = m;
             cal.aim_calibrated = cal.aim_calibration_ok = true;
+            const auto start = [&d] {
+                const auto& hits = d.menu.Hits();
+                return std::count_if(hits.begin(), hits.end(), [](const auto& h) {
+                    return h.t.id == Id::CalibrateAim && h.t.index != kLabelIndex;
+                });
+            };
             CHECK(PressedIds(d, cal, AimGroup::Aiming, true).count(Id::CalibrateAimReset) == 1);
+            CHECK(start() == 1);
+            // AzaharVR: grey in Angel's Aim: the row is there and says why, nothing to press.
+            cal.locked[static_cast<std::size_t>(Id::CalibrateAim)] = Lock::InAngelsAim;
+            const auto grey = PressedIds(d, cal, AimGroup::Aiming, true);
+            CHECK(grey.count(Id::CalibrateAim) == 1);
+            CHECK(grey.count(Id::CalibrateAimReset) == 0);
+            CHECK(start() == 0);
+            CHECK(ExplainLock(Lock::InAngelsAim) ==
+                  "Not needed in Angel's Aim, the reticle is already on your weapon's line.");
         }
     }
 }
@@ -1125,6 +1152,27 @@ TEST_CASE("Angel's Aim page: HUD Opacity", "[frame_xr][kiuaim][kiuhs3a]") {
     CHECK_FALSE(Has(AimScopeRows(m), Id::KiuHudOpacity));
 }
 
+TEST_CASE("Angel's Aim page: Dodge", "[frame_xr][kiuaim][kiudodge]") {
+    CHECK(PerGameSetting(Id::KiuDodge));
+    CHECK(LabelFor(Id::KiuDodge) == "Dodge");
+    CHECK(OptionsFor(Id::KiuDodge) == std::vector<std::string>{"Off", "L3", "B"}); // stored order
+    Kit kit{1.0f};
+    CHECK(kit.TextWidth(Type::Tooltip, kKiuDodgeTip) + 28.0f <= 2.0f * kPanelW * 0.7f);
+    CHECK(MenuModel{}.kiu_dodge == 0);
+    CHECK_FALSE(Has(AngelsAimFirstPersonRows(ModelFor(Case::OtherGame)), Id::KiuDodge));
+    CHECK_FALSE(Has(AngelsAimFirstPersonRows(ModelFor(Case::ModeOff)), Id::KiuDodge));
+    const MenuModel m = ModelFor(Case::ModeOn);
+    MenuView v = AimView();
+    REQUIRE(AimPagePress(m, v, static_cast<int>(AimGroup::Aiming)));
+    REQUIRE(AimPagePress(m, v, kAimMoreIndex));
+    Drawn d;
+    d.Draw(m, v);
+    CHECK(d.Drew("Dodge"));
+    CHECK(d.Hit(Id::KiuDodge, 0));
+    CHECK(d.Hit(Id::KiuDodge, 1));
+    CHECK(d.Hit(Id::KiuDodge, 2));
+}
+
 // AzaharFrame kiu60: 60 FPS, under View's More.
 TEST_CASE("Angel's Aim page: 60 FPS", "[frame_xr][kiuaim][kiu60]") {
     CHECK(PerGameSetting(Id::Kiu60Fps));
@@ -1174,4 +1222,75 @@ TEST_CASE("Angel's Aim page: 60 FPS", "[frame_xr][kiuaim][kiu60]") {
     CHECK(d.Drew("Middle Ring Size"));
     CHECK(d.Drew("Middle Ring Resolution"));
     CHECK(d.Drew("Outer Ring Resolution"));
+}
+
+namespace {
+
+/// Another app for the length of a test.
+struct OtherApp {
+    OtherApp() {
+        Common::FrameApp::Identity i;
+        i.name = i.long_name = i.short_name = "Other VR";
+        i.project_url = "";
+        Common::FrameApp::Set(i);
+    }
+    ~OtherApp() {
+        Common::FrameApp::Set({});
+    }
+};
+
+} // namespace
+
+TEST_CASE("The menu's texts take the app's names", "[appnames]") {
+    DeletePackText elsewhere;
+    elsewhere.other_azahar = true;
+    CHECK(LabelFor(Id::AzaharWindow) == "Azahar's Window");
+    CHECK(LabelFor(Id::CheatsWindow) == "Azahar's Window");
+    CHECK(OptionsFor(Id::ControlsPage).at(1) == "Azahar's Window");
+    CHECK(LabelFor(Id::AboutApp) == "About Azahar for Frame");
+    CHECK(ExplainFor(Id::UseAllCpuCores) ==
+          "Lets Azahar use all 8 of the Frame's CPU cores, the fastest one too.");
+    CHECK(ExplainFor(Id::WindowScale) == "The size of text and buttons in Azahar's window.");
+    CHECK(DeletePackBody(elsewhere).starts_with(
+        "It's in another Azahar's folder, and that Azahar uses it too."));
+    CHECK(AngelsAimIssuesUrl() == "https://github.com/simplysanatori/AzaharFrame/issues/new"
+                                  "?title=%5BAngel%27s%20Aim%5D%20&labels=Angel%27s%20Aim");
+    const std::string report = AngelsAimReportUrl("1.4.0", "Europe 1.0", true);
+    CHECK(report.find("&body=Azahar%20for%20Frame%201.4.0%0A") != std::string::npos);
+
+    const OtherApp other;
+    CHECK(LabelFor(Id::AzaharWindow) == "Other VR's Window");
+    CHECK(LabelFor(Id::CheatsWindow) == "Other VR's Window");
+    CHECK(LabelFor(Id::AboutApp) == "About Other VR");
+    CHECK(ExplainFor(Id::UseAllCpuCores).starts_with("Lets Other VR use"));
+    CHECK(ExplainFor(Id::WindowScale).ends_with("in Other VR's window."));
+    CHECK(DeletePackBody(elsewhere).starts_with("It's in Azahar's folder, and Azahar uses it too."));
+    CHECK(AngelsAimReportUrl("1.4.0", "Europe 1.0", true).empty()); // no repository
+    CHECK_FALSE(IsAngelsAimReportUrl(report));
+    CHECK_FALSE(IsAngelsAimReportUrl(""));
+}
+
+TEST_CASE("Angel's Aim: About without Send Report, without a repository", "[kiuaim][appnames]") {
+    MenuModel m = ModelFor(Case::ModeOn);
+    MenuView v = AimView();
+    v.aim_group = static_cast<int>(AimGroup::About);
+    Drawn d;
+    d.Draw(m, v);
+    REQUIRE(d.Hit(Id::AngelsAimSend, -1));
+    REQUIRE(d.Hit(Id::AngelsAimReport, -1));
+    const float left = d.Hit(Id::AngelsAimSend, -1)->r.x0;
+    m.mods.angels_aim.can_send = false; // Report an Issue takes its place
+    d.Draw(m, v);
+    CHECK_FALSE(d.Hit(Id::AngelsAimSend, -1));
+    REQUIRE(d.Hit(Id::AngelsAimReport, -1));
+    CHECK(d.Hit(Id::AngelsAimReport, -1)->r.x0 == left);
+    CHECK_FALSE(d.Drew("Send Report"));
+    CHECK(d.Drew(kAngelsAimReportLine));
+    const OtherApp other; // no repository
+    m.mods.angels_aim.report_url.clear();
+    d.Draw(m, v);
+    CHECK_FALSE(d.Hit(Id::AngelsAimReport, -1));
+    CHECK_FALSE(d.Drew("Report an Issue"));
+    CHECK_FALSE(d.Drew(kAngelsAimReportLine));
+    CHECK(d.Drew(kAngelsAimStatus));
 }

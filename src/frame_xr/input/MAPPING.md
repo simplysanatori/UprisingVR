@@ -264,7 +264,9 @@ Aiming at Direct Aim when the mod is installed (`ControlsPreset::gyro_aim_with_m
   builds read only the first line; a `v2` line alone they ignore); read once per game and checked
   (offset at most 10 % at the centre, scale 0.85 to 1.15, skew at most 0.05; else not used,
   logged); a `v1` line alone is not used (it was made for the relative loop). Reset removes the
-  `v2` line. Taken at any roll: the clicks are the ray's hits.
+  `v2` line. Taken at any roll: the clicks are the ray's hits. Not in Angel's Aim: its reticle is
+  the hand's ray through the game's camera (`Kiu::FirstPerson::AimThroughCamera`), no map in it, so
+  the row is grey there and a running check stops.
 - **Grip:** the Gyro Aim controller's grip held (above 0.60, let go below 0.40) pauses it (Gyro:
   zero rate; Light Gun: the reticle stays) and grabs nothing; letting go does not jump (Gyro
   starts again from the hand's new place; Light Gun eases back to the pointer over 300 ms). The other
@@ -808,6 +810,40 @@ pad switches between the two). The Frame's own pad as SDL sees it (Valve's vendo
 Valve's gamepads) is never merged; a pad that only ever presses with the Frame (Steam's echo of it)
 is dropped after three presses (`EchoGuard`). The menu's API is `devices.h`; `AZAHARFRAME_PADS=0`
 turns the merge off. Tests: `src/tests/frame_xr/gamepads.cpp`.
+
+## The Steam Controller (2026) as the Frame controllers (AzaharVR scframe)
+
+The Steam Controller (2026) (Valve 28de, products 1302 wired, 1303 Bluetooth, 1304 and 1305 its
+dongles: `DrivesFrameControls`) has every Frame control in one pad, so it does not go through a 3DS
+mapping of its own: it presses the Frame controls themselves, one to one by position, before the
+mapper and the gestures read them (`GamepadHub::AddFramePads`, called in `VrUi::Frame` right after
+`Actions::Sync`, Frame scheme only; with another scheme it keeps its 3DS mapping, as before). The controls profile, Share Buttons, Face Buttons and every
+gesture above (Menu held, View held, View + bumper, View + Right Trigger, the VR / Flat chord, the
+stick clicks, grip + D-pad) then work on it unchanged. The older Steam Controller and the Steam Deck
+keep the 3DS mapping path.
+
+| Steam Controller (SDL) | Frame control |
+| --- | --- |
+| A, B, X, Y | A, B, X, Y (SDL's numbering is the Frame's; the mapper swaps by position) |
+| D-pad | D-pad |
+| View (Back), Menu (Start) | View, Menu |
+| LB, RB | Left Bumper, Right Bumper |
+| Left and right stick, their clicks | Left and right stick (the one pushed further wins), stick clicks |
+| LT, RT | `HandInput::pad_trigger`: always ZL / ZR (or the fast forward pull), never a touch or a beam's click |
+| Back buttons, left (Paddle2, Paddle4) / right (Paddle1, Paddle3) | Left / right grip, `grip_from_pad`: the mapper grabs no screen with it; the other grip readers (immersive placement, the menu grab, the two-grip scale) see a full grip. Not checked on the controller: behind Steam Input SDL may report no paddles. |
+
+While Azahar's windows have the gamepads (`frame_pad_nav.h`: no game, or Azahar's window as the
+menu) only Menu, View, the bumpers, the stick clicks and the grips are added, so a D-pad or A press
+is read once, by the windows (they also read the bumpers as tabs and a View tap as the menu bar;
+on the Frame's side those only count in the VR / Flat chord there). What the windows held when
+they let go (A, B, X, Y, the D-pad, the triggers) stays away until released (`Pad::swallowed`).
+Use This Device off, Edit Controls listening to it, or `AZAHARFRAME_PADS=0`: nothing. The next
+`Merge` skips a pad that went into the frame (`Pad::in_frame`: no second press through a 3DS
+mapping), and
+Steam's virtual pad that echoes it (28de:11ff) is told apart from the frame that now holds its
+presses, as from the Frame's own. In Flat the pad is the driving pad with the Frame's own pad's
+full-frame path (`FrameMode::ReadGamepad`), its back buttons the grips. The touchpad is Touchpad
+Touch's as before. Tests: `src/tests/frame_xr/gamepads.cpp`, `input_mapper.cpp`.
 
 ## The mouse in VR (AzaharFrame padsui)
 

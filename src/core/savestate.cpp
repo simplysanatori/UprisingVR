@@ -12,6 +12,7 @@
 #include <fmt/ranges.h>
 #include "common/archives.h"
 #include "common/atomic_file.h"
+#include "common/frame_way.h" // AzaharVR
 #include "common/file_util.h"
 #include "common/frame_emu_poll.h"
 #include "common/logging/log.h"
@@ -19,6 +20,7 @@
 #include "common/swap.h"
 #include "common/transient_memory.h"
 #include "common/zstd_compression.h"
+#include "core/autosave.h"
 #include "core/core.h"
 #include "core/loader/loader.h"
 #include "core/memory.h"
@@ -214,8 +216,10 @@ std::string SaveStateMismatchTitle(std::string_view version, std::string_view ou
 
 std::string SaveStateMismatchBody(std::string_view version) {
     const std::string made = version.empty()
-                                 ? std::string("It was made with another version of Azahar.")
-                                 : "It was made with Azahar for Frame " + std::string(version) + ".";
+                                 ? std::string("It was made with another version of ") +
+                                       Common::FrameApp::Get().short_name + "."
+                                 : std::string("It was made with ") + Common::FrameApp::Get().long_name +
+                                       " " + std::string(version) + ".";
     return made + " It may not load, and it could corrupt this game's progress. Save states are "
                   "NOT a replacement for saving in the game.";
 }
@@ -268,30 +272,34 @@ void WriteStateFile(const std::string& path, std::span<const u8> header,
 
 // AzaharFrame savemem
 std::size_t WriteStateFileFrom(const std::string& path, std::span<const u8> header,
-                               std::span<const u8> raw) {
+                               std::span<const u8> raw, bool durable) {
     Common::AtomicFileWriter file{path};
     const auto put = [&file](std::span<const u8> bytes) {
         return file.Write(
             std::string_view{reinterpret_cast<const char*>(bytes.data()), bytes.size()});
     };
     if (!put(header) || !Common::Compression::CompressDataZSTDDefaultTo(raw, put) ||
-        !file.Commit()) {
+        !file.Commit(durable)) {
         throw std::runtime_error("Could not write " + path);
     }
     return file.Written();
+}
+
+bool SaveIsDurable(u32 slot) {
+    return slot != Autosave::kUndoLoadSlot;
 }
 
 // AzaharFrame advfix
 std::string SaveFailedBody(SaveFailure failure) {
     switch (failure) {
     case SaveFailure::NoSpace:
-        return std::string("Not Enough Space\n") + kSaveFailedBody;
+        return std::string("Not Enough Space\n") + SaveFailedAdvice();
     case SaveFailure::Write:
-        return std::string("Couldn't Write the File\n") + kSaveFailedBody;
+        return std::string("Couldn't Write the File\n") + SaveFailedAdvice();
     case SaveFailure::Unknown:
         break;
     }
-    return kSaveFailedBody;
+    return SaveFailedAdvice();
 }
 
 SaveFailure WriteFailureAt(const std::string& path, std::size_t needed) {
@@ -329,8 +337,10 @@ HeaderCheck CheckStateHeader(std::span<const u8> data, u64 program_id,
 }
 
 void RestoreGuarded(const std::function<void()>& restore) {
+    const std::lock_guard console{Common::FrameWay::g_console}; // AzaharVR
     try {
         restore();
+        Common::FrameWay::g_now.loads.fetch_add(1, std::memory_order_relaxed); // AzaharVR
     } catch (const std::exception& e) {
         LOG_ERROR(Core, "Save state not read: {}", e.what());
         throw SaveStateHalfLoaded();
@@ -452,7 +462,8 @@ void System::SaveState(u32 slot) const {
                 title_id, static_cast<u64>(std::chrono::duration_cast<std::chrono::seconds>(
                                                std::chrono::system_clock::now().time_since_epoch())
                                                .count())),
-            std::span<const u8>{reinterpret_cast<const u8*>(raw.data()), raw.size()});
+            std::span<const u8>{reinterpret_cast<const u8*>(raw.data()), raw.size()},
+            SaveIsDurable(slot));
     } catch (const std::exception& e) {
         throw SaveStateWriteFailed(WriteFailureAt(path, needed), e.what());
     }

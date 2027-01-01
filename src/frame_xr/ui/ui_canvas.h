@@ -45,6 +45,9 @@ struct Canvas {
     /// AzaharFrame tabmenu: drawing outside [clip_x0, clip_x1) x [clip_y0, clip_y1) is dropped
     /// (a scrolled list). By default (and after Init) it is the whole canvas.
     int clip_x0 = 0, clip_y0 = 0, clip_x1 = 1 << 30, clip_y1 = 1 << 30;
+    /// AzaharVR: only these rows are drawn (a page several threads draw, menu/bands.h). Set before
+    /// Init.
+    int band_y0 = 0, band_y1 = 1 << 30;
 
     void Init(int width, int height);
     /// The clip rectangle (pixels, rounded outwards), cut to the canvas.

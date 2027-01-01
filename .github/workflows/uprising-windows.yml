@@ -1,0 +1,162 @@
+# Uprising VR for Windows (MSVC): builds it, packages a zip, checks that the zip starts, runs its
+# tests. By hand (Actions > uprising-windows > Run workflow) or called by release.yml; it publishes
+# nothing, the zip is the run's artifact. The set-up is Azahar VR's pcvr.yml windows-msvc job with
+# the OpenXR frontend on.
+name: uprising-windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version (e.g. 0.1.0); leave empty for a test build
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  windows-msvc:
+    runs-on: windows-2025
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros
+      OPENXR_SDK_VERSION: '1.1.49'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - name: Cache the compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: uprising-windows-${{ github.sha }}
+          restore-keys: uprising-windows-
+      - name: Set up MSVC
+        uses: azahar-emu/msvc-dev-cmd@v1
+      - name: Install tools
+        run: choco install ccache ninja wget
+      - name: Install the Vulkan SDK
+        run: |
+          wget https://sdk.lunarg.com/sdk/download/1.4.304.1/windows/VulkanSDK-1.4.304.1-Installer.exe -O D:/a/_temp/vulkan.exe
+          D:/a/_temp/vulkan.exe --accept-licenses --default-answer --confirm-command install
+      # The DS and GBA cores need a newer clang-cl than the image has.
+      - name: clang-cl, for the DS and GBA cores
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $msi = "$env:RUNNER_TEMP\llvm.msi"
+          Invoke-WebRequest https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.6/LLVM-23.1.6-win64.msi -OutFile $msi
+          if ((Get-FileHash $msi -Algorithm SHA256).Hash -ne '81F7EB520CA698EB2D5CD8BC4B8F24F7ADD9ED66ED40A6F722A6E6F060737C00') { throw 'LLVM: the download does not match its checksum' }
+          $p = Start-Process msiexec -ArgumentList '/a', "`"$msi`"", '/qn', "TARGETDIR=`"$env:RUNNER_TEMP\llvm`"" -Wait -NoNewWindow -PassThru
+          if ($p.ExitCode -ne 0) { throw "LLVM: msiexec exit $($p.ExitCode)" }
+          $cl = Get-ChildItem "$env:RUNNER_TEMP\llvm" -Recurse -Filter clang-cl.exe | Select-Object -First 1
+          if (-not $cl) { throw 'LLVM: no clang-cl.exe' }
+          & $cl.FullName --version
+          "CLANG_CL_EXECUTABLE=$($cl.FullName.Replace('\', '/'))" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Disable line ending translation
+        run: git config --global core.autocrlf input
+      - name: Build
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          V="$INPUT_VERSION"
+          echo "$V" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || V="0.1.0-dev-$(git rev-parse --short=9 HEAD)"
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+          mkdir build && cd build
+          cmake .. -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DENABLE_UPRISING_VR=ON \
+            -DUPRISING_VR_VERSION="$V" \
+            -DGIT_TAG="$V" \
+            -DENABLE_FRAME_XR=ON \
+            -DENABLE_ALT_CORES=ON \
+            -DAZAHARVR_PC=ON \
+            -DCLANG_CL_EXECUTABLE="$CLANG_CL_EXECUTABLE" \
+            -DAZAHARFRAME_SENTRY=OFF \
+            -DAZAHARFRAME_TEST_HOOKS=OFF \
+            -DCITRA_WARNINGS_AS_ERRORS=OFF \
+            -DENABLE_FFMPEG=OFF \
+            -DENABLE_DISCORD_RPC=OFF \
+            -DENABLE_QT_UPDATE_CHECKER=ON \
+            -DENABLE_WEB_SERVICE=OFF
+          ninja uprising_vr uprising_vr_tests
+          ninja uprising_vr_windows_bundle
+      - name: Package
+        run: |
+          wget "https://github.com/KhronosGroup/OpenXR-SDK-Source/releases/download/release-${OPENXR_SDK_VERSION}/openxr_loader_windows-${OPENXR_SDK_VERSION}.zip" -O D:/a/_temp/openxr.zip
+          mkdir -p D:/a/_temp/openxr && (cd D:/a/_temp/openxr && 7z x ../openxr.zip > /dev/null)
+          steam-frame/uprising/package-windows.sh build/uprising-windows/bundle D:/a/_temp/openxr "$VERSION" D:/a/_temp/package
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: uprising-vr-windows-x86_64
+          path: |
+            D:/a/_temp/package/uprising-vr-*-windows-x86_64.zip
+            D:/a/_temp/package/SHA256SUMS-uprising.txt
+      # From here on the zip is there already; a failure still marks the run.
+      - name: Check the package
+        run: |
+          cd "D:/a/_temp/package/uprising-vr-$VERSION-windows-x86_64"
+          # A window program, not a console one, with its version on it
+          dumpbin -nologo -headers uprising-vr.exe | grep -c 'subsystem (Windows GUI)' # -c reads it all: pipefail
+          powershell -NoProfile -Command "if ((Get-Item uprising-vr.exe).VersionInfo.ProductName -ne 'Uprising VR') { exit 1 }"
+          # Every DLL something asks for is beside the program or part of Windows. The Visual C++
+          # runtime is in the runner's System32 too and has to be beside the program all the same.
+          missing=0
+          while IFS= read -r f; do
+            for dll in $(dumpbin -nologo -dependents "$f" | tr -d '\r' | grep -iE '^ +[^ ]+\.dll$'); do
+              [ -n "$(find . -maxdepth 1 -iname "$dll" -print -quit)" ] && continue
+              case "${dll,,}" in
+                api-ms-* | ext-ms-*) continue ;;
+                vcruntime* | msvcp* | concrt* | vcomp*) ;;
+                *) [ -e "/c/Windows/System32/$dll" ] && continue ;;
+              esac
+              echo "$f asks for $dll, which isn't in the package"
+              missing=1
+            done
+          done < <(find . -iname '*.exe' -o -iname '*.dll')
+          exit $missing
+      - name: Start the unpacked zip
+        shell: pwsh
+        run: |
+          $name = "uprising-vr-$env:VERSION-windows-x86_64"
+          $dir = "$env:RUNNER_TEMP\unpacked"
+          7z x "D:\a\_temp\package\$name.zip" "-o$dir" | Out-Null
+          $app = "$dir\$name"
+          # A `user` folder beside the program: it keeps everything there
+          New-Item -ItemType Directory "$app\user" | Out-Null
+          $v = Start-Process "$app\uprising-vr.exe" -ArgumentList '--version' -Wait -PassThru -RedirectStandardOutput "$dir\version.txt"
+          Get-Content "$dir\version.txt"
+          if ($v.ExitCode -ne 0) { throw "--version: exit $($v.ExitCode)" }
+          # With no game it opens the first start's page, in a second process
+          $p = Start-Process "$app\uprising-vr.exe" -ArgumentList '--flat' -PassThru
+          Start-Sleep -Seconds 30
+          $all = @(Get-Process uprising-vr -ErrorAction SilentlyContinue)
+          $all | ForEach-Object { "process $($_.Id), window '$($_.MainWindowTitle)'" }
+          Get-ChildItem "$app\user" -Recurse -Filter *.txt | ForEach-Object { "--- $($_.Name)"; Get-Content $_.FullName -Tail 40 }
+          $running = -not $p.HasExited
+          $all | Stop-Process -Force
+          if (-not $running) { throw "the program ended by itself: exit $($p.ExitCode)" }
+          if ($all.Count -lt 2) { throw 'the page of the first start did not open' }
+      - name: Unit tests
+        run: build/bin/Release/uprising_vr_tests.exe
+      - name: Unit tests of the shared code
+        continue-on-error: true
+        run: |
+          cd build
+          ninja tests
+          bin/Release/tests.exe "[frame_xr]"

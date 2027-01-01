@@ -5,6 +5,7 @@
 #include <tuple>
 #include <json.hpp>
 #include "citra_qt/update_version.h"
+#include "common/frame_app.h"
 
 namespace UpdateChecker {
 
@@ -137,12 +138,30 @@ std::optional<std::string> TagFromReleaseJson(std::string_view body) {
     }
 }
 
+std::optional<std::string> TagFromLatestReply(int status, std::string_view body) {
+    // 404: the repository has no release yet, or pre-releases only.
+    return status == 200 ? TagFromReleaseJson(body) : std::nullopt;
+}
+
+namespace {
+/// "https://github.com/OWNER/REPO/releases/" ("" for an app without updates).
+std::string ReleasesUrl() {
+    const auto& app = Common::FrameApp::Get();
+    return app.HasUpdates() ? std::string("https://github.com/") + app.update_repo + "/releases/"
+                            : std::string{};
+}
+} // namespace
+
 std::string ReleasePageUrl(std::string_view tag) {
+    const std::string base = ReleasesUrl();
+    if (base.empty()) {
+        return {};
+    }
     // The tag parsed, so it holds only digits, dots and a leading "v".
     if (!ParseTag(tag)) {
-        return "https://github.com/simplysanatori/AzaharVR/releases/latest";
+        return base + "latest";
     }
-    return "https://github.com/simplysanatori/AzaharVR/releases/tag/" + std::string(tag);
+    return base + "tag/" + std::string(tag);
 }
 
 std::string ApkName(std::string_view tag, std::string_view flavor) {
@@ -152,7 +171,8 @@ std::string ApkName(std::string_view tag, std::string_view flavor) {
     if (tag.front() == 'v') {
         tag.remove_prefix(1);
     }
-    return "azahar-vr-" + std::string(tag) + "-" + std::string(flavor) + ".apk";
+    return std::string(Common::FrameApp::Get().package_name) + "-" + std::string(tag) + "-" +
+           std::string(flavor) + ".apk";
 }
 
 std::string ApkUrl(std::string_view tag, std::string_view flavor) {
@@ -189,20 +209,29 @@ bool SafeAssetFilename(std::string_view name) {
 
 std::string FrameArchiveName(std::string_view tag) {
     const auto v = BareVersion(tag);
-    return v.empty() ? std::string{} : "azaharframe-" + std::string(v) + "-linux-arm64.tar.gz";
+    return v.empty() ? std::string{}
+                     : std::string(Common::FrameApp::Get().frame_package_name) + "-" +
+                           std::string(v) + "-linux-arm64.tar.gz";
 }
 
 std::string WindowsArchiveName(std::string_view tag) {
     const auto v = BareVersion(tag);
-    return v.empty() ? std::string{} : "azahar-vr-" + std::string(v) + "-windows-x86_64.zip";
+    return v.empty() ? std::string{}
+                     : std::string(Common::FrameApp::Get().package_name) + "-" + std::string(v) +
+                           "-windows-x86_64.zip";
 }
 
 std::string LinuxArchiveName(std::string_view tag) {
     const auto v = BareVersion(tag);
-    return v.empty() ? std::string{} : "azahar-vr-" + std::string(v) + "-linux-x86_64.tar.gz";
+    return v.empty() ? std::string{}
+                     : std::string(Common::FrameApp::Get().package_name) + "-" + std::string(v) +
+                           "-linux-x86_64.tar.gz";
 }
 
 std::string PlatformAssetName(std::string_view tag) {
+    if (!Common::FrameApp::Get().HasUpdates()) {
+        return {}; // no update from the app either (DesktopUpdate::CanAutoUpdate)
+    }
 #if defined(_WIN32)
     return WindowsArchiveName(tag);
 #elif defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
@@ -216,11 +245,11 @@ std::string PlatformAssetName(std::string_view tag) {
 }
 
 std::string AssetUrl(std::string_view tag, std::string_view filename) {
-    if (!ParseTag(tag) || !SafeAssetFilename(filename)) {
+    const std::string base = ReleasesUrl();
+    if (base.empty() || !ParseTag(tag) || !SafeAssetFilename(filename)) {
         return {};
     }
-    return "https://github.com/simplysanatori/AzaharVR/releases/download/" + std::string(tag) +
-           "/" + std::string(filename);
+    return base + "download/" + std::string(tag) + "/" + std::string(filename);
 }
 
 std::optional<HttpsUrlParts> SplitHttpsUrl(std::string_view url) {
@@ -343,8 +372,8 @@ bool ReleaseHasFile(std::string_view body, std::string_view name) {
 }
 
 bool IsReleasePageUrl(std::string_view url) {
-    constexpr std::string_view base = "https://github.com/simplysanatori/AzaharVR/releases/";
-    if (url.substr(0, base.size()) != base) {
+    const std::string base = ReleasesUrl();
+    if (base.empty() || url.substr(0, base.size()) != base) {
         return false;
     }
     url.remove_prefix(base.size());

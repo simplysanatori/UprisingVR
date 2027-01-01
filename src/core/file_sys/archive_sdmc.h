@@ -9,6 +9,7 @@
 #include <boost/serialization/base_object.hpp>
 #include <boost/serialization/export.hpp>
 #include <boost/serialization/string.hpp>
+#include "common/state_paths.h"
 #include "core/file_sys/archive_backend.h"
 #include "core/hle/result.h"
 
@@ -48,6 +49,9 @@ protected:
     void serialize(Archive& ar, const unsigned int) {
         ar& boost::serialization::base_object<ArchiveBackend>(*this);
         ar & mount_point;
+        if (Archive::is_loading::value) { // AzaharVR: ours (common/state_paths.h)
+            mount_point = Common::StatePaths::OurRoots().sdmc;
+        }
     }
     friend class boost::serialization::access;
 };
@@ -80,6 +84,9 @@ private:
     void serialize(Archive& ar, const unsigned int) {
         ar& boost::serialization::base_object<ArchiveFactory>(*this);
         ar & sdmc_directory;
+        if (Archive::is_loading::value) { // AzaharVR: ours (common/state_paths.h)
+            sdmc_directory = Common::StatePaths::OurRoots().sdmc;
+        }
     }
     friend class boost::serialization::access;
 };

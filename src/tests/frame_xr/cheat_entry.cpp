@@ -30,6 +30,17 @@ TEST_CASE("Cheat entry: a typed code", "[frame_xr][cheats]") {
     CHECK(NormalizeCheatCode("12345678 0000000G", code) == "Line 1: Not a Code");
     CHECK(NormalizeCheatCode("\n  \n", code) == "Enter a Code");
     CHECK(code == "kept");
+    // A type the emulator doesn't have, but not in a patch's bytes.
+    CHECK(NormalizeCheatCode("12345678 00000001\nF2345678 00000001", code) ==
+          "Line 2: Unknown Code Type");
+    CHECK(NormalizeCheatCode("DE000000 00000001", code) == "Line 1: Unknown Code Type");
+    CHECK(NormalizeCheatCode("E0100000 0000000C\nFFFFFFFF FFFFFFFF", code) ==
+          "Line 1: Lines Missing After It");
+    CHECK(NormalizeCheatCode("E0100000 FFFFFFFF\nFFFFFFFF FFFFFFFF", code) ==
+          "Line 1: Lines Missing After It");
+    CHECK(code == "kept");
+    CHECK(NormalizeCheatCode("E0100000 0000000C\nFFFFFFFF FFFFFFFF\nDF000000 00000000", code)
+              .empty());
 }
 
 TEST_CASE("Cheat entry: Citra's cheat file", "[frame_xr][cheats]") {
@@ -64,6 +75,7 @@ TEST_CASE("Cheat entry: Citra's cheat file", "[frame_xr][cheats]") {
     const CheatFileText none = ParseCheatFile("Hello, this is a readme.\n", "Readme");
     CHECK(none.cheats.empty());
     CHECK(none.skipped == 1);
+    CHECK(none.wrong == 0);
 }
 
 TEST_CASE("Cheat entry: which file of a zip", "[frame_xr][cheats]") {
@@ -80,4 +92,16 @@ TEST_CASE("Cheat entry: which file of a zip", "[frame_xr][cheats]") {
     CHECK(CheatsAddedText(3) == "3 Cheats Added");
     CHECK(CheatsAddedText(1) == "1 Cheat Added");
     CHECK(CheatsAddedText(0) == "No New Cheats");
+    CHECK(CheatsAddedText(3, 1) == "3 Cheats Added, 1 Wrong Code");
+    CHECK(CheatsAddedText(0, 2) == "No New Cheats, 2 Wrong Codes");
+
+    // A file's codes are checked as a typed one is
+    const CheatFileText wrong = ParseCheatFile("[Good]\nE0100000 00000004\n01020304 00000000\n"
+                                               "[Patch Without Data]\nE0100000 00000008\n"
+                                               "[Unknown]\nF0000000 00000000\n[Only a Name]\n",
+                                               "Codes");
+    REQUIRE(wrong.cheats.size() == 1);
+    CHECK(wrong.cheats[0].name == "Good");
+    CHECK(wrong.skipped == 3);
+    CHECK(wrong.wrong == 2);
 }

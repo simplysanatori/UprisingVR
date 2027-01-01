@@ -4,7 +4,7 @@
 
 // The Games tab (games_tab.h), Material 3:
 //
-//   [v All] [3DS] [DS] [GBA] [Game Boy / Color]        (search) (sort)
+//   [v All] [3DS] [DS] [GBA] [GB/GBC]        (search) (sort)
 //   42 Games - Recently Played
 //   +----------+ +----------+ +----------+ +----------+
 //   |(*) art   | |      (:) | |          | |          |   the cover or icon, the favourite's star,
@@ -698,7 +698,7 @@ void TabMenu::DrawGames(Kit& kit, const MenuModel& model, const MenuView& view, 
     const auto items = GamesMenuItems(m, view);
     if (!items.empty()) {
         const bool sort = view.open_menu == Id::GamesSort;
-        const float h = Kit::MenuItemHeight() * static_cast<float>(items.size()) + 16.0f;
+        const float h = Dim::kMenuItemH * static_cast<float>(items.size()) + Dim::kMenuPad * 2.0f;
         Rect at{kGamesX1 - kSortMenuW, kTopY1 + 4.0f, kGamesX1, kTopY1 + 4.0f};
         int selected = static_cast<int>(view.games.sort);
         if (!sort) {
@@ -718,8 +718,8 @@ void TabMenu::DrawGames(Kit& kit, const MenuModel& model, const MenuView& view, 
         const Rect everything{0, 0, kPanelW, kPanelH};
         AddHit(box, {Id::None, kMenuAreaIndex}, everything); // the menu's own area eats clicks
         for (int i = 0; i < static_cast<int>(items.size()); i++) {
-            const float y = box.y0 + 8.0f + Kit::MenuItemHeight() * static_cast<float>(i);
-            AddHit({box.x0, y, box.x1, y + Kit::MenuItemHeight()}, {view.open_menu, i}, everything);
+            const float y = box.y0 + Dim::kMenuPad + Dim::kMenuItemH * static_cast<float>(i);
+            AddHit({box.x0, y, box.x1, y + Dim::kMenuItemH}, {view.open_menu, i}, everything);
         }
     }
 }

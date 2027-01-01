@@ -40,6 +40,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace VideoCore::HudSpacing {
@@ -182,6 +183,25 @@ inline float HudDepthShiftNdc(int hud_depth, bool right_eye, bool second_layer =
     const float base = (static_cast<float>(d) / static_cast<float>(kMaxHudDepth)) * kMaxHudDepthNdc;
     const float layered = second_layer ? (base * 1.6f) : base;
     return right_eye ? layered : -layered;
+}
+
+/// AzaharVR: how much of HUD Depth a floating screen takes whose 3D has a limit (common/frame_way.h
+/// far_apart): as much as of the scene (`scene`, the share of the game's 3D slider), and at a low
+/// 3D Depth less, so the deepest HUD is never behind the far scenery. `far_share` is how far apart
+/// that is at the slider's full, of the picture's width; `slider` is 3D Depth, 0 to 1.
+inline float HudShareWithScene(float scene, float far_share, float slider) {
+    return scene * std::clamp(slider * far_share / kMaxHudDepthNdc, 0.0f, 1.0f);
+}
+inline std::atomic<float> g_hud_share{1.0f}; ///< 1 without such a screen, always in Azahar VR
+/// The way that is now has no HUD Depth (Common::FrameWay): what is stored is another's. Never in
+/// Azahar VR.
+inline std::atomic<bool> g_no_hud_depth{false};
+/// HudDepthShiftNdc on the screen as it is now.
+inline float HudShiftNow(int hud_depth, bool right_eye) {
+    if (g_no_hud_depth.load(std::memory_order_relaxed)) {
+        return 0.0f;
+    }
+    return HudDepthShiftNdc(hud_depth, right_eye) * g_hud_share.load(std::memory_order_relaxed);
 }
 
 /// 3D Convergence (-100..+100): each eye's picture moves sideways by up to this part of its

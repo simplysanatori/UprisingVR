@@ -11,6 +11,7 @@
 #include "common/settings.h"            // AzaharFrame kiuhud2: HUD Opacity
 #include "frame_xr/kiu_first_person.h" // AzaharFrame kiuhs3a
 #include "frame_xr/kiu_hud2.h"         // AzaharFrame kiuhud2
+#include "video_core/kiu_hud_apart.h"  // AzaharVR
 #include "frame_xr/kiu_powers_live.h"
 #include "frame_xr/power_layers.h"
 #include "frame_xr/session.h"
@@ -65,8 +66,22 @@ struct Screen {
     }
 };
 
-Screen ScreenFrom(const PowerLayers::In& in) {
+Screen ScreenFrom(const PowerLayers::In& in, bool locked) {
     Screen s;
+    if (locked) { // AzaharVR: all of it in VIEW space; the eyes are across from its middle
+        for (int e = 0; e < 2; ++e) {
+            s.eye[e] = ToInput(in.lock_pose[e]);
+            s.half[e][0] = 0.5f * in.lock_size.width;
+            s.half[e][1] = 0.5f * in.lock_size.height;
+        }
+        s.half_x = s.half[0][0];
+        s.half_y = s.half[0][1];
+        const Input::Vec3f front = Input::Rotate(s.eye[0].orientation, {0.0f, 0.0f, 1.0f});
+        const float d = std::abs(Input::Dot((s.eye[0].position + s.eye[1].position) * 0.5f, front));
+        s.tan_x = s.half_x / std::max(d, 0.01f);
+        s.tan_y = s.half_y / std::max(d, 0.01f);
+        return s;
+    }
     const Input::Posef head = ToInput(in.head.head);
     Input::Vec3f eyes[2];
     for (int e = 0; e < 2; ++e) {
@@ -107,6 +122,7 @@ std::vector<Quad> PowerLayers::Update(Runtime& rt, const In& in) {
     // AzaharFrame kiuhs3a: with the HUD a quad an eye (the left's, the right's), else one.
     const bool per_eye = settings.at != P::At::Hand && Kiu::FirstPerson::WordsPlane();
     const int eyes = per_eye ? 2 : 1;
+    powers_in_view_ = in.locked && per_eye; // AzaharVR
     const float dt =
         time_ != 0 ? static_cast<float>(std::min<XrTime>(in.time - time_, 100'000'000)) * 1e-9f : 0;
     time_ = in.time;
@@ -174,7 +190,7 @@ std::vector<Quad> PowerLayers::Update(Runtime& rt, const In& in) {
     const bool powers_up = show.powers > 0.0f && out.powers[0].swapchain != XR_NULL_HANDLE;
     const bool dots_up = show.dots > 0.0f && out.dots[0].swapchain != XR_NULL_HANDLE;
     const Input::Posef head = ToInput(in.head.head);
-    const Screen screen = powers_up || dots_up ? ScreenFrom(in) : Screen{};
+    const Screen screen = powers_up || dots_up ? ScreenFrom(in, powers_in_view_) : Screen{};
     VideoCore::KiuHud::Place hud = hud_now;
     if (!hud.on || hud.page) { // the HUD is not in the view: where it would be
         VideoCore::KiuHud::Wanted wanted;
@@ -201,7 +217,7 @@ std::vector<Quad> PowerLayers::Update(Runtime& rt, const In& in) {
     // AzaharFrame kiuhud2: where the strip is with the HUD, up or not (the pieces keep clear of it).
     powers_at_hud_ = settings.powers && settings.at != P::At::Hand;
     if (powers_at_hud_) {
-        const Screen s = powers_up || dots_up ? screen : ScreenFrom(in);
+        const Screen s = powers_up || dots_up ? screen : ScreenFrom(in, powers_in_view_);
         VideoCore::KiuHud::Place h = hud_now;
         if (!h.on || h.page) {
             VideoCore::KiuHud::Wanted wanted;
@@ -305,6 +321,34 @@ std::vector<Quad> PowerLayers::Update(Runtime& rt, const In& in) {
     return quads;
 }
 
+std::vector<Quad> PowerLayers::HudQuads(const In& in) const { // AzaharVR
+    std::vector<Quad> quads;
+    if (in.hud == XR_NULL_HANDLE) {
+        return quads;
+    }
+    Quad q;
+    q.swapchain = in.hud;
+    namespace A = VideoCore::KiuHudApart;
+    const A::Pixels used = A::PixelsOf(in.hud_used, in.hud_rect, in.hud_width, in.hud_height);
+    q.image_rect = {{used.x, used.y}, {std::max(used.width, 1), std::max(used.height, 1)}};
+    q.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    q.visible = in.playing && in.head.valid && in.hud_drawn && used.width > 0;
+    q.size = {1.0f, 1.0f};
+    const Screen screen = q.visible ? ScreenFrom(in, in.locked) : Screen{};
+    const A::Rect on = A::RectOf(used, in.hud_rect, in.hud_width, in.hud_height);
+    const P::Rect r{on.left, on.right, on.down, on.up};
+    for (int e = 0; e < 2; ++e) {
+        q.eye = e == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
+        if (q.visible) {
+            const P::Place p = screen.In(r, e);
+            q.pose = ToXr(p.pose);
+            q.size = {p.width, p.height};
+        }
+        quads.push_back(q);
+    }
+    return quads;
+}
+
 std::vector<Quad> PowerLayers::UpdateHud2(const In& in) {
     namespace K2 = VideoCore::KiuHud2;
     std::vector<Quad> quads;
@@ -312,19 +356,23 @@ std::vector<Quad> PowerLayers::UpdateHud2(const In& in) {
     const bool per_eye = Kiu::FirstPerson::WordsPlane();
     const int eyes = per_eye ? 2 : 1;
     // The part of the bottom screen's image the pieces are in (it may lack it for a few frames).
-    const K2::PixelRect part = wanted && in.bottom != XR_NULL_HANDLE
+    const bool apart = VideoCore::KiuHudApart::g_live.InUse(); // AzaharVR: in HudQuads' instead
+    const K2::PixelRect part = !apart && wanted && in.bottom != XR_NULL_HANDLE
                                    ? K2::PartIn(in.bottom_width, in.bottom_height)
                                    : K2::PixelRect{};
+    const VideoCore::KiuEffects::List work = VideoCore::KiuEffects::g_live.Get(); // AzaharVR
     // In a battle's view, the Secondary Screen not whole on view (Bottom Screen Off, the wrist
     // screen down); what of it is drawn the emulation thread says (kiu_hud2.h).
-    const bool up = part.width != 0 && in.playing && in.head.valid &&
-                    Kiu::FirstPerson::Battle() && !in.bottom_whole;
+    const bool up = (apart ? wanted : part.width != 0) && in.playing && in.head.valid &&
+                    Kiu::FirstPerson::Battle() &&
+                    // AzaharVR: what is at work also then, with nothing else of it
+                    (!in.bottom_whole || work.count != 0);
     if (up != logged_hud2_) {
         logged_hud2_ = up;
         LOG_INFO(Frontend, "xr: Angel's Aim: the bottom screen's HUD {}", up ? "in view" : "away");
     }
     K2::g_live.shown.store(up, std::memory_order_relaxed);
-    if (part.width == 0) {
+    if (part.width == 0 && !(apart && up)) {
         return quads;
     }
     Quad q;
@@ -342,7 +390,7 @@ std::vector<Quad> PowerLayers::UpdateHud2(const In& in) {
     if (!up) {
         return quads;
     }
-    const Screen screen = ScreenFrom(in);
+    const Screen screen = ScreenFrom(in, in.locked);
     VideoCore::KiuHud::Place hud = VideoCore::KiuHud::g_live.Get();
     if (!hud.on || hud.page) { // the HUD is not in the view: where it would be
         hud = VideoCore::KiuHud::PlaceFor({}, screen.tan_x, screen.tan_y, 0.0f);
@@ -351,16 +399,25 @@ std::vector<Quad> PowerLayers::UpdateHud2(const In& in) {
         powers_at_hud_ ? K2::ScreenRect{powers_at_.left, powers_at_.right, powers_at_.down,
                                         powers_at_.up}
                        : K2::ScreenRect{};
+    const K2::Pieces pieces = K2::g_live.GetPieces();
     const K2::Layout layout = K2::LayoutFor(
         hud, powers,
-        static_cast<float>(Settings::values.vr_kiu_hud_opacity.GetValue()) / 100.0f);
+        static_cast<float>(Settings::values.vr_kiu_hud_opacity.GetValue()) / 100.0f, pieces.boss,
+        {.count = work.count,
+         .item = pieces.alpha[static_cast<std::size_t>(K2::Piece::Item)] > 0.0f ||
+                 pieces.alpha[static_cast<std::size_t>(K2::Piece::Power)] > 0.0f,
+         .held = pieces.alpha[static_cast<std::size_t>(K2::Piece::Held)] > 0.0f,
+         .popup = pieces.alpha[static_cast<std::size_t>(K2::Piece::Popup)] > 0.0f},
+        K2::g_live.GetMoves(screen.tan_x, screen.tan_y)); // AzaharVR
     K2::g_live.SetLayout(layout);
+    if (apart) { // AzaharVR
+        return {};
+    }
     if (!layout.on) {
         return quads;
     }
     // Nothing to draw (all the pieces away): no layer (it would count against the runtime's).
-    const K2::Pieces pieces = K2::g_live.GetPieces();
-    bool any = false;
+    bool any = work.count != 0 && layout.opacity > 0.0f;
     for (std::size_t i = 0; i < K2::kPieces; ++i) {
         any = any || (pieces.alpha[i] * layout.opacity * 1000.0f >= 1.0f &&
                       !K2::CutFor(layout, static_cast<K2::Piece>(i), pieces.at[i]).dst.Empty());

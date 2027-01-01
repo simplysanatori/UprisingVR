@@ -14,6 +14,7 @@ namespace Input::FrameDesktopPads {
 namespace {
 
 std::atomic<Source> g_source{nullptr};
+std::atomic<Filter> g_filter{nullptr};
 
 struct Cache {
     std::mutex mutex;
@@ -68,6 +69,10 @@ void SetSource(Source source) {
     c.valid = false;
 }
 
+void SetFilter(Filter filter) {
+    g_filter.store(filter);
+}
+
 State Read() {
     const Source source = g_source.load();
     if (!source) {
@@ -80,6 +85,9 @@ State Read() {
         State s;
         if (!source(s)) {
             s = {};
+        }
+        if (const Filter filter = g_filter.load()) {
+            filter(s, std::chrono::nanoseconds(now.time_since_epoch()).count());
         }
         c.state = s;
         c.at = now;

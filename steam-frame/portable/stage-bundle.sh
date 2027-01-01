@@ -6,6 +6,10 @@
 # Needs patchelf, objdump, ldconfig.  SDL_PREFIX (the prefix build-sdl.sh installed into) names where libSDL2-2.0.so.0
 # (sdl2-compat) comes from; libSDL3.so.0 is copied beside it, because sdl2-compat opens it at run time (dlopen), so no
 # NEEDED entry names it.
+# BUNDLE_FORCE_RPATH=1: the libraries and plugins get an RPATH, which is read before LD_LIBRARY_PATH, not
+# a RUNPATH (the program is linked with its own).  BUNDLE_SYSTEM_LICENSES=1: licenses/ also gets the
+# copyright file of every library taken from the build machine (Debian, Ubuntu).  BUNDLE_ALSO="soname ...":
+# libraries of the build machine's that the program opens at run time, carried too.
 #
 # Every library the program, the plugins and the libraries themselves need is copied from the Qt prefix.
 # One that is neither in Qt nor on the allowlist is copied from the machine this runs on and reported, so a
@@ -24,7 +28,7 @@ allowed() { local p; for p in "${PATS[@]}"; do [[ "$1" == $p ]] && return 0; don
 
 rm -rf "$OUT"; mkdir -p "$OUT/lib" "$OUT/plugins"
 cat > "$OUT/qt.conf" <<'CONF'
-; Azahar for Frame: its own Qt (steam-frame/portable), never the system's
+; The program's own Qt (steam-frame/portable), never the system's
 [Paths]
 Prefix = .
 Libraries = lib
@@ -66,6 +70,15 @@ if objdump -p "$BIN" | awk '$1 == "NEEDED" { print $2 }' | grep -qx 'libSDL2-2.0
     echo "  SDL3 beside sdl2-compat: libSDL3.so.0"
 fi
 LDC="$(ldconfig -p)"
+MACHINE="$(uname -m)"
+case "$MACHINE" in x86_64) ARCHTAG=x86-64 ;; *) ARCHTAG='AArch64|aarch64' ;; esac
+FROM_MACHINE=()
+for s in ${BUNDLE_ALSO:-}; do
+    p="$(awk -v s="$s" -v a="$ARCHTAG" '$1 == s && $0 ~ a { print $NF; exit }' <<<"$LDC")"
+    [ -n "$p" ] || { echo "BUNDLE_ALSO: $s is not on this machine"; exit 1; }
+    cp -L "$p" "$OUT/lib/$s"; chmod 755 "$OUT/lib/$s"
+    FROM_MACHINE+=("$(readlink -f "$p")")
+done
 # every library the program, the plugins and the bundled libraries need, until nothing new comes in
 while :; do
     added=0
@@ -79,10 +92,11 @@ while :; do
             elif [ -n "${SDL_PREFIX:-}" ] && [ -e "$SDL_PREFIX/lib/$s" ]; then
                 cp -L "$SDL_PREFIX/lib/$s" "$OUT/lib/$s"
             else
-                p="$(awk -v s="$s" '$1 == s && /AArch64|aarch64/ { print $NF; exit }' <<<"$LDC")"
+                p="$(awk -v s="$s" -v a="$ARCHTAG" '$1 == s && $0 ~ a { print $NF; exit }' <<<"$LDC")"
                 [ -n "$p" ] || { echo "${f#"$OUT"/} needs $s: not in Qt, not on this machine, not allowlisted"; exit 1; }
                 cp -L "$p" "$OUT/lib/$s"
                 echo "  from the build machine: $s ($p, needed by ${f#"$OUT"/})"
+                FROM_MACHINE+=("$(readlink -f "$p")")
             fi
             chmod 755 "$OUT/lib/$s"
             added=1
@@ -100,18 +114,30 @@ for f in Qt-LGPL-3.0.txt Qt-GPL-3.0.txt ICU-LICENSE.txt; do
     cp "$HERE/licenses/$f" "$OUT/licenses/$f"
 done
 
+if [ -n "${BUNDLE_SYSTEM_LICENSES:-}" ] && [ "${#FROM_MACHINE[@]}" -gt 0 ]; then
+    : > "$OUT/licenses/PACKAGES.txt"
+    for p in "${FROM_MACHINE[@]}"; do
+        # (a merged /usr: dpkg may know the file by its old folder)
+        pkg="$( (dpkg-query -S "$p" || dpkg-query -S "${p#/usr}") 2> /dev/null | head -n 1 | cut -d: -f1)"
+        [ -n "$pkg" ] && [ -f "/usr/share/doc/$pkg/copyright" ] || { echo "no licence text for $p"; exit 1; }
+        echo "$(basename "$p")  $pkg $(dpkg-query -W -f '${Version}' "$pkg")" >> "$OUT/licenses/PACKAGES.txt"
+        cp "/usr/share/doc/$pkg/copyright" "$OUT/licenses/$pkg.copyright.txt"
+    done
+fi
+
 # RUNPATH: libraries find their neighbours in lib/, plugins two folders up.  Qt's own libraries are
 # built with $ORIGIN-relative paths already; whatever else is not gets one.  (No strip after this: strip
 # after patchelf can damage a file.)
+FORCE=${BUNDLE_FORCE_RPATH:+--force-rpath}
 for f in "$OUT"/lib/*; do
     rp="$(readelf -d "$f" | sed -n 's/.*(RUNPATH).*\[\(.*\)\]/\1/p; s/.*(RPATH).*\[\(.*\)\]/\1/p')"
-    if [ "$rp" != '$ORIGIN' ]; then patchelf --remove-rpath "$f"; patchelf --set-rpath '$ORIGIN' "$f"; fi
+    if [ "$rp" != '$ORIGIN' ] || [ -n "$FORCE" ]; then patchelf --remove-rpath "$f"; patchelf $FORCE --set-rpath '$ORIGIN' "$f"; fi
 done
 while IFS= read -r -d '' f; do
     [ "$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')" = 7f454c46 ] || continue
     rp="$(readelf -d "$f" | sed -n 's/.*(RUNPATH).*\[\(.*\)\]/\1/p; s/.*(RPATH).*\[\(.*\)\]/\1/p')"
     want='$ORIGIN/../../lib'   # plugins/<group>/x.so
-    if [ "$rp" != "$want" ]; then patchelf --remove-rpath "$f"; patchelf --set-rpath "$want" "$f"; fi
+    if [ "$rp" != "$want" ] || [ -n "$FORCE" ]; then patchelf --remove-rpath "$f"; patchelf $FORCE --set-rpath "$want" "$f"; fi
 done < <(find "$OUT/plugins" -type f -name '*.so' -print0)
 
 echo "  lib/: $(cd "$OUT/lib" && ls | wc -l) files"

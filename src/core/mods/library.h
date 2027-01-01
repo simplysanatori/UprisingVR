@@ -166,6 +166,9 @@ struct AvailableMod {
 /// then the verified ones, then the recommended ones, then the build its code matches, then the
 /// most downloaded (unknown counts last), then by name.
 bool ListedBefore(const AvailableMod& a, const AvailableMod& b);
+/// An app of one game (Common::FrameApp): takes out what is made for another region or version of
+/// the game. What is installed or downloaded already stays, so it can be seen and removed.
+void KeepFitting(std::vector<AvailableMod>& list);
 /// AzaharFrame fixd: the order within the loaded list's active and inactive groups (ListLoaded):
 /// the verified ones first, then the recommended ones, then by name.
 bool LoadedBefore(const ModInfo& a, const ModInfo& b);
@@ -200,7 +203,8 @@ struct State {
     std::string mod_id;
     std::string text; // "Downloading Ocarina ReFramed", "Install failed: ...", "" when idle
     u64 done = 0;     // AzaharFrame mega: bytes fetched so far while Downloading (0 when unknown)
-    u64 total = 0;    // and the bytes to fetch (0 when unknown)
+    u64 total = 0;    // and the bytes to fetch (0 when unknown); AzaharVR layerpatches: while Installing,
+                      // the bytes made and to make of a mod built here (0 for any other)
 };
 
 /// The id of the mods an earlier version of the Cheats tab installed (code.ips + code.ips.developer).
@@ -258,13 +262,26 @@ public:
     /// already in this title's library installs with or without it.
     InstallOutcome Install(u64 title_id, const std::string& mod_id, bool replace = false,
                            bool allow_unscanned = false, bool other_version = false);
+    /// AzaharVR layerpatches: downloads (and builds) the newest release of a mod that is in the library
+    /// and only then puts it in place of the one there. A failure, a conflict or a cancel leaves that one
+    /// as it was. The mod is on afterwards, like after Install, and staged while the title runs (the old
+    /// one stays in the game's folder until it stops). NotAvailable when the mod isn't in the library.
+    InstallOutcome Reinstall(u64 title_id, const std::string& mod_id);
+    /// AzaharVR layerpatches: where the player's file of a title is ("" not found). "requires":
+    /// "layerpatches" mods are built from it (core/mods/layerpatches.h). Called on the install's thread.
+    /// Set it once at start.
+    void SetGameSource(std::function<std::string(u64 title_id)> source) { game_source_ = std::move(source); }
     /// AzaharFrame zipinstall: a mod from a local archive, kept in the library like a downloaded one
     /// (source kZipSource, no catalog entry), then put in the mods folder as Install does. `id` starts
     /// with kZipPrefix. A mod with that id already in the library is a Conflict naming itself
     /// (conflict_id == id) unless `replace_same`; a clash with another mod is the usual Conflict, and
     /// Install(id, true) afterwards replaces it from the library copy.
+    /// AzaharVR: replaced, the one there stays as it is until the new one is whole, also through a clash
+    /// with another mod: the new one waits then, for Install(id, true) or DropWaiting.
     InstallOutcome InstallLocal(u64 title_id, const std::string& id, const std::string& name,
                                 const std::vector<LocalFile>& files, bool replace_same = false);
+    /// AzaharVR: the answer was no: the one that waits goes, the mod stays. False when none waited.
+    bool DropWaiting(u64 title_id, const std::string& mod_id);
     /// Takes a managed mod out of mods/<TID>/ but keeps it in the library.
     RemoveOutcome Deactivate(u64 title_id, const std::string& mod_id);
     /// Managed: its files from the mods folder and the library. Unmanaged / legacy: that item's files.
@@ -301,6 +318,8 @@ public:
     std::string Ctgp7Dir() const;
     void SetCtgp7Check(std::function<bool()> installed) { ctgp7_check_ = std::move(installed); }
     bool Ctgp7Installed() const;
+    /// AzaharVR: called before every change on the disk while a mod goes in or out (tests cut it off there).
+    void SetStep(std::function<void()> step) { step_ = std::move(step); }
     /// AzaharFrame mega: the network MEGA downloads go through (tests replace it).
     void SetMegaNet(Mega::Net net) { mega_net_ = std::move(net); }
 
@@ -325,8 +344,34 @@ public:
 
 private:
     struct Manifest;
+    /// AzaharFrame catalog3: InstallImpl on a thread of its own at the lowest priority
+    InstallOutcome RunInstall(u64 title_id, const std::string& mod_id, bool replace, bool allow_unscanned,
+                              bool other_version, bool again); // AzaharVR layerpatches: again
     InstallOutcome InstallImpl(u64 title_id, const std::string& mod_id, bool replace,
-                               bool other_version); // AzaharFrame compat: other_version
+                               bool other_version, // AzaharFrame compat: other_version
+                               bool again = false); // AzaharVR layerpatches: Reinstall
+    /// AzaharVR layerpatches: a release Reinstall made, or a zip's (InstallLocal), waits here until it takes the installed one's
+    /// place (ids never start with a '.', so it is no mod of its own).
+    std::string NextDir(u64 title_id, const std::string& mod_id) const;
+    /// AzaharVR: the installed one's place while a newer one takes its own.
+    std::string OldDir(u64 title_id, const std::string& mod_id) const;
+    /// Puts what is in NextDir in place of the installed mod, or that one back when it can't (mutex_ held).
+    InstallOutcome SwapNextLocked(u64 title_id, const std::string& mod_id, bool verified, bool replace);
+    /// AzaharVR: a mod's files out of the game's folders, but for those another mod has there; its
+    /// manifest stays as it is.
+    RemoveOutcome TakeOutLocked(u64 title_id, Manifest m);
+    /// AzaharVR: in the library only (the manifest; its files are out).
+    bool SetOffLocked(u64 title_id, Manifest& m);
+    /// AzaharVR: what is in OldDir is the installed mod again, turned on if it was.
+    void BringBackLocked(u64 title_id, const std::string& mod_id, Manifest old);
+    /// AzaharVR: OldDir is there from a swap that was cut off: finishes it, or takes it back.
+    void RepairSwapLocked(u64 title_id, const std::string& mod_id);
+    std::function<void()> step_;
+    void Step() const {
+        if (step_) {
+            step_();
+        }
+    }
     // AzaharFrame catalog3: unscanned GameBanana files (install thread; the set under mutex_)
     bool allow_unscanned_ = false;
     bool hit_unscanned_ = false; // this install met or used an unscanned file
@@ -363,7 +408,10 @@ private:
     RemoveOutcome DeactivateLocked(u64 title_id, const std::string& mod_id);
     /// The conflict check and the copy into the mods folder (mutex_ held). AzaharFrame zipinstall
     InstallOutcome ActivateLocked(u64 title_id, const std::string& mod_id, Manifest& manifest,
-                                  bool verified, bool replace);
+                                  bool verified, bool replace,
+                                  /// AzaharVR layerpatches: only the conflict check, for a release that
+                                  /// would take this one's place
+                                  const Manifest* check_for = nullptr);
     /// Install for a mod only in the library (from a zip). AzaharFrame zipinstall
     InstallOutcome InstallFromLibrary(u64 title_id, const std::string& mod_id, bool replace);
 
@@ -389,6 +437,7 @@ private:
     std::atomic<u64> running_title_{0}; // AzaharFrame catalog3
     std::string ctgp7_dir_;                // AzaharFrame ctgp7
     std::function<bool()> ctgp7_check_;     // AzaharFrame ctgp7
+    std::function<std::string(u64)> game_source_; // AzaharVR layerpatches
     RemoveOutcome RemoveCtgp7Files(const std::vector<std::string>& files); // AzaharFrame ctgp7
     std::string big_root_; // AzaharFrame catalog3: where DownloadBig unpacked (install thread only)
 };

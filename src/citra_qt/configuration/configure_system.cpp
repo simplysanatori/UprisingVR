@@ -357,6 +357,8 @@ void ConfigureSystem::SetConfiguration() {
     }
 
     ui->toggle_new_3ds->setChecked(Settings::values.is_new_3ds.GetValue());
+    ui->toggle_new_3ds_clock->setChecked(
+        Settings::values.new_3ds_clock.GetValue()); // AzaharVR timing
     ui->toggle_lle_applets->setChecked(Settings::values.lle_applets.GetValue());
     ui->enable_required_online_lle_modules->setChecked(
         Settings::values.enable_required_online_lle_modules.GetValue());
@@ -473,6 +475,8 @@ void ConfigureSystem::ApplyConfiguration() {
 
         ConfigurationShared::ApplyPerGameSetting(&Settings::values.is_new_3ds, ui->toggle_new_3ds,
                                                  is_new_3ds);
+        ConfigurationShared::ApplyPerGameSetting(&Settings::values.new_3ds_clock, // AzaharVR timing
+                                                 ui->toggle_new_3ds_clock, new_3ds_clock);
         ConfigurationShared::ApplyPerGameSetting(&Settings::values.lle_applets,
                                                  ui->toggle_lle_applets, lle_applets);
         ConfigurationShared::ApplyPerGameSetting(
@@ -595,7 +599,7 @@ void ConfigureSystem::RefreshConsoleID() {
            "if you use an outdated config save. Continue?");
     reply =
         QMessageBox::warning(this, tr("Warning"), warning_text, QMessageBox::No | QMessageBox::Yes);
-    if (reply == QMessageBox::No) {
+    if (reply != QMessageBox::Yes) {
         ui->button_regenerate_console_id->setEnabled(true);
         return;
     }
@@ -616,7 +620,7 @@ void ConfigureSystem::RefreshMAC() {
                               "your real console using the setup tool. Continue?");
     reply =
         QMessageBox::warning(this, tr("Warning"), warning_text, QMessageBox::No | QMessageBox::Yes);
-    if (reply == QMessageBox::No) {
+    if (reply != QMessageBox::Yes) {
         ui->button_regenerate_mac->setEnabled(true);
         return;
     }
@@ -638,7 +642,7 @@ void ConfigureSystem::UnlinkConsole() {
            "lost).</li></ul><br>Continue?");
     reply =
         QMessageBox::warning(this, tr("Warning"), warning_text, QMessageBox::No | QMessageBox::Yes);
-    if (reply == QMessageBox::No) {
+    if (reply != QMessageBox::Yes) {
         ui->button_unlink_console->setEnabled(true);
         return;
     }
@@ -735,6 +739,8 @@ void ConfigureSystem::SetupPerGameUI() {
     // Block the global settings if a game is currently running that overrides them
     if (Settings::IsConfiguringGlobal()) {
         ui->toggle_new_3ds->setEnabled(Settings::values.is_new_3ds.UsingGlobal());
+        ui->toggle_new_3ds_clock->setEnabled(
+            Settings::values.new_3ds_clock.UsingGlobal()); // AzaharVR timing
         ui->toggle_lle_applets->setEnabled(Settings::values.lle_applets.UsingGlobal());
         ui->enable_required_online_lle_modules->setEnabled(
             Settings::values.enable_required_online_lle_modules.UsingGlobal());
@@ -790,6 +796,8 @@ void ConfigureSystem::SetupPerGameUI() {
 
     ConfigurationShared::SetColoredTristate(ui->toggle_new_3ds, Settings::values.is_new_3ds,
                                             is_new_3ds);
+    ConfigurationShared::SetColoredTristate(ui->toggle_new_3ds_clock, // AzaharVR timing
+                                            Settings::values.new_3ds_clock, new_3ds_clock);
     ConfigurationShared::SetColoredTristate(ui->toggle_lle_applets, Settings::values.lle_applets,
                                             lle_applets);
     ConfigurationShared::SetColoredTristate(ui->enable_required_online_lle_modules,

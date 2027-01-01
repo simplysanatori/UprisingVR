@@ -54,6 +54,10 @@ public:
         return process_id;
     }
 
+    /// AzaharVR: asked before each round: true, and no cheat runs, as if each was switched off; the
+    /// switches stay as they are. None set (nullptr): they run. Any thread.
+    static void SetRest(bool (*rest)());
+
     /// AzaharFrame integ: the title whose cheat file the list holds (nullopt before any load).
     std::optional<u64> GetLoadedTitleId() const;
 
@@ -66,6 +70,7 @@ private:
     Core::TimingEventType* event;
     std::optional<u64> loaded_title_id;
     u32 process_id = 0xFFFFFFFF;
+    u32 rounds = 0; // callbacks run, for the periodic log line
     std::vector<std::shared_ptr<CheatBase>> cheats_list;
     mutable std::shared_mutex cheats_list_mutex;
 };

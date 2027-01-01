@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Uprising VR
+Comment=Kid Icarus: Uprising in VR
+Exec=uprising-vr.sh
+Icon=uprising-vr
+Categories=Game;
+Terminal=false
+StartupWMClass=uprising-vr

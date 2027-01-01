@@ -201,6 +201,12 @@ public:
     /// AzaharFrame advfix: `time`, when not 0, is the header time the list showed: a file that
     /// holds another state by then is not loaded (ErrorSavestate, kSaveStateNotLoaded).
     bool RequestLoadAutosave(const std::string& path, bool anyway, u64 time = 0);
+    /// AzaharVR: a request (SendSignal, RequestLoadAutosave) sent now is taken: no other waits, and
+    /// no save or load is under way, which would refuse it with an error (any thread; a hint).
+    bool TakesRequest() const {
+        std::scoped_lock lock{signal_mutex};
+        return current_signal == Signal::None && save_state_request_status == SaveStateStatus::NONE;
+    }
     /// A state is being saved or loaded, or an autosave is waiting (any thread; a hint).
     bool StateOperationPending() const {
         return save_state_request_status != SaveStateStatus::NONE || autosave_pending;
@@ -684,7 +690,7 @@ private:
     std::optional<u8> m_mem_mode;
     u64 title_id;
 
-    std::mutex signal_mutex;
+    mutable std::mutex signal_mutex;
     Signal current_signal;
     u32 signal_param;
 

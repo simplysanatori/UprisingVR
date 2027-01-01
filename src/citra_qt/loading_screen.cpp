@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <initializer_list>
 #include <unordered_map>
 #include <QGraphicsOpacityEffect>
 #include <QImage>
@@ -16,6 +17,7 @@
 #include <fmt/format.h>
 #include "citra_qt/loading_screen.h"
 #include "citra_qt/util/util.h"
+#include "common/frame_app.h"
 #include "common/logging/log.h"
 #include "core/loader/loader.h"
 #include "core/loader/smdh.h"
@@ -79,11 +81,22 @@ const static std::unordered_map<VideoCore::LoadCallbackStage, const char*> progr
     {VideoCore::LoadCallbackStage::Complete, PROGRESSBAR_STYLE_COMPLETE},
 };
 
+/// AzaharVR: a program's own look (Common::FrameApp::Identity::style).
+static bool OwnStyle() {
+    return *Common::FrameApp::Get().style != '\0';
+}
+
 LoadingScreen::LoadingScreen(QWidget* parent)
     : QWidget(parent), ui(std::make_unique<Ui::LoadingScreen>()),
       previous_stage(VideoCore::LoadCallbackStage::Complete) {
     ui->setupUi(this);
     setMinimumSize(400, 240);
+    if (OwnStyle()) { // AzaharVR: the app's style sheet has them by name
+        for (QWidget* widget : std::initializer_list<QWidget*>{this, ui->title, ui->stage,
+                                                               ui->progress_bar, ui->value}) {
+            widget->setStyleSheet({});
+        }
+    }
 
     // Create a fade out effect to hide this loading screen widget.
     // When fading opacity, it will fade to the parent widgets background color, which is why we
@@ -143,7 +156,9 @@ void LoadingScreen::OnLoadProgress(VideoCore::LoadCallbackStage stage, std::size
     const auto now = high_resolution_clock::now();
     // reset the timer if the stage changes
     if (stage != previous_stage) {
-        ui->progress_bar->setStyleSheet(QString::fromUtf8(progressbar_style.at(stage)));
+        if (!OwnStyle()) {
+            ui->progress_bar->setStyleSheet(QString::fromUtf8(progressbar_style.at(stage)));
+        }
         // Hide the progress bar during the prepare stage
         if (stage == VideoCore::LoadCallbackStage::Prepare) {
             ui->progress_bar->hide();
@@ -183,7 +198,9 @@ void LoadingScreen::OnLoadProgress(VideoCore::LoadCallbackStage stage, std::size
     }
 
     // update labels and progress bar
-    ui->stage->setText(GetStageTranslation(stage, value, total, object));
+    ui->stage->setText(OwnStyle() && total > 0 && stage != VideoCore::LoadCallbackStage::Prepare
+                           ? tr("Preparing Shaders %1%").arg(value * 100 / total)
+                           : GetStageTranslation(stage, value, total, object));
     ui->value->setText(estimate);
     ui->progress_bar->setValue(static_cast<int>(value));
     previous_time = now;

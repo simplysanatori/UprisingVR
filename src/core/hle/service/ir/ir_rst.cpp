@@ -5,6 +5,7 @@
 #include <boost/serialization/base_object.hpp>
 #include <boost/serialization/shared_ptr.hpp>
 #include "common/archives.h"
+#include "common/frame_way.h" // AzaharVR
 #include "common/settings.h"
 #include "core/frontend/frame_desktop_pads.h" // AzaharFrame qtfit
 #include "core/core.h"
@@ -96,12 +97,16 @@ void IR_RST::UpdateCallback(std::uintptr_t user_data, s64 cycles_late) {
 
         system.Movie().HandleIrRst(state, c_stick_x, c_stick_y);
     } else {
-        state.zl.Assign(zl_button->GetStatus());
-        state.zr.Assign(zr_button->GetStatus());
+        const bool menu = Common::FrameWay::g_menu_open.load(std::memory_order_relaxed); // AzaharVR
+        state.zl.Assign(!menu && zl_button->GetStatus());
+        state.zr.Assign(!menu && zr_button->GetStatus());
 
         // Get current c-stick position and update c-stick direction
         float c_stick_x_f, c_stick_y_f;
         std::tie(c_stick_x_f, c_stick_y_f) = c_stick->GetStatus();
+        if (menu) {
+            c_stick_x_f = c_stick_y_f = 0.0f;
+        }
         constexpr int MAX_CSTICK_RADIUS = 0x9C; // Max value for a c-stick radius
         c_stick_x = static_cast<s16>(c_stick_x_f * MAX_CSTICK_RADIUS);
         c_stick_y = static_cast<s16>(c_stick_y_f * MAX_CSTICK_RADIUS);

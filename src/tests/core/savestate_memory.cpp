@@ -7,6 +7,7 @@
 // same way by this build and by older ones; a file written the old way must still load; and the
 // memory a save holds for a moment is counted as transient (the memory watch leaves it out).
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <istream>
@@ -22,6 +23,9 @@
 #else
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include "common/archives.h"
 #include "common/atomic_file.h"
 #include "common/scm_rev.h"
@@ -33,6 +37,17 @@
 
 namespace fs = std::filesystem;
 using namespace Core;
+
+#ifdef __linux__
+namespace {
+std::atomic<int> g_fsyncs{0};
+}
+// The C library's, counted: the tests below ask who waits for the disk
+extern "C" int fsync(int fd) {
+    g_fsyncs++;
+    return static_cast<int>(::syscall(SYS_fsync, fd));
+}
+#endif
 
 namespace {
 
@@ -224,6 +239,41 @@ TEST_CASE("Save state memory: a failed write leaves the slot as it was", "[saves
     // A good one replaces it whole
     WriteStateFileFrom(path, CurrentStateHeader(kTitle, 2), Bytes(raw));
     CHECK(GetSaveStateInfoAt(path, kTitle).time == 2);
+}
+
+TEST_CASE("Save state memory: only Undo Load's file doesn't wait for the disk",
+          "[savestate][savemem]") {
+    CHECK(!SaveIsDurable(Autosave::kUndoLoadSlot));
+    for (u32 slot = 0; slot < SaveStateSlotCount; slot++) {
+        CHECK(SaveIsDurable(slot));
+    }
+
+    TempDir dir("durable");
+    const std::string path = dir.File("undo.cst");
+    const std::string raw(1 << 20, 'x');
+    WriteStateFileFrom(path, CurrentStateHeader(kTitle, 1), Bytes(raw), true);
+#ifdef __linux__
+    int before = g_fsyncs;
+    WriteStateFileFrom(path, CurrentStateHeader(kTitle, 2), Bytes(raw));
+    CHECK(g_fsyncs == before + 2); // the file and its folder, as by default
+    before = g_fsyncs;
+#endif
+    WriteStateFileFrom(path, CurrentStateHeader(kTitle, 3), Bytes(raw), false);
+#ifdef __linux__
+    CHECK(g_fsyncs == before);
+#endif
+    // The whole new file all the same, and nothing beside it
+    CHECK(GetSaveStateInfoAt(path, kTitle).time == 3);
+    const std::string file = ReadAll(path);
+    const auto back = Common::Compression::DecompressDataZSTD(Bytes(file).subspan(256));
+    CHECK(std::equal(back.begin(), back.end(), Bytes(raw).begin(), Bytes(raw).end()));
+    CHECK(!fs::exists(path + ".tmp"));
+    {
+        // Given up before the rename: the file as it was
+        Common::AtomicFileWriter w{path};
+        REQUIRE(w.Write("half a state"));
+    }
+    CHECK(ReadAll(path) == file);
 }
 
 TEST_CASE("Save state memory: reserved up front, counted while held", "[savestate][savemem]") {

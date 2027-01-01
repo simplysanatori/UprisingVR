@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <optional>
+#include <utility>
 
 #include <QAbstractButton>
 #include <QApplication>
@@ -44,8 +45,18 @@
 #include "citra_qt/frame_offscreen.h" // AzaharFrame stall
 #include "citra_qt/game_list.h" // AzaharFrame gamelist
 #include "citra_qt/uisettings.h"
+#include "common/frame_app.h"
 #include "common/logging/log.h"
 #include "common/settings.h"
+#include "frame_xr/window_menu.h" // AzaharVR windowmenu
+
+namespace {
+struct KeptWindow {
+    QSize size;
+    QByteArray geometry;
+};
+std::optional<KeptWindow> g_kept_window; ///< AzaharVR windowmenu: KeepWindow's
+} // namespace
 
 QT_BEGIN_NAMESPACE
 // QtGui's entry points for synthetic input (exported for QtTest, which declares them
@@ -115,6 +126,9 @@ bool FrameMirror::Wanted() {
 }
 
 FrameMirror::FrameMirror(QWidget* main_window) : QObject(main_window), main(main_window) {
+    if (FrameXr::HasWindowMenu()) { // AzaharVR windowmenu: a start in the window
+        vr_showing = FrameXr::VrShowing();
+    }
     const QStringList size = qEnvironmentVariable("AZAHARFRAME_MIRROR_SIZE").split(QLatin1Char('x'));
     if (size.size() == 2 && size[0].toInt() >= 640 && size[1].toInt() >= 400) {
         window_size = QSize(size[0].toInt(), size[1].toInt());
@@ -208,7 +222,8 @@ void FrameMirror::SetMenuOpen(bool open) {
 }
 
 void FrameMirror::SetMenuWindow(bool window) {
-    if (menu_window == window) {
+    // AzaharVR windowmenu: its dialogs open over the window, and so over the menu
+    if (menu_window == window || (window && FrameXr::MenuInWindow())) {
         return;
     }
     menu_window = window;
@@ -358,6 +373,16 @@ QSize FrameMirror::FlatWindowSize() const {
     return QSize(2 * qRound(height * 16.0 / 9.0 / 2.0), height);
 }
 
+void FrameMirror::KeepWindow(const QWidget& main) {
+    if (!g_kept_window) {
+        g_kept_window = KeptWindow{main.size(), main.saveGeometry()};
+    }
+}
+
+std::optional<QByteArray> FrameMirror::KeptGeometry() {
+    return g_kept_window ? std::optional{g_kept_window->geometry} : std::nullopt;
+}
+
 void FrameMirror::RefitWindow() {
     requested_size = {};
     ApplyWindowSize();
@@ -366,6 +391,16 @@ void FrameMirror::RefitWindow() {
 bool FrameMirror::ApplyWindowSize() {
     if (!main || main->isMaximized() || main->isFullScreen()) {
         return false;
+    }
+    if (FrameXr::HasWindowMenu() || Common::FrameApp::Get().bare_window) {
+        // AzaharVR windowmenu: the player's own size out of VR
+        if (!vr_showing) {
+            if (const auto back = std::exchange(g_kept_window, std::nullopt)) {
+                main->resize(back->size);
+            }
+            return false;
+        }
+        KeepWindow(*main);
     }
     const QSize target = vr_showing ? WindowSizeFor(WindowScale()) : FlatWindowSize();
     if (target == requested_size) {
@@ -656,7 +691,11 @@ bool FrameMirror::eventFilter(QObject* object, QEvent* event) {
     // AzaharFrame flatdialog: in Flat a window Azahar opens becomes the theater screen's picture
     // (gamescope shows the newest window): sized 16:9 inside the main window's size before it
     // maps, and again once its own showEvent has run (frame_flat_dialog.h).
-    if (event->type() == QEvent::Show && !vr_showing) {
+    // AzaharVR windowmenu: a program with its own window keeps a desktop's dialogs their own size.
+    static const bool fit_dialogs =
+        !FrameXr::HasWindowMenu() ||
+        qEnvironmentVariable("XDG_CURRENT_DESKTOP") == QStringLiteral("gamescope");
+    if (event->type() == QEvent::Show && !vr_showing && fit_dialogs) {
         if (auto* w = qobject_cast<QWidget*>(object);
             w && w != main && w->isWindow() && IsDialogLike(w) && !w->inherits("GRenderWindow") &&
             !w->testAttribute(Qt::WA_DontShowOnScreen)) {

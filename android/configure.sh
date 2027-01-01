@@ -2,6 +2,7 @@
 # Configures the Android build of libazahar_quest.so (arm64-v8a) for android/build-apk.sh.
 #   android/configure.sh [more CMake arguments]
 # AZAHAR_ANDROID_FLAVOR: quest (default) or xrelite; AZAHAR_RELEASE=1: as a release is built.
+# AZAHAR_ANDROID_APP=uprising: for Uprising VR's libuprising_vr.so too (target uprising_vr).
 # Needs the NDK (r28c), Qt for Android arm64-v8a and the same Qt for this machine (QT_HOST_PATH).
 set -euo pipefail
 
@@ -13,6 +14,16 @@ case "$FLAVOR" in
     *) echo "error: unknown AZAHAR_ANDROID_FLAVOR: $FLAVOR" >&2; exit 1 ;;
 esac
 BUILD_DIR="${AZAHAR_QUEST_BUILD_DIR:-/tmp/azahar-$FLAVOR-build}"
+APP="${AZAHAR_ANDROID_APP:-azahar}"
+APP_ARGS=()
+case "$APP" in
+    azahar) ;;
+    # No path of this machine in the program (build-apk.sh looks for them).
+    uprising)
+        MAPS="-ffile-prefix-map=$HOME=/build-home -ffile-prefix-map=$BUILD_DIR=/build -ffile-prefix-map=$ROOT_DIR=/src"
+        APP_ARGS=(-DENABLE_UPRISING_VR=ON "-DCMAKE_C_FLAGS=$MAPS" "-DCMAKE_CXX_FLAGS=$MAPS") ;;
+    *) echo "error: unknown AZAHAR_ANDROID_APP: $APP" >&2; exit 1 ;;
+esac
 NDK_DIR="${ANDROID_NDK_ROOT:-$HOME/Android/android-ndk-r28c}"
 QT_ANDROID="${QT_ANDROID_ROOT:-$HOME/Android/Qt/6.12.0/android_arm64_v8a}"
 HOST_QT="${QT_HOST_PATH:-/usr}"
@@ -31,4 +42,4 @@ cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -G Ninja \
     -DENABLE_WEB_SERVICE=OFF -DENABLE_DISCORD_RPC=OFF -DENABLE_QT_TRANSLATION=OFF \
     -DENABLE_QT_UPDATE_CHECKER=ON -DENABLE_LTO=OFF -DENABLE_MICROPROFILE=OFF \
     -DENABLE_NATIVE_OPTIMIZATION=OFF -DCITRA_WARNINGS_AS_ERRORS=OFF \
-    "$@"
+    "${APP_ARGS[@]}" "$@"

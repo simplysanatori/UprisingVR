@@ -136,6 +136,9 @@ void NWM_UDS::HandleNodeMapPacket(const Network::WifiPacket& packet) {
         LOG_DEBUG(Service_NWM, "Ignored NodeMapPacket since connection_status is host");
         return;
     }
+    if (packet.transmitter_address != network_info.host_mac_address) {
+        return; // another network's in the same room
+    }
 
     node_map.clear();
     std::size_t num_entries;
@@ -174,8 +177,10 @@ void NWM_UDS::HandleBeaconFrame(const Network::WifiPacket& packet) {
 void NWM_UDS::HandleAssociationResponseFrame(const Network::WifiPacket& packet) {
     auto assoc_result = GetAssociationResult(packet.data);
 
-    ASSERT_MSG(std::get<AssocStatus>(assoc_result) == AssocStatus::Successful,
-               "Could not join network");
+    if (std::get<AssocStatus>(assoc_result) != AssocStatus::Successful) {
+        LOG_ERROR(Service_NWM, "Could not join network"); // the game gives up by its own time
+        return;
+    }
     {
         std::scoped_lock lock(connection_status_mutex);
         if (connection_status.status != NetworkStatus::Connecting) {
@@ -221,7 +226,12 @@ void NWM_UDS::HandleEAPoLPacket(const Network::WifiPacket& packet) {
             return;
         }
 
-        ASSERT(connection_status.max_nodes != connection_status.total_nodes);
+        if (connection_status.max_nodes == connection_status.total_nodes) {
+            // Two were let in for the last place, and the other one was quicker.
+            LOG_ERROR(Service_NWM, "Connection sequence aborted, because the network is full");
+            node_map.erase(node_it);
+            return;
+        }
 
         auto eapol_start = DeserializeEAPolStartPacket(packet.data);
 
@@ -252,6 +262,7 @@ void NWM_UDS::HandleEAPoLPacket(const Network::WifiPacket& packet) {
         } else {
             LOG_ERROR(Service_NWM, "Client tried connecting with unknown connection type: 0x{:x}",
                       static_cast<u32>(eapol_start.connection_type));
+            return;
         }
 
         // Send the EAPoL-Logoff packet.
@@ -321,6 +332,9 @@ void NWM_UDS::HandleEAPoLPacket(const Network::WifiPacket& packet) {
         // On a 3ds this packet wouldn't be addressed to already connected clients
         // We use this information because in the current implementation the host
         // isn't broadcasting the node information
+        if (packet.transmitter_address != network_info.host_mac_address) {
+            return; // another network's in the same room
+        }
         auto logoff = ParseEAPoLLogoffFrame(packet.data);
 
         network_info.total_nodes = logoff.connected_nodes;
@@ -334,7 +348,7 @@ void NWM_UDS::HandleEAPoLPacket(const Network::WifiPacket& packet) {
         node_info.resize(network_info.max_nodes);
         for (const auto& node : logoff.nodes) {
             const u16 index = node.network_node_id;
-            if (!index) {
+            if (!index || index > node_info.size()) {
                 continue;
             }
 
@@ -391,7 +405,10 @@ void NWM_UDS::HandleSecureDataPacket(const Network::WifiPacket& packet) {
 
     // The packet is addressed to us (or to everyone using the broadcast node id), handle it.
     // TODO(B3N30): We don't currently send nor handle management frames.
-    ASSERT(!secure_data.is_management);
+    if (secure_data.is_management) {
+        LOG_ERROR(Service_NWM, "Ignored a management frame");
+        return;
+    }
 
     // TODO(B3N30): Allow more than one bind node per channel.
     auto channel_info = channel_data.find(secure_data.data_channel);
@@ -471,7 +488,9 @@ void NWM_UDS::HandleAuthenticationFrame(const Network::WifiPacket& packet) {
                           static_cast<u32>(connection_status.status));
                 return;
             }
-            if (node_map.find(packet.transmitter_address) != node_map.end()) {
+            // One whose first try got lost on the way asks again.
+            if (const auto known = node_map.find(packet.transmitter_address);
+                known != node_map.end() && known->second.connected) {
                 LOG_ERROR(Service_NWM, "Connection sequence aborted, because there is already a "
                                        "connected client with that MAC-Adress");
                 return;
@@ -508,34 +527,108 @@ void NWM_UDS::HandleDeauthenticationFrame(const Network::WifiPacket& packet) {
         LOG_ERROR(Service_NWM, "Got deauthentication frame from unknown node");
         return;
     }
+    if (RemoveNode(packet.transmitter_address)) {
+        TellNodes();
+        SignalEventAsync(connection_status_event);
+    }
+}
 
-    Node node = node_map[packet.transmitter_address];
-    node_map.erase(packet.transmitter_address);
+bool NWM_UDS::RemoveNode(const MacAddress& address) {
+    const auto entry = node_map.find(address);
+    if (entry == node_map.end()) {
+        return false;
+    }
+    const Node node = entry->second;
+    node_map.erase(entry);
 
     if (!node.connected) {
-        LOG_DEBUG(Service_NWM, "Received DeauthenticationFrame from a not connected MAC Address");
-        return;
+        LOG_DEBUG(Service_NWM, "Forgot a MAC address that never got as far as connected");
+        return false;
+    }
+    if (node.spec) {
+        return true;
     }
 
-    auto node_it = std::find_if(node_info.begin(), node_info.end(), [&node](const NodeInfo& info) {
-        return info.network_node_id == node.node_id;
-    });
+    const auto node_it = std::ranges::find_if(
+        node_info, [&node](const NodeInfo& info) { return info.network_node_id == node.node_id; });
     if (node_it == node_info.end()) {
         LOG_ERROR(Service_NWM, "node_it is last node of node_info");
+        return false;
+    }
+    connection_status.node_bitmask &= ~(1 << (node.node_id - 1));
+    connection_status.changed_nodes |= 1 << (node.node_id - 1);
+    connection_status.total_nodes--;
+    connection_status.nodes[node.node_id - 1] = 0;
+    network_info.total_nodes--;
+    node_it->Reset();
+    return true;
+}
+
+void NWM_UDS::TellNodes() {
+    BroadcastNodeMap();
+    for (const auto& [address, node] : node_map) {
+        if (!node.connected) {
+            continue; // he'd take it for the answer to his own request
+        }
+        Network::WifiPacket nodes;
+        nodes.channel = network_channel;
+        nodes.data = GenerateEAPoLLogoffFrame(address, node.node_id, node_info,
+                                              network_info.max_nodes, network_info.total_nodes);
+        nodes.destination_address = address;
+        nodes.type = Network::WifiPacket::PacketType::Data;
+        SendPacket(nodes);
+    }
+}
+
+void NWM_UDS::OnRoomChanged(std::span<const MacAddress> here) {
+    if (!initialized) {
         return;
     }
-
-    if (!node.spec) {
-        connection_status.node_bitmask &= ~(1 << (node.node_id - 1));
-        connection_status.changed_nodes |= 1 << (node.node_id - 1);
-        connection_status.total_nodes--;
-        connection_status.nodes[node.node_id - 1] = 0;
-
-        network_info.total_nodes--;
-        // TODO(B3N30): broadcast new connection_status to clients
+    const auto gone = [&here](const MacAddress& address) {
+        return std::ranges::find(here, address) == here.end();
+    };
+    std::scoped_lock lock{connection_status_mutex};
+    switch (connection_status.status) {
+    case NetworkStatus::ConnectedAsHost: {
+        std::vector<MacAddress> left;
+        for (const auto& [address, node] : node_map) {
+            if (gone(address)) {
+                left.push_back(address);
+            }
+        }
+        bool changed = false;
+        for (const MacAddress& address : left) {
+            changed |= RemoveNode(address);
+        }
+        if (changed) {
+            LOG_INFO(Service_NWM, "{} players have left the room", left.size());
+            TellNodes();
+            SignalEventAsync(connection_status_event);
+        }
+        break;
     }
-    node_it->Reset();
-    SignalEventAsync(connection_status_event);
+    case NetworkStatus::ConnectedAsClient:
+    case NetworkStatus::ConnectedAsSpectator: {
+        if (!gone(network_info.host_mac_address)) {
+            break;
+        }
+        LOG_INFO(Service_NWM, "The network's host has left the room, or we have");
+        const u16_le node_id = connection_status.network_node_id;
+        connection_status = {};
+        connection_status.status = NetworkStatus::NotConnected;
+        connection_status.status_change_reason = NetworkStatusChangeReason::ConnectionLost;
+        connection_status.network_node_id = node_id;
+        node_map.clear();
+        SignalEventAsync(connection_status_event);
+        for (auto& bind_node : channel_data) {
+            SignalEventAsync(bind_node.second.event);
+        }
+        channel_data.clear();
+        break;
+    }
+    default:
+        break;
+    }
 }
 
 void NWM_UDS::HandleDataFrame(const Network::WifiPacket& packet) {
@@ -552,6 +645,11 @@ void NWM_UDS::HandleDataFrame(const Network::WifiPacket& packet) {
 /// Callback to parse and handle a received wifi packet.
 void NWM_UDS::OnWifiPacketReceived(const Network::WifiPacket& packet) {
     if (!initialized) {
+        return;
+    }
+    if (!IsWellFormed(packet)) {
+        LOG_ERROR(Service_NWM, "Ignored a broken packet, type {}, {} bytes",
+                  static_cast<u32>(packet.type), packet.data.size());
         return;
     }
     switch (packet.type) {
@@ -656,6 +754,12 @@ void NWM_UDS::RecvBeaconBroadcastData(Kernel::HLERequestContext& ctx) {
 
     // Write each of the received beacons into the buffer
     for (const auto& beacon : beacons) {
+        // As many as fit, whatever others send.
+        if (cur_buffer_size + sizeof(BeaconEntryHeader) + beacon.data.size() > out_buffer_size) {
+            LOG_ERROR(Service_NWM, "A beacon of {} bytes doesn't fit", beacon.data.size());
+            --data_reply_header.total_entries;
+            continue;
+        }
         BeaconEntryHeader entry{};
         // TODO(Subv): Figure out what this size is used for.
         entry.unk_size = static_cast<u32>(sizeof(BeaconEntryHeader) + beacon.data.size());
@@ -663,8 +767,6 @@ void NWM_UDS::RecvBeaconBroadcastData(Kernel::HLERequestContext& ctx) {
         entry.wifi_channel = beacon.channel;
         entry.header_size = sizeof(BeaconEntryHeader);
         entry.mac_address = beacon.transmitter_address;
-
-        ASSERT(cur_buffer_size < out_buffer_size);
 
         out_buffer.Write(&entry, cur_buffer_size, sizeof(BeaconEntryHeader));
         cur_buffer_size += sizeof(BeaconEntryHeader);
@@ -1560,12 +1662,23 @@ void NWM_UDS::DecryptBeaconData(Kernel::HLERequestContext& ctx) {
 
     // Read the encrypted data.
     // The first 4 bytes should be the OUI and the OUI Type of the tags.
-    std::array<u8, 3> oui;
-    std::memcpy(oui.data(), encrypted_data0_buffer.data(), oui.size());
-    ASSERT_MSG(oui == NintendoOUI, "Unexpected OUI");
-
-    ASSERT_MSG(encrypted_data0_buffer[3] == static_cast<u8>(NintendoTagId::EncryptedData0),
-               "Unexpected tag id");
+    std::array<u8, 3> oui{};
+    const std::size_t num_nodes = std::min<std::size_t>(net_info.max_nodes, UDSMaxNodes);
+    // All of this came from another player.
+    const bool complete = encrypted_data0_buffer.size() >= 4 &&
+                          encrypted_data1_buffer.size() >= 4 &&
+                          encrypted_data0_buffer.size() - 4 + encrypted_data1_buffer.size() - 4 >=
+                              sizeof(BeaconData) + num_nodes * sizeof(BeaconNodeInfo);
+    if (complete) {
+        std::memcpy(oui.data(), encrypted_data0_buffer.data(), oui.size());
+    }
+    if (!complete || oui != NintendoOUI ||
+        encrypted_data0_buffer[3] != static_cast<u8>(NintendoTagId::EncryptedData0)) {
+        LOG_ERROR(Service_NWM, "A beacon that breaks off or isn't one");
+        IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
+        rb.Push(Result(0xE1211005)); // the console's answer to data with a wrong hash
+        return;
+    }
 
     std::vector<u8> beacon_data(encrypted_data0_buffer.size() - 4 + encrypted_data1_buffer.size() -
                                 4);
@@ -1582,8 +1695,6 @@ void NWM_UDS::DecryptBeaconData(Kernel::HLERequestContext& ctx) {
     std::memcpy(&beacon_header, beacon_data.data(), sizeof(beacon_header));
 
     // TODO(Subv): Verify the MD5 hash of the data and return 0xE1211005 if invalid.
-
-    const std::size_t num_nodes = net_info.max_nodes;
 
     std::vector<NodeInfo> nodes;
     nodes.reserve(num_nodes);
@@ -1739,11 +1850,36 @@ NWM_UDS::NWM_UDS(Core::System& system) : ServiceFramework("nwm::UDS"), system(sy
     } else {
         LOG_ERROR(Service_NWM, "Network isn't initalized");
     }
+    // Who is gone from the room is gone from its networks, though he never said so.
+    if (auto room_member = Network::GetRoomMember().lock()) {
+        room_information_changed =
+            room_member->BindOnRoomInformationChanged([this](const Network::RoomInformation&) {
+                const auto member = Network::GetRoomMember().lock();
+                if (!member || (member->GetState() != Network::RoomMember::State::Joined &&
+                                member->GetState() != Network::RoomMember::State::Moderator)) {
+                    return;
+                }
+                std::vector<MacAddress> here;
+                for (const auto& one : member->GetMemberInformation()) {
+                    here.push_back(one.mac_address);
+                }
+                OnRoomChanged(here);
+            });
+        room_state_changed =
+            room_member->BindOnStateChanged([this](const Network::RoomMember::State& state) {
+                if (state == Network::RoomMember::State::Idle) {
+                    OnRoomChanged({});
+                }
+            });
+    }
 }
 
 NWM_UDS::~NWM_UDS() {
-    if (auto room_member = Network::GetRoomMember().lock())
+    if (auto room_member = Network::GetRoomMember().lock()) {
         room_member->Unbind(wifi_packet_received);
+        room_member->Unbind(room_information_changed);
+        room_member->Unbind(room_state_changed);
+    }
 
     system.CoreTiming().UnscheduleEvent(beacon_broadcast_event, 0);
 }

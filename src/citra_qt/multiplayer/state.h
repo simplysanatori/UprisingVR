@@ -23,6 +23,10 @@ class MultiplayerState : public QWidget {
     Q_OBJECT;
 
 public:
+    /// AzaharVR: the program shows the room and says what goes wrong by itself now (in the headset):
+    /// no window opens for either. Null: they do.
+    static inline bool (*shown_elsewhere)() = nullptr;
+
     explicit MultiplayerState(Core::System& system, QWidget* parent, QStandardItemModel* game_list,
                               QAction* leave_room, QAction* show_room);
     ~MultiplayerState();

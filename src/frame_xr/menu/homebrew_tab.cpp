@@ -34,7 +34,8 @@ namespace Sym = ::FrameXr::Menu::Icon;
 
 namespace {
 
-constexpr float kPad = 24.0f; ///< inside the pane, as the other tabs
+using Dim::kPad;
+using Dim::kPadY;
 constexpr float kRow = 88.0f; ///< a two-line row with its buttons
 constexpr float kRowTwo = 120.0f; ///< AzaharFrame emhb: its buttons on two lines
 constexpr float kButtonH = 40.0f;
@@ -188,7 +189,7 @@ void TabMenu::DrawHomebrew(Kit& kit, const MenuModel& model, const MenuView& vie
     const HomebrewTabModel& m = model.homebrew;
     // AzaharFrame ui3: its own tab now: the whole pane, padded as the other tabs
     const Rect area = pane;
-    const Rect c{area.x0 + kPad, area.y0 + kPad, area.x1 - kPad, area.y1 - kPad};
+    const Rect c{area.x0 + kPad, area.y0 + kPadY, area.x1 - kPad, area.y1 - kPadY};
     layout.max_scroll = 0.0f;
     layout.scroll_step = kRow;
     if (m.items.empty()) {

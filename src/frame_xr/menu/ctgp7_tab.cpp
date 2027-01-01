@@ -21,7 +21,8 @@ namespace Sym = ::FrameXr::Menu::Icon;
 
 namespace {
 
-constexpr float kPad = 24.0f;     ///< inside the pane, as the other segments
+using Dim::kPad;
+using Dim::kPadY;
 constexpr float kTop = 8.0f;      ///< under the segmented button's gap
 constexpr float kBody = 16.0f;    ///< the About text (Body Medium, a step up)
 constexpr float kBodyLine = 24.0f;
@@ -161,7 +162,7 @@ std::vector<std::string> ModsSegmentLabels(bool ctgp7_shown) {
 
 void TabMenu::DrawCtgp7(Kit& kit, const MenuModel& model, const MenuView& view, const Rect& area) {
     const Ctgp7Model& m = model.mods.ctgp7;
-    const Rect c{area.x0 + kPad, area.y0 + kTop, area.x1 - kPad, area.y1 - kPad};
+    const Rect c{area.x0 + kPad, area.y0 + kTop, area.x1 - kPad, area.y1 - kPadY};
     // AzaharFrame ctgp7b: one page that scrolls as a whole (with Mods for CTGP-7 it outgrows the
     // pane); `shown` is what of it shows
     const Rect shown{area.x0, area.y0, area.x1, area.y1 - 8.0f};

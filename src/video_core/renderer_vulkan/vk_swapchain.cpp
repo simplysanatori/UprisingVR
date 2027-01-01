@@ -7,6 +7,7 @@
 #include "common/logging/log.h"
 #include "common/microprofile.h"
 #include "common/settings.h"
+#include "core/frontend/window_view.h" // AzaharVR
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/vulkan_hooks.h" // AzaharFrame
@@ -222,6 +223,9 @@ void Swapchain::SetPresentMode() {
     // can block for long on a hidden or unfocused window.
     if (VideoCore::GetXrScreenSink() != nullptr) {
         present_mode = has_mailbox ? vk::PresentModeKHR::eMailbox : vk::PresentModeKHR::eImmediate;
+        if (!use_vsync && has_immediate && Layout::g_vsync_off_with_xr) { // AzaharVR: neither waits
+            present_mode = vk::PresentModeKHR::eImmediate;
+        }
         return;
     }
 #endif

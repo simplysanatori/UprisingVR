@@ -201,6 +201,11 @@ constexpr bool LeaveOutCStickModFor(bool installed, uint32_t stored_mode, uint64
            (title == Input::KiuTurn::kTitleEur ||
             title == Input::KiuTurn::kTitleUsa); // AzaharVR: USA Rev 1 too
 }
+/// AzaharVR: the game starts on Direct Aim: a C-Stick mod installed, or Angel's Aim (the stored
+/// mode 4), which aims with the controller without one, in the versions it is made for.
+constexpr bool DirectAimFromStart(bool cstick_mod, uint64_t title, uint32_t stored_mode) {
+    return cstick_mod || (IsAngelsAimTitle(title) && stored_mode == kModeAngelsAim);
+}
 /// AzaharFrame kiu132: a C-Stick mod loaded in this run keeps Angel's Aim out (a stored 4 then
 /// plays as Other Games, as with any other code): Angel's Aim asked for now (the stored mode 4,
 /// the European game, in VR) while `mod_loaded`. The player is asked to restart the game, which
@@ -261,6 +266,9 @@ void OnGameBoot();
 /// AzaharFrame kiu132: the frontend, when a game boots (after OnGameBoot): a C-Stick mod is loaded
 /// in this run (`loaded`), or one was left out of it (`left_out`, LeaveOutCStickModFor).
 void SetCStickMod(bool loaded, bool left_out);
+/// AzaharVR: whether it is there by the game's memory, after a save state brought other code than
+/// the run's (the hooks, for a program that changes ways; a mod left out stays said as it was).
+void SetCStickModInMemory(bool loaded);
 /// AzaharFrame kiu132: a C-Stick mod is loaded in this run (Angel's Aim stays out). Any thread.
 bool CStickModLoaded();
 /// AzaharFrame kiu132: each VBlank (the hooks): the toasts, "C-Stick Mod Not Loaded" once a run
@@ -421,11 +429,43 @@ float CutsceneAngleDeg();
 /// results, menus) the 2D is a page, which stays the game's.
 void SetBattle(bool on);
 bool Battle();
+/// AzaharVR: in it the player is only seen, by the game's own camera (KiuHooks::kStands has no eye
+/// of his: the chariot).
+void SetOnlySeen(bool on);
+bool OnlySeen();
 /// AzaharFrame kiu1s: what the game's battle UI shows (kiu_ui.h), each behind its test switch and
 /// false while that is off or the UI cannot be read: a page instead of the HUD
 /// (AZAHARFRAME_KIU_PAGE, on unless 0), the pause screen (AZAHARFRAME_KIU_PAUSE_PANEL=1: the Secondary Screen
 /// comes up in front as a panel to point at). Set each VBlank by the hooks; any thread.
 void SetBattleUi(bool page, bool pause_panel, bool menu = false);
+/// AzaharVR: the game's buttons that are on its bottom screen only, while the game is in the view:
+/// that screen comes in front as the pause panel does, to point at. Only with ways, and not with
+/// the Bottom Screen on the wrist, where they are already.
+enum class ButtonsPanel : int {
+    None,
+    Pause, ///< the game stands: its pause with all its pages, a question in a battle
+    Away,  ///< the pause with its display removed, to see the battle: Display brings it back
+    Hub,   ///< the goddess's room, whose words and hearts are in the view's middle
+    Below, ///< a battle that isn't a chapter's: its way out is there, and he plays meanwhile
+};
+constexpr ButtonsPanel ButtonsPanelFor(bool on_wrist, bool battle, int menu, bool stands, bool away,
+                                       bool unknown = false) {
+    return on_wrist               ? ButtonsPanel::None
+           : battle               ? (!stands ? (unknown ? ButtonsPanel::Below : ButtonsPanel::None)
+                                     : away  ? ButtonsPanel::Away
+                                             : ButtonsPanel::Pause)
+           : menu == Ui::kMenuHub ? ButtonsPanel::Hub
+                                  : ButtonsPanel::None;
+}
+void SetButtonsPanel(ButtonsPanel panel);
+/// A battle plays that `Battle` doesn't tell of: as somebody else, or in a room.
+void SetPlaysOther(bool on);
+bool PlaysOther();
+ButtonsPanel ButtonsPanelNow();
+/// Its parts aren't laid out yet (the game's room is still loading) or it isn't up: until they are,
+/// for a moment, nothing is shown.
+void SetPanelComes(bool comes);
+bool PanelComes();
 bool BattlePage();
 /// AzaharFrame kiuhud: that page is the hub's, with AZAHARFRAME_KIU_PAGE: its 2D goes in
 /// the view as the HUD does (kiu_hud.h PageInView).
@@ -437,6 +477,24 @@ constexpr bool WholePage(bool battle, bool battle_page) {
 }
 /// The pause panel: degrees below straight ahead, across, and how far away (metres).
 inline constexpr float kPauseDownDeg = 4.0f, kPauseWidthDeg = 36.0f;
+/// AzaharVR: the hub's: below its words and hearts, which end 11 degrees down, where the pages
+/// before and after it have the bottom screen. And out of the view's middle with Remove Display, or
+/// while he plays.
+inline constexpr float kLowPanelDownDeg = 26.5f;
+constexpr float PanelDownDeg(ButtonsPanel panel) {
+    return panel == ButtonsPanel::Hub || panel == ButtonsPanel::Away || panel == ButtonsPanel::Below
+               ? kLowPanelDownDeg
+               : kPauseDownDeg;
+}
+/// With its parts laid out by the app (video_core/kiu_menu.h Table::panel) it is a wide picture
+/// without a background, straight ahead at the height of his eyes, as far away as the menus' pages
+/// before and after it: 16:9, how wide for that table, how far (metres), and degrees across: its
+/// corners are within what the eyes reach without the head.
+inline constexpr float kFloatShape = 16.0f / 9.0f, kFloatWide = kFloatShape * 240.0f / 400.0f;
+inline constexpr float kFloatDistanceM = 2.0f, kFloatWidthDeg = 58.0f;
+/// The way out while he plays: a small one, as a pull on it is no shot. Low and to the left, under
+/// what the Practice Range counts, out of the way of what he shoots at.
+inline constexpr float kOutRightDeg = -20.0f, kOutDownDeg = 32.0f, kOutWidthDeg = 12.0f;
 /// The way the head looks without its roll (x, y, z, w; x right, y up, -z ahead), at most
 /// kPanelPitchDeg up or down: a panel left where the head was stays upright and in reach.
 inline constexpr float kPanelPitchDeg = 50.0f;
@@ -521,6 +579,14 @@ constexpr bool PortraitsHere(PortraitState s, bool persistent, bool pause_panel,
 void SetMenu(int menu, bool panel);
 int MenuUp();
 bool MenuPanel();
+/// AzaharVR: a box of the game's waits for an answer outside a battle, with no menu up or over one
+/// (Ui::AsksOutside), or a film of How to Play is on: the normal two screens, as for a menu. Set
+/// each VBlank by the hooks. `film`: that film.
+/// `alone`: a box with nothing of the game's under it (Scene::kBox), one screen as for a menu.
+void SetAsks(bool asks, bool film = false, bool alone = false);
+bool Asks();
+bool LessonFilm();
+bool BoxAlone();
 /// The menu's two screens, where the head was as the first menu came up: the Secondary Screen's
 /// middle (degrees below straight ahead) and width, the Primary Screen's (above) and width. The
 /// Secondary Screen is the one pointed at: large, its middle a little below the eyes, where a
@@ -675,10 +741,54 @@ inline InPlane ToPlane(const PanelInView& p, float pitch_rad, float tan_half_x, 
     out.half_v = 0.5f * p.height / d * away / tan_half_y;
     return out;
 }
+/// AzaharFrame kiutalkplace: Portrait Side: Both Sides (vr_kiu_portraits_both, or
+/// AZAHARFRAME_KIU_PORTRAITS_BOTH=0|1): the card's place mirrored, the game's left speakers in the
+/// left one and its right ones in the right one, as one transparent quad across both (no more
+/// layers than one card). `aside`: the cards' middle, degrees to each side, never so near the middle
+/// that they reach it.
+inline constexpr float kPortraitClearDeg = 3.0f, kPortraitMostAsideDeg = 45.0f;
+constexpr float PortraitAsideDeg(bool right, float across) {
+    return std::clamp(kPortraitSideDeg + (right ? across : -across),
+                      0.5f * kPortraitWidthDeg + kPortraitClearDeg, kPortraitMostAsideDeg);
+}
+struct BothSides {
+    PanelInView panel; ///< in the head's frame
+    InPlane plane;     ///< in the screen's plane
+    float cell = 0.0f; ///< a card's share of the quad's width, at each end of it
+};
+inline BothSides PortraitsBothPlace(float aside_deg, float words_deg, float up, float pitch_rad,
+                                    float tan_half_x, float tan_half_y, float all_deg = 0.0f) {
+    BothSides b;
+    // The right card (the left one is its mirror).
+    const PanelInView p = PortraitPlace(true, words_deg, aside_deg - kPortraitSideDeg, up);
+    const float reach = std::abs(p.x) + 0.5f * p.width;
+    b.panel = PortraitPlace(true, words_deg, all_deg - kPortraitSideDeg, up);
+    b.panel.width = 2.0f * reach;
+    b.plane = ToPlane(p, pitch_rad, tan_half_x, tan_half_y);
+    const float half = b.plane.u + b.plane.half_u;
+    b.cell = half > 0.0f ? b.plane.half_u / half : 0.0f;
+    b.plane.u = tan_half_x > 0.05f // AzaharVR: `all_deg`, both to the right, one quad still
+                    ? std::tan(all_deg * 3.14159265358979f / 180.0f) / tan_half_x
+                    : 0.0f;
+    b.plane.half_u = half;
+    return b;
+}
+/// The cell of the panel's quad.
+constexpr float PanelCell(const BothSides& b, float card_width) {
+    return b.panel.width > 0.0f ? card_width / b.panel.width : 0.0f;
+}
+bool PortraitsBoth();
 /// The portraits (and the power menu with the HUD) in that plane: live switch
 /// AZAHARFRAME_KIU_WORDS_PLANE (0: as before, the portraits 0.8 m away, the power menu 8 m).
 inline constexpr const char* kSwitchWordsPlane = "AZAHARFRAME_KIU_WORDS_PLANE";
 bool WordsPlane();
+/// AzaharVR: what is with the head (the powers, the bottom screen's pieces, the portraits) is
+/// placed in the head's own space, so it holds still there on every refresh. The top screen is
+/// where the head was as its picture was drawn, and what hangs on it moves by the head's turn
+/// since, 30 to 50 ms of it. In a program of its own (Common::FrameWay::HasWays);
+/// AZAHARFRAME_KIU_HUD_LOCK=0 (test switch): on the screen, as in Azahar VR.
+inline constexpr const char* kSwitchHudLock = "AZAHARFRAME_KIU_HUD_LOCK";
+bool HudLocked();
 
 /// AzaharFrame kiuview: AZAHARFRAME_KIU_FP_FIELD, a share of the view's angle (0.5 to 1).
 inline constexpr int kMinFieldPercent = 50;

@@ -27,10 +27,10 @@ namespace {
 // lines, tonal fills a step or two over the pane.
 constexpr float kLine = 1.5f;   // dp: outlines
 constexpr float kDetail = 1.0f; // dp: bevels, frames, textures
-constexpr uint32_t kInk = Tok::kOnSurfaceVariant;
-constexpr uint32_t kShell = Tok::kSurfaceContainer;
-constexpr uint32_t kWell = Tok::kSurfaceContainerLow;
-constexpr uint32_t kPart = Tok::kSurfaceContainerHigh;
+constexpr const uint32_t& kInk = Tok::kOnSurfaceVariant;
+constexpr const uint32_t& kShell = Tok::kSurfaceContainer;
+constexpr const uint32_t& kWell = Tok::kSurfaceContainerLow;
+constexpr const uint32_t& kPart = Tok::kSurfaceContainerHigh;
 constexpr uint32_t kBezel = 0x15181C;
 constexpr uint32_t kGlass = 0x0B0E12;
 

@@ -1,18 +1,24 @@
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the misc/licenses/gplv2.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #pragma once
 
 #include <functional>
 #include <list>
+#include <memory>
+#include <mutex> // AzaharVR
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <unordered_set> // AzaharVR
 #include <vector>
 #include <boost/icl/interval_map.hpp>
 #include <tsl/robin_map.h>
 
+#include "video_core/custom_textures/custom_tex_manager.h" // AzaharVR
+#include "video_core/custom_textures/material.h" // AzaharVR
+#include "video_core/custom_textures/painted.h"  // AzaharVR
 #include "video_core/rasterizer_cache/framebuffer_base.h"
 #include "video_core/rasterizer_cache/sampler_params.h"
 #include "video_core/rasterizer_cache/surface_base.h" // AzaharFrame xfergpu: SurfaceRegions
@@ -168,6 +174,9 @@ private:
     SurfaceId FindMatch(const SurfaceParams& params, ScaleMatch match_scale_type,
                         std::optional<SurfaceInterval> validate_interval = std::nullopt);
 
+    /// Queues a surface for deletion. It can be recycled until the garbage collector deletes it.
+    void SentenceSurface(SurfaceId surface_id);
+
     /// Unregisters sentenced surfaces that have surpassed the destruction threshold.
     /// `free_all`: all of them now, else for a few milliseconds.
     void RunGarbageCollector(bool free_all = false);
@@ -189,6 +198,24 @@ private:
 
     /// Uploads a custom texture identified with hash to the target surface
     bool UploadCustomSurface(SurfaceId surface_id, SurfaceInterval interval);
+
+    /// AzaharVR: the same for one the app paints on (custom_textures/painted.h)
+    bool UploadPaintedSurface(SurfaceId surface_id, SurfaceInterval interval);
+    /// AzaharVR: those are loaded again if the app asks for it
+    void PaintAgain();
+    void ForgetPainted();
+    /// What a worker has painted since: the texture is loaded again and shows it. One a frame.
+    void TakePainted();
+    /// Reads the pack's file for this texture and paints on it, on a worker.
+    void PaintLater(const Painted::Texture& guest, u64 hash, Painted::Picture&& game,
+                    CustomTexManager::PackFile&& file);
+    struct PaintedTexture;
+    /// `picture`: rows as they are uploaded; empty: nothing to paint.
+    PaintedTexture MakePainted(u64 hash, Painted::Picture&& picture);
+    /// Every texture loaded now that `which` says yes to is loaded again when it's next drawn.
+    template <typename Func>
+    void DropTextures(Func&& which);
+    bool IsPainted(const Surface& surface) const;
 
     /// Copies pixel data in interval from the host GPU surface to the guest VRAM
     void DownloadSurface(Surface& surface, SurfaceInterval interval);
@@ -247,6 +274,15 @@ private:
     void KeepSky(SkyPair& pair, const char* why);
     std::vector<SkyPair> sky_pairs;
 
+    /// Frames a sentenced surface is kept for recycling after the runtime is done with it.
+    static constexpr u64 RECYCLE_FRAMES = 9;
+
+    struct SentencedSurface {
+        SurfaceId surface_id;
+        u64 resource_tick; ///< Runtime resource tick when the surface was sentenced.
+        u64 frame;         ///< Renderer frame when the surface was sentenced.
+    };
+
     Memory::MemorySystem& memory;
     CustomTexManager& custom_tex_manager;
     Runtime& runtime;
@@ -256,17 +292,47 @@ private:
     tsl::robin_pg_map<u64, std::vector<SurfaceId>, Common::IdentityHash<u64>> page_table;
     std::unordered_map<FramebufferParams, FramebufferId> framebuffers;
     std::unordered_map<SamplerParams, SamplerId> samplers;
-    std::list<std::pair<SurfaceId, u64>> sentenced;
+    std::list<SentencedSurface> sentenced;
     Common::SlotVector<Surface> slot_surfaces;
     Common::SlotVector<Sampler> slot_samplers;
     Common::SlotVector<Framebuffer> slot_framebuffers;
     SurfaceMap dirty_regions;
     PageMap cached_pages;
     u32 resolution_scale_factor;
+    u8 sample_count;
     FramebufferParams fb_params;
     Settings::TextureFilter filter;
     bool dump_textures;
     bool use_custom_textures;
+    // AzaharVR: custom_textures/painted.h. A texture's bytes' hash, to what was painted.
+    struct PaintedTexture {
+        std::unique_ptr<CustomTexture> texture; ///< none: nothing to paint
+        std::unique_ptr<Material> material;
+    };
+    std::unordered_map<u64, PaintedTexture> painted;
+    struct PaintedFrom {
+        Painted::Picture game;
+        Painted::Picture under; ///< what is painted on; empty: it can't be
+    };
+    /// By the same hash; as long as the painter and the pack stay.
+    std::unordered_map<u64, PaintedFrom> painted_from;
+    std::vector<PaintedTexture> painted_before; ///< surfaces may still name them
+    /// Where the workers leave what they painted. They only know it weakly: with another painter,
+    /// other buttons or another pack it's let go, and what comes late has nowhere to go.
+    struct PaintedLater {
+        struct Done {
+            Painted::Texture guest;
+            u64 hash;
+            PaintedFrom from;
+            Painted::Picture picture; ///< rows as they are uploaded; empty: nothing to paint
+        };
+        std::mutex mutex;
+        std::vector<Done> done;
+    };
+    std::shared_ptr<PaintedLater> painted_later;
+    std::unordered_set<u64> painting; ///< by the same hash: a worker has it
+    const Painted::Painter* painter{};
+    u32 painted_again{};
 };
 
 } // namespace VideoCore

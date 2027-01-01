@@ -15,6 +15,7 @@
 #include <vector>
 #include "common/frame_emu_poll.h" // AzaharFrame kiuaim2
 #include "common/frame_test_switches.h" // AzaharFrame kiufix: AZAHARFRAME_KIU_LIGHTGUN_TRACE
+#include "common/frame_way.h" // AzaharVR
 #include "common/logging/log.h"
 #include "core/core.h"
 #include "core/core_timing.h"
@@ -52,6 +53,7 @@ int64_t NowNs() {
 struct Probe {
     const Kernel::Process* process = nullptr;
     uint64_t title = 0;
+    uint32_t loads = 0; ///< AzaharVR: Common::FrameWay::LoadsSeen() when this began
     uint32_t run = 0; ///< AzaharFrame kiufix2: Kiu::FirstPerson::RunCount() when this began
     ModAddresses addr;
     bool scanned = false;
@@ -230,7 +232,9 @@ bool ReadReticle(Probe& p, Input::ReticleReading& r, std::string& why) {
         return false;
     }
     const uint64_t title = process->codeset->program_id;
-    if (process.get() != p.process || title != p.title || p.run != Kiu::FirstPerson::RunCount()) {
+    if (process.get() != p.process || title != p.title || p.run != Kiu::FirstPerson::RunCount() ||
+        p.loads != Common::FrameWay::LoadsSeen()) {
+        p.loads = Common::FrameWay::LoadsSeen(); // AzaharVR
         p.process = process.get();
         p.title = title;
         p.run = Kiu::FirstPerson::RunCount();

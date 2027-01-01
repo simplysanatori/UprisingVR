@@ -310,6 +310,9 @@ if(ENABLE_SDL2)
     target_compile_definitions(citra_qt PRIVATE HAVE_SDL2)
 endif()
 
+# AzaharVR: the app's end while a question is open
+target_sources(citra_qt PRIVATE frame_ending.cpp frame_ending.h)
+
 create_target_directory_groups(citra_qt)
 
 target_link_libraries(citra_qt PRIVATE audio_core citra_common citra_core input_common network video_core)
@@ -348,6 +351,9 @@ if (ENABLE_FRAME_XR) # AzaharFrame
     target_sources(citra_qt PRIVATE frame_homebrew.cpp frame_homebrew.h frame_emerald.cpp
                                     frame_emerald.h frame_handheld_homebrew.cpp
                                     frame_handheld_homebrew.h)
+    # AzaharVR dqxi: the English Dragon Quest XI package, and where the player's game files are.
+    target_sources(citra_qt PRIVATE frame_dqxi.cpp frame_dqxi.h frame_game_source.cpp
+                                    frame_game_source.h)
     # AzaharFrame ctgp7: the Mods tab's CTGP-7 segment, the Qt side.
     target_sources(citra_qt PRIVATE frame_ctgp7.cpp frame_ctgp7.h)
     # AzaharFrame qtfit: Configure > Controls > VR Gamepads (controller-mappings.txt)
@@ -404,10 +410,13 @@ endif()
 if (ENABLE_FRAME_XR AND ENABLE_TESTS AND NOT WIN32 AND NOT ANDROID)
     add_executable(frame_qt_config_tests ../tests/frame_xr/console_settings.cpp
                                          configuration/config.cpp configuration/config.h
-                                         uisettings.cpp uisettings.h)
+                                         uisettings.cpp uisettings.h
+                                         # AzaharVR: the logins for covers
+                                         ../tests/frame_xr/cover_logins_qt.cpp
+                                         frame_cover_logins.cpp frame_cover_logins.h)
     target_link_libraries(frame_qt_config_tests PRIVATE audio_core citra_common citra_core
                           input_common network video_core frame_xr catch2 Qt6::Widgets
-                          Boost::boost nihstro-headers Threads::Threads ${PLATFORM_LIBRARIES})
+                          httplib Boost::boost nihstro-headers Threads::Threads ${PLATFORM_LIBRARIES})
     target_include_directories(frame_qt_config_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
     add_test(NAME frame_qt_config_tests COMMAND frame_qt_config_tests)
 endif()
@@ -416,6 +425,7 @@ endif()
 # platform (tests/frame_xr/offscreen_modal.cpp).
 if (ENABLE_FRAME_XR AND ENABLE_TESTS AND NOT WIN32 AND NOT ANDROID)
     add_executable(frame_qt_tests ../tests/frame_xr/offscreen_modal.cpp frame_offscreen.cpp
+                                  ../tests/frame_xr/ending.cpp frame_ending.cpp frame_ending.h # AzaharVR
                                   ../tests/frame_xr/update_prompt.cpp update_prompt.cpp # AzaharVR updatecheck
                                   ../tests/frame_xr/open_link.cpp frame_open_link.cpp frame_open_link.h
                                   frame_offscreen.h
@@ -489,7 +499,8 @@ if (ENABLE_ALT_CORES)
         frame_alt_cheats.h # lane/cheats-dl
         frame_alt_mods.cpp frame_alt_mods.h)
     if (ENABLE_FRAME_XR) # the VR menu's Games tab, the Qt side
-        target_sources(citra_qt PRIVATE frame_games.cpp frame_games.h)
+        target_sources(citra_qt PRIVATE frame_games.cpp frame_games.h
+            frame_cover_logins.cpp frame_cover_logins.h)
     endif()
 endif()
 

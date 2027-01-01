@@ -16,6 +16,7 @@
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_shader_list.h"
 #include "video_core/shader/generator/pica_fs_config.h"
 #include "video_core/shader/generator/profile.h"
 #include "video_core/shader/generator/shader_gen.h"
@@ -31,10 +32,17 @@ public:
     void Init(const std::atomic_bool& stop_loading,
               const VideoCore::DiskResourceLoadCallback& callback);
 
+    /// AzaharVR: instead of Init, before a game runs: builds the pipelines of the store and of
+    /// `list` and lets go of each, for the driver pipeline cache. What the store doesn't have goes
+    /// into it once it's built, so it's whole whenever this ends. False when it was stopped.
+    bool Prepare(const ShaderList& list, const PrepareHow& how, const std::string& pieces,
+                 PrepareProgress& progress);
+
     std::optional<std::pair<u64, Shader* const>> UseProgrammableVertexShader(
         const Pica::RegsInternal& regs, Pica::ShaderSetup& setup, const VertexLayout& layout);
     std::optional<std::pair<u64, Shader* const>> UseFragmentShader(
-        const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user);
+        const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user,
+        const Pica::Shader::FragmentSavings& savings);
     std::optional<std::pair<u64, Shader* const>> UseFixedGeometryShader(
         const Pica::RegsInternal& regs);
 
@@ -157,13 +165,13 @@ private:
     static_assert(sizeof(GSConfigEntry) == 48);
 
     struct PLConfigEntry {
-        static constexpr u8 EXPECTED_VERSION = 0;
+        static constexpr u8 EXPECTED_VERSION = 1;
 
         u64 version; // Surprise tool that can help us later
 
         StaticPipelineInfo pl_info;
     };
-    static_assert(sizeof(PLConfigEntry) == 152);
+    static_assert(sizeof(PLConfigEntry) == 160);
 
     class CacheFile;
     class CacheEntry {
@@ -352,6 +360,35 @@ private:
 
     void AppendPLConfig(CacheFile& file, const PLConfigEntry& entry, u64 config_id);
 
+    /// The shaders of a config, new ones with their work set but not queued; null when there's none
+    /// for it.
+    Shader* VertexShaderFor(const Pica::ShaderSetup& setup,
+                            const Pica::Shader::Generator::PicaVSConfig& config, u64 config_hash,
+                            bool& is_new);
+    Shader& FragmentShaderFor(const Pica::Shader::FSConfig& config,
+                              const Pica::Shader::UserConfig& user, u64 config_hash, bool& is_new,
+                              CacheFile& file);
+    Shader* GeometryShaderFor(const Pica::Shader::Generator::PicaFixedGSConfig& config,
+                              u64 config_hash, bool& is_new);
+    /// False when one the pipeline needs isn't there.
+    bool FindShaders(const StaticPipelineInfo& info, u64 id,
+                     std::array<Shader*, MAX_SHADER_STAGES>& shaders);
+
+    /// AzaharVR, with g_names_by_use: `config` named by the program alone, when its shader
+    /// is the same. `used` gets that program.
+    void NameByUsedProgram(Pica::Shader::Generator::PicaVSConfig& config,
+                           const Pica::ShaderSetup& setup,
+                           std::unique_ptr<Pica::ShaderSetup>& used) const;
+    /// The same for a stored one, whose shader is known.
+    void NameStored(const VSConfigEntry& entry, Shader* shader,
+                    const std::unordered_map<u64, size_t>& programs,
+                    std::vector<std::pair<u64, Shader*>>& named);
+    /// A stored fragment shader under the name of what it uses. True when that's another name:
+    /// then it's there under it, and the config is kept for the pipelines that have the old one.
+    bool NameStored(const CacheEntry& cached, CacheFile* regenerate_file);
+    /// A stored pipeline under the names above.
+    void NameStored(StaticPipelineInfo& info) const;
+
     CacheFile vs_cache;
     CacheFile fs_cache;
     CacheFile gs_cache;
@@ -363,6 +400,7 @@ private:
     std::unordered_map<u64, Shader> programmable_vertex_cache;
     std::unordered_map<u64, Shader*> programmable_vertex_map;
     std::unordered_set<u64> known_vertex_programs;
+    std::unordered_map<u64, u64> used_names; ///< AzaharVR: config's id: its id by what it uses
 
     std::unordered_map<u64, Shader> fragment_shaders;
 
@@ -373,8 +411,10 @@ private:
         graphics_pipelines;
     std::unordered_set<u64> known_graphic_pipelines;
     std::vector<GraphicsPipeline*> loaded_cached_pipelines;
-    u32 cached_from_driver = 0;   ///< AzaharFrame flash3
-    u32 cached_in_background = 0; ///< AzaharFrame flash3
+    std::unordered_set<u64> stored_pipelines; ///< AzaharVR: with g_built_at_start, OptimizedHash
+    std::vector<StaticPipelineInfo>* only_read{}; ///< AzaharVR: InitPLCache builds none (Prepare)
+    u32 cached_from_driver = 0;                   ///< AzaharFrame flash3
+    u32 cached_in_background = 0;                 ///< AzaharFrame flash3
 };
 
 } // namespace Vulkan

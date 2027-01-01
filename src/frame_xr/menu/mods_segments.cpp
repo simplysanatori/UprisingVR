@@ -29,6 +29,7 @@
 // No sections and no subheaders. A question (a conflict, deleting your own files) is a Material
 // basic dialog over the whole panel.
 
+#include "common/frame_app.h" // AzaharVR appnames
 #include "common/frame_product.h"
 #include "frame_xr/menu/mods_segments.h"
 
@@ -47,7 +48,10 @@ namespace Sym = ::FrameXr::Menu::Icon;
 
 namespace {
 
-constexpr float kPad = 24.0f;     ///< inside the pane, as the other tabs
+using Dim::kPad;
+using Dim::kPadY;
+using Dim::kRowOut;
+using Dim::kSwitchW;
 constexpr float kTop = 8.0f;      ///< under the segmented button's gap
 constexpr float kRow1 = 48.0f;    ///< a one-line row
 constexpr float kRow2 = 64.0f;    ///< a row with a supporting line
@@ -65,9 +69,8 @@ constexpr float kCatalog1NameY = 26.0f, kCatalog1ByY = 54.0f;
 constexpr float kLinkNameDy = -5.0f;  ///< the name 16 dp over the middle (RowText puts it 11 up)
 constexpr float kLinkLineDy = 3.0f;   ///< "Created by" 16 dp under the middle (CreatedBy: 13 down)
 constexpr float kDividerH = 17.0f; ///< a 1 dp divider and 8 dp each side
-constexpr float kBarH = 48.0f;    ///< a top bar's buttons
+const float& kBarH = Dim::kControlH; ///< a top bar's buttons
 constexpr float kButtonH = 40.0f; ///< a button in a row (its target is 48)
-constexpr float kSwitchW = 52.0f;
 constexpr float kLeading = 40.0f; ///< a leading radio button (24) and its gap (16)
 constexpr float kTrailGap = 16.0f;
 constexpr float kNameGap = 24.0f;
@@ -75,8 +78,6 @@ constexpr float kSmall = 14.0f;   ///< Body Small, one step up as the menu's typ
 constexpr float kSnackH = 48.0f;  ///< Material's one-line snackbar
 constexpr float kSnackGap = 16.0f;
 constexpr float kPi = 3.14159265f;
-/// Material's inverse primary (the snackbar's action), SchemeTonalSpot 2021, dark, seed #9CC9FF.
-constexpr uint32_t kInversePrimary = 0x35618E;
 constexpr const char* kRestartText = "Restart the Game to Apply";
 
 /// The tab's scroll (the three segments share it).
@@ -185,7 +186,7 @@ void RowText(Kit& kit, float x, float right, float cy, const std::string& name, 
     if (!detail.empty()) {
         kit.TextSized(x, cy + 13.0f + kit.CapHeightSized(kSmall, false) * 0.5f, kSmall, false,
                       detail_error ? Tok::kError : Tok::kOnSurfaceVariant,
-                      kit.Fit(Type::Tooltip, detail, right - x), 0, op);
+                      kit.FitSized(kSmall, detail, right - x), 0, op);
     }
 }
 
@@ -201,9 +202,10 @@ Rect CreatedBy(Kit& kit, float x, float right, float cy, const std::string& auth
     Rect r{};
     if (!author.empty()) {
         if (created_by) { // AzaharFrame zipinstall: Download Packs shows the author alone
-            at += kit.TextSized(at, base, kSmall, false, Tok::kOnSurfaceVariant, "Created by ", 0, op);
+            at += kit.TextSized(at, base, kSmall, false, Tok::kOnSurfaceVariant, "Created by ", 0,
+                                op);
         }
-        const std::string name = kit.Fit(Type::Tooltip, author, std::max(24.0f, right - at));
+        const std::string name = kit.FitSized(kSmall, author, std::max(24.0f, right - at));
         const float w = kit.TextSized(at, base, kSmall, false,
                                       link ? Tok::kPrimary : Tok::kOnSurfaceVariant, name, 0, op);
         if (link) {
@@ -217,7 +219,7 @@ Rect CreatedBy(Kit& kit, float x, float right, float cy, const std::string& auth
     if (!rest.empty() && right - at > 24.0f) {
         const std::string text = (at > x ? " \u00b7 " : "") + rest;
         kit.TextSized(at, base, kSmall, false, rest_error ? Tok::kError : Tok::kOnSurfaceVariant,
-                      kit.Fit(Type::Tooltip, text, right - at), 0, op);
+                      kit.FitSized(kSmall, text, right - at), 0, op);
     }
     return r;
 }
@@ -242,7 +244,7 @@ BylineFit FitByline(const Kit& kit, float width, const std::string& author, bool
     float lead_w = 0.0f;
     if (!author.empty()) {
         const float cb = created_by ? kit.TextWidthSized(kSmall, false, "Created by ") : 0.0f;
-        f.author = kit.Fit(Type::Tooltip, author, std::max(24.0f, width - cb));
+        f.author = kit.FitSized(kSmall, author, std::max(24.0f, width - cb));
         lead_w = cb + kit.TextWidthSized(kSmall, false, f.author);
     }
     std::vector<float> widths;
@@ -291,9 +293,52 @@ Rect DrawByline(Kit& kit, float x, float right, float y1, float y2, const Byline
         }
         at += kit.TextSized(at, base, kSmall, false,
                             f.index[i] == error_part ? Tok::kError : Tok::kOnSurfaceVariant,
-                            kit.Fit(Type::Tooltip, text, right - at), 0, op);
+                            kit.FitSized(kSmall, text, right - at), 0, op);
     }
     return r;
+}
+
+/// AzaharVR: a pack's line ("author · version · PNG · 81 MB · ...") in its parts, so it can go on
+/// to a second one.
+BylineFit PackLine(const Kit& kit, const std::string& detail, float width) {
+    constexpr std::string_view kDot = " \u00b7 ";
+    std::vector<std::string> parts;
+    std::size_t at = detail.find(kDot);
+    const std::string lead = detail.substr(0, at);
+    while (at != std::string::npos) {
+        const std::size_t from = at + kDot.size();
+        at = detail.find(kDot, from);
+        parts.push_back(detail.substr(from, at == std::string::npos ? at : at - from));
+    }
+    return FitByline(kit, width, lead, false, parts);
+}
+
+/// AzaharVR: where a pack's text ends, left of its buttons (DrawTextures puts them there).
+float PackTextRight(const Kit& kit, const TexturePackItem& p, float x1) {
+    float right = x1, trail = x1;
+    if (p.can_delete) {
+        trail = x1 - ButtonWidth(kit, LabelFor(Id::PackDelete), false, 12.0f);
+        right = trail + 12.0f - kNameGap;
+        trail -= 8.0f;
+    }
+    if (p.customize) {
+        right =
+            trail - ButtonWidth(kit, LabelFor(Id::PackCustomize), true, 12.0f) + 12.0f - kNameGap;
+    }
+    return right;
+}
+
+/// AzaharVR: a description of a pack or a mod in the strip: three lines at most, whole sentences.
+std::string StripNote(const Kit& kit, const std::string& text) {
+    constexpr std::size_t kLines = 3;
+    const float w = kit.StripTextWidth();
+    const std::string some = WholeSentences(
+        text, [&](const std::string& s) { return kit.TooltipLines(s, w).size() <= kLines; });
+    if (!some.empty()) {
+        return some;
+    }
+    const auto lines = kit.TooltipLines(text, w - 20.0f);
+    return lines[0] + " " + lines[1] + " " + lines[2] + "\u2026";
 }
 
 /// AzaharFrame ui3: a catalog row's height: one byline line or two.
@@ -302,8 +347,16 @@ float CatalogRowH(const Kit& kit, float width, const std::string& author,
     return FitByline(kit, width, author, true, parts).Wraps() ? kRowCatalog : kRowCatalog1;
 }
 
+/// In one column a mod made for another version has its version's chip alone, in the error colour.
+bool VersionSaysIt(const ModOffer& o) {
+    return Dim::kOneColumn && o.mismatch && o.region_chip.empty() && !o.version.empty();
+}
+
 /// AzaharFrame ui3: the width of the "Not for Your Version" and region chips (CompatChips).
 float CompatChipsWidth(const Kit& kit, const std::string& region) {
+    if (Dim::kOneColumn && !region.empty()) {
+        return kit.TextWidth(Type::Label, region) + 24.0f;
+    }
     float w = kit.TextWidth(Type::Label, kNotForYourVersion) + 24.0f;
     if (!region.empty()) {
         w += kit.TextWidth(Type::Label, region) + 24.0f + 8.0f;
@@ -324,7 +377,7 @@ struct NoteTip {
 NoteTip MakeNoteTip(const Kit& kit, const std::string& text, const Rect& row, const Rect& list,
                     const Rect& area, float name_x0, float name_x1) {
     NoteTip t;
-    t.text = text;
+    t.text = Dim::kStripH > 0.0f ? StripNote(kit, text) : text;
     const float left = std::max(area.x0 + 4.0f, name_x0 - 12.0f);
     t.max_w = std::max(200.0f, std::min(name_x1 - left, 560.0f));
     const auto lines = kit.TooltipLines(text, t.max_w - 20.0f);
@@ -362,21 +415,25 @@ NoteTip MakeChipTip(const Kit& kit, const std::string& text, const Rect& chip, c
 
 /// AzaharFrame compat: "Not for Your Version" (filled, the error container) and the region chip
 /// (outlined in the error colour, as the Cheats rows' version chip), right-aligned at `right`;
-/// returns where they start (`right` when there is none) and sets `chips` to their extent.
+/// returns where they start (`right` when there is none) and sets `chips` to their extent. In a
+/// look's narrower pane only the region's, filled, so the name has room; the tooltip has the rest.
 float CompatChips(Kit& kit, float right, float cy, const std::string& region, Rect* chips) {
-    constexpr float kChipH = 32.0f, kChipPad = 12.0f, kGap = 8.0f;
+    constexpr float kChipPad = 12.0f, kGap = 8.0f;
+    using Dim::kChipH;
     float x = right;
-    if (!region.empty()) {
+    const bool one = Dim::kOneColumn && !region.empty();
+    if (!region.empty() && !one) {
         const float w = kit.TextWidth(Type::Label, region) + kChipPad * 2.0f;
         const Rect r{x - w, cy - kChipH * 0.5f, x, cy + kChipH * 0.5f};
         kit.Stroke(r, 8.0f, 1.0f, Tok::kError);
         kit.TextMid(r.Cx(), cy, Type::Label, Tok::kError, region, 1);
         x = r.x0 - kGap;
     }
-    const float w = kit.TextWidth(Type::Label, kNotForYourVersion) + kChipPad * 2.0f;
+    const std::string only = one ? region : kNotForYourVersion;
+    const float w = kit.TextWidth(Type::Label, only) + kChipPad * 2.0f;
     const Rect r{x - w, cy - kChipH * 0.5f, x, cy + kChipH * 0.5f};
     kit.Fill(r, 8.0f, Tok::kErrorContainer);
-    kit.TextMid(r.Cx(), cy, Type::Label, Tok::kOnErrorContainer, kNotForYourVersion, 1);
+    kit.TextMid(r.Cx(), cy, Type::Label, Tok::kOnErrorContainer, only, 1);
     if (chips) {
         *chips = {r.x0, cy - kChipH * 0.5f, right, cy + kChipH * 0.5f};
     }
@@ -436,13 +493,15 @@ void EmptyState(Kit& kit, const Rect& area, char32_t icon, bool ring, int spin,
     if (!line.empty()) {
         y += 8.0f;
         kit.TextSized(area.Cx(), y + 15.0f, kSmall, false, Tok::kOnSurfaceVariant,
-                      kit.Fit(Type::Tooltip, line, area.W()), 1);
+                      kit.FitSized(kSmall, line, area.W()), 1);
     }
 }
 
 /// Words of `s` in lines at most `width` wide (at most `max_lines`, the last one cut to fit).
-std::vector<std::string> Wrap(const Kit& kit, const std::string& s, float size, bool medium,
-                              float width, int max_lines) {
+/// `measure`: a text's width.
+template <typename Measure>
+std::vector<std::string> WrapBy(const std::string& s, float width, int max_lines,
+                                const Measure& measure) {
     std::vector<std::string> lines;
     // AzaharFrame advfix: a '\n' starts a new line (a notice's reason line)
     std::size_t para = 0;
@@ -461,7 +520,7 @@ std::vector<std::string> Wrap(const Kit& kit, const std::string& s, float size, 
             }
             const std::string word = p.substr(at, end - at);
             const std::string next = line.empty() ? word : line + " " + word;
-            if (!line.empty() && kit.TextWidthSized(size, medium, next) > width) {
+            if (!line.empty() && measure(next) > width) {
                 lines.push_back(line);
                 line = word;
             } else {
@@ -481,12 +540,22 @@ std::vector<std::string> Wrap(const Kit& kit, const std::string& s, float size, 
         }
         lines.resize(static_cast<std::size_t>(max_lines));
         // Fit cuts with an ellipsis; Tooltip is the 14 dp style, so cut by the ratio of sizes.
-        while (last.size() > 1 && kit.TextWidthSized(size, medium, last + "…") > width) {
+        while (last.size() > 1 && measure(last + "…") > width) {
             last.pop_back();
         }
         lines.back() = last + "…";
     }
     return lines;
+}
+std::vector<std::string> Wrap(const Kit& kit, const std::string& s, float size, bool medium,
+                              float width, int max_lines) {
+    return WrapBy(s, width, max_lines,
+                  [&](const std::string& t) { return kit.TextWidthSized(size, medium, t); });
+}
+std::vector<std::string> WrapIn(const Kit& kit, Face face, const std::string& s, float size,
+                                float width, int max_lines) {
+    return WrapBy(s, width, max_lines,
+                  [&](const std::string& t) { return kit.TextWidthIn(face, size, t); });
 }
 
 /// AzaharFrame compat: "This May Not Work" for the row the view asks about ("" kind None when
@@ -575,6 +644,13 @@ ModsDialog CompatConfirmDialog(const MenuModel& model, const MenuView& view) {
         if (o && o->name == c.key && !o->version_note.empty()) {
             return {ModsDialogKind::Mismatch, CheatMismatchBody(o->version_note), "Turn On Anyway"};
         }
+    } else if (c.id == Id::DeleteCheat) { // AzaharVR
+        const CheatItem* o = At(model.mods.cheats.cheats, c.index);
+        if (o && o->name == c.key && CanDeleteCheat(*o) && CheatsDeletePage(model, view)) {
+            return {ModsDialogKind::DeleteCheat, o->name,
+                    o->source == CheatSource::User ? "You'd need its code to add it again."
+                                                   : "You can download it again."};
+        }
     }
     return {};
 }
@@ -660,6 +736,22 @@ std::string DownloadsText(uint64_t count) {
     return "50K+ Downloads";
 }
 
+std::string WholeSentences(const std::string& text,
+                           const std::function<bool(const std::string&)>& fits) {
+    if (fits(text)) {
+        return text;
+    }
+    std::string last;
+    for (std::size_t at = text.find(". "); at != std::string::npos; at = text.find(". ", at + 1)) {
+        const std::string some = text.substr(0, at + 1);
+        if (!fits(some)) {
+            break;
+        }
+        last = some;
+    }
+    return last;
+}
+
 std::size_t BylineSplit(float lead_w, const std::vector<float>& part_w, float sep_w, float width) {
     float at = lead_w;
     std::size_t n = 0;
@@ -686,7 +778,7 @@ std::string CountWithCommas(uint64_t n) { // AzaharFrame ui3
 }
 
 std::string OptimizeNudgeText(const std::string& pack) {
-    return "Optimize " + pack + " for " + Common::FrameProduct::kHeadset + "?";
+    return "Optimize " + pack + " for " + Common::FrameApp::Device() + "?";
 }
 
 std::string UpdateNoteText(const std::string& pack) {
@@ -736,7 +828,7 @@ OptimizeRowText OptimizeText(const PackOptimize& o) {
         t.button = 1;
         break;
     case OptimizeState::Optimized:
-        t.title = std::string("Optimized for ") + Common::FrameProduct::kHeadset +
+        t.title = std::string("Optimized for ") + Common::FrameApp::Device() +
                   " \u00b7 ASTC" + size;
         if (o.original_removed) { // AzaharFrame ui3: nothing to go back to
             t.title += " \u00b7 Original Removed";
@@ -762,6 +854,8 @@ namespace {
 constexpr const char* kDeleteBoth = "Deletes the optimized pack and the original PNG pack.";
 constexpr const char* kDeleteOtherAzahar =
     "It's in another Azahar's folder, and that Azahar uses it too.";
+/// draft (AzaharVR appnames): in an app that isn't Azahar
+constexpr const char* kDeleteAzahar = "It's in Azahar's folder, and Azahar uses it too.";
 constexpr const char* kDeleteShared = "Another game uses it too.";
 constexpr const char* kDeleteDownload = "You can download it again.";
 constexpr const char* kDeleteZip = "You can install it again from its zip.";
@@ -776,7 +870,8 @@ std::string DeletePackBody(const DeletePackText& text) {
         }
     };
     add(text.both, kDeleteBoth); // AzaharFrame texrow
-    add(text.other_azahar, kDeleteOtherAzahar);
+    const bool azahar = Common::FrameApp::Get().short_name == std::string_view("Azahar");
+    add(text.other_azahar, azahar ? kDeleteOtherAzahar : kDeleteAzahar);
     add(text.shared, kDeleteShared);
     add(text.origin == PackOrigin::Download, kDeleteDownload);
     add(text.origin == PackOrigin::Zip, kDeleteZip);
@@ -942,7 +1037,7 @@ float OfferTextRight(const Kit& kit, const ModOffer& o, float x1, float manage =
     if (!o.version.empty()) {
         name_right = right - 16.0f - (kit.TextWidth(Type::Label, o.version) + 24.0f) - kNameGap;
     }
-    if (o.mismatch) {
+    if (o.mismatch && !VersionSaysIt(o)) {
         const float start = name_right + kNameGap - (o.version.empty() ? 16.0f : 8.0f);
         name_right = start - CompatChipsWidth(kit, o.region_chip) - kNameGap;
     }
@@ -1014,14 +1109,15 @@ std::string SizeText(uint64_t bytes) {
 // Shared: the snackbar and the dialog
 
 float TabMenu::DrawRestartSnackbar(Kit& kit, const MenuView& view, const Rect& area, const std::string& text) {
-    const Rect c{area.x0 + kPad, area.y0, area.x1 - kPad, area.y1};
+    const Rect c = Wide({area.x0 + kPad, area.y0, area.x1 - kPad, area.y1});
     const Rect bar{c.x0, area.y1 - kSnackGap - kSnackH, c.x1, area.y1 - kSnackGap};
-    kit.Fill(bar, 4.0f, Tok::kInverseSurface); // Material: extra-small corners
+    kit.Card(bar, CardKind::Snackbar, 4.0f, Tok::kInverseSurface, 1.0f, Tok::kInverseOnSurface,
+             State::Rest); // Material: extra-small corners
     const std::string action = LabelFor(Id::RestartGame);
     const float aw = kit.TextWidth(Type::Label, action) + 24.0f;
     const Rect a{bar.x1 - 8.0f - aw, bar.Cy() - 20.0f, bar.x1 - 8.0f, bar.Cy() + 20.0f};
-    kit.StateLayer(a, 20.0f, kInversePrimary, StateOf(view, {Id::RestartGame}));
-    kit.TextMid(a.Cx(), bar.Cy(), Type::Label, kInversePrimary, action, 1);
+    kit.StateLayer(a, 20.0f, Tok::kInversePrimary, StateOf(view, {Id::RestartGame}));
+    kit.TextMid(a.Cx(), bar.Cy(), Type::Label, Tok::kInversePrimary, action, 1);
     AddHit({a.x0, bar.y0, a.x1, bar.y1}, {Id::RestartGame}, area);
     kit.TextSized(bar.x0 + 16.0f, bar.Cy() + kit.CapHeightSized(16.0f, false) * 0.5f, 16.0f,
                   false, Tok::kInverseOnSurface, text.empty() ? std::string(kRestartText) : text);
@@ -1044,18 +1140,19 @@ std::string TurnedOffText(const std::vector<std::string>& names) {
 
 float TabMenu::DrawTurnedOffSnackbar(Kit& kit, const MenuView& view, const Rect& area,
                                      const std::vector<std::string>& names, float bottom) {
-    const Rect c{area.x0 + kPad, area.y0, area.x1 - kPad, area.y1};
+    const Rect c = Wide({area.x0 + kPad, area.y0, area.x1 - kPad, area.y1});
     const std::string action = LabelFor(Id::TurnBackOn);
     const float aw = kit.TextWidth(Type::Label, action) + 24.0f;
     const float text_w = c.W() - 16.0f - 8.0f - aw - 8.0f;
-    const auto lines = Wrap(kit, TurnedOffText(names), 16.0f, false, text_w, 2);
-    const float h = lines.size() > 1 ? 68.0f : kSnackH;
+    const auto lines = Wrap(kit, TurnedOffText(names), 16.0f, false, text_w, Dim::kOneColumn ? 4 : 2);
+    const float h = lines.size() > 1 ? 28.0f + 20.0f * static_cast<float>(lines.size()) : kSnackH;
     const float y1 = std::min(bottom, area.y1 - kSnackGap);
     const Rect bar{c.x0, y1 - h, c.x1, y1};
-    kit.Fill(bar, 4.0f, Tok::kInverseSurface);
+    kit.Card(bar, CardKind::Snackbar, 4.0f, Tok::kInverseSurface, 1.0f, Tok::kInverseOnSurface,
+             State::Rest);
     const Rect a{bar.x1 - 8.0f - aw, bar.Cy() - 20.0f, bar.x1 - 8.0f, bar.Cy() + 20.0f};
-    kit.StateLayer(a, 20.0f, kInversePrimary, StateOf(view, {Id::TurnBackOn}));
-    kit.TextMid(a.Cx(), bar.Cy(), Type::Label, kInversePrimary, action, 1);
+    kit.StateLayer(a, 20.0f, Tok::kInversePrimary, StateOf(view, {Id::TurnBackOn}));
+    kit.TextMid(a.Cx(), bar.Cy(), Type::Label, Tok::kInversePrimary, action, 1);
     AddHit({a.x0, bar.y0, a.x1, bar.y1}, {Id::TurnBackOn}, area);
     const float lh = 20.0f;
     float ty = bar.Cy() - lh * static_cast<float>(lines.size()) * 0.5f;
@@ -1070,7 +1167,7 @@ float TabMenu::DrawTurnedOffSnackbar(Kit& kit, const MenuView& view, const Rect&
 // AzaharFrame ui3: Material's snackbar with one action (one line, two when the text needs it).
 float TabMenu::DrawActionSnackbar(Kit& kit, const MenuView& view, const Rect& area,
                                   const std::string& text, Id action_id, float bottom) {
-    const Rect c{area.x0 + kPad, area.y0, area.x1 - kPad, area.y1};
+    const Rect c = Wide({area.x0 + kPad, area.y0, area.x1 - kPad, area.y1});
     const std::string action = LabelFor(action_id);
     const float aw = kit.TextWidth(Type::Label, action) + 24.0f;
     const float text_w = c.W() - 16.0f - 8.0f - aw - 8.0f;
@@ -1078,10 +1175,11 @@ float TabMenu::DrawActionSnackbar(Kit& kit, const MenuView& view, const Rect& ar
     const float h = lines.size() > 1 ? 68.0f : kSnackH;
     const float y1 = std::min(bottom, area.y1 - kSnackGap);
     const Rect bar{c.x0, y1 - h, c.x1, y1};
-    kit.Fill(bar, 4.0f, Tok::kInverseSurface);
+    kit.Card(bar, CardKind::Snackbar, 4.0f, Tok::kInverseSurface, 1.0f, Tok::kInverseOnSurface,
+             State::Rest);
     const Rect a{bar.x1 - 8.0f - aw, bar.Cy() - 20.0f, bar.x1 - 8.0f, bar.Cy() + 20.0f};
-    kit.StateLayer(a, 20.0f, kInversePrimary, StateOf(view, {action_id}));
-    kit.TextMid(a.Cx(), bar.Cy(), Type::Label, kInversePrimary, action, 1);
+    kit.StateLayer(a, 20.0f, Tok::kInversePrimary, StateOf(view, {action_id}));
+    kit.TextMid(a.Cx(), bar.Cy(), Type::Label, Tok::kInversePrimary, action, 1);
     AddHit({a.x0, bar.y0, a.x1, bar.y1}, {action_id}, area);
     const float lh = 20.0f;
     float ty = bar.Cy() - lh * static_cast<float>(lines.size()) * 0.5f;
@@ -1117,7 +1215,8 @@ float TabMenu::DrawOptimizeRow(Kit& kit, const PackOptimize& o, const MenuView& 
         const std::string label = LabelFor(id);
         const float w = ButtonWidth(kit, label, false, tonal ? 24.0f : 12.0f);
         // a text button's own padding lines its label up with the edge
-        const float edge = tonal ? x1 : x1 + 12.0f;
+        const float edge =
+            tonal || CurrentLook().parts.button ? Wide({x0, y, x1, y}).x1 : x1 + 12.0f;
         const Rect b{edge - w, cy - kButtonH * 0.5f, edge, cy + kButtonH * 0.5f};
         kit.Button(b, tonal ? ButtonStyle::Tonal : ButtonStyle::Text, 0, label, StateOf(view, {id}));
         AddHit({b.x0, cy - 24.0f, b.x1, cy + 24.0f}, {id}, area);
@@ -1134,7 +1233,11 @@ float TabMenu::DrawOptimizeRow(Kit& kit, const PackOptimize& o, const MenuView& 
         Ring(kit, x1 - 12.0f, cy, 24.0f, o.spin);
         right = x1 - 24.0f - kNameGap;
     }
-    kit.TextMid(x0, cy, Type::Body, Tok::kOnSurface, kit.Fit(Type::Body, t.title, right - x0));
+    std::string title = t.title;
+    if (Dim::kOneColumn && kit.TextWidth(Type::Body, title) > right - x0) {
+        title.resize(std::min(title.size(), title.find(" \u00b7 "))); // narrow: without the size
+    }
+    kit.TextMid(x0, cy, Type::Body, Tok::kOnSurface, kit.Fit(Type::Body, title, right - x0));
     float yy = y + kTitleH;
     if (t.bar) { // Material 3 linear progress: the indicator, a 4 dp gap, the track, the stop dot
         constexpr float kH = 4.0f;
@@ -1246,6 +1349,11 @@ void TabMenu::DrawModsDialog(Kit& kit, const ModsDialog& d, const MenuView& view
         body = kRequiresCtgp7Body;
         confirm = kRequiresCtgp7Open;
         break;
+    case ModsDialogKind::DeleteCheat: // AzaharVR
+        headline = kDeleteCheatTitle;
+        body = d.other;
+        confirm = "Delete";
+        break;
     case ModsDialogKind::None:
         break;
     }
@@ -1267,8 +1375,13 @@ void TabMenu::DrawModsDialog(Kit& kit, const ModsDialog& d, const MenuView& view
     const float kW = numbers || three ? 520.0f : 440.0f;
     constexpr float kP = 24.0f, kHead = 26.0f, kBody = 16.0f;
     const float tw = kW - kP * 2.0f;
-    const auto head_lines = Wrap(kit, headline, kHead, false, tw, 3);
+    const bool own_head = CurrentLook().faces.heading != nullptr; // else Regular, as ever
+    const auto head_lines = own_head ? WrapIn(kit, Face::Heading, headline, kHead, tw, 3)
+                                     : Wrap(kit, headline, kHead, false, tw, 3);
     const auto body_lines = Wrap(kit, body, kBody, false, tw, 7); // AzaharFrame compat: 7 lines
+    const bool cheat = d.kind == ModsDialogKind::DeleteCheat; // AzaharVR: which one, over the text
+    const auto name_lines =
+        cheat ? Wrap(kit, d.mod, kBody, true, tw, 3) : std::vector<std::string>{};
     const float head_lh = 32.0f, body_lh = 24.0f;
     constexpr float kRowH = 40.0f; // a one-line list item, dense
     const float numbers_h = numbers ? 16.0f + 1.0f + kRowH * static_cast<float>(d.rows.size()) +
@@ -1279,18 +1392,27 @@ void TabMenu::DrawModsDialog(Kit& kit, const ModsDialog& d, const MenuView& view
     const float check_h = d.check.empty() ? 0.0f : 8.0f + 48.0f;
     const float places_h =
         d.places.empty() ? 0.0f : body_lh * static_cast<float>(d.places.size()) + 8.0f;
-    const float h = kP + head_lh * static_cast<float>(head_lines.size()) + 16.0f + places_h +
+    const float name_h = cheat ? body_lh * static_cast<float>(name_lines.size()) + 8.0f : 0.0f;
+    const float h = kP + head_lh * static_cast<float>(head_lines.size()) + 16.0f + places_h + name_h +
                     body_lh * static_cast<float>(body_lines.size()) + numbers_h + rows_h + check_h +
                     24.0f + kButtonH + kP;
     const Rect box{(kPanelW - kW) * 0.5f, (kPanelH - h) * 0.5f, (kPanelW + kW) * 0.5f,
                    (kPanelH + h) * 0.5f};
-    kit.Fill(box, 28.0f, Tok::kSurfaceContainerHigh);
+    kit.Card(box, CardKind::Dialog, 28.0f, Tok::kSurfaceContainerHigh, 1.0f, Tok::kOnSurface,
+             State::Rest);
     float y = box.y0 + kP;
     // AzaharVR: the text and the buttons are centred; rows, paths and a checkbox start at the left.
     const auto centred = [&](const std::string& l, float size) {
         return box.Cx() - kit.TextWidthSized(size, false, l) * 0.5f;
     };
     for (const std::string& l : head_lines) {
+        if (own_head) {
+            kit.TextIn(Face::Heading, box.Cx(),
+                       y + head_lh * 0.5f + kit.CapHeightIn(Face::Heading, kHead) * 0.5f, kHead,
+                       Tok::kOnSurface, l, 1);
+            y += head_lh;
+            continue;
+        }
         kit.TextSized(centred(l, kHead), y + head_lh * 0.5f + kit.CapHeightSized(kHead, false) * 0.5f,
                       kHead, false, Tok::kOnSurface, l);
         y += head_lh;
@@ -1305,6 +1427,15 @@ void TabMenu::DrawModsDialog(Kit& kit, const ModsDialog& d, const MenuView& view
         y += body_lh;
     }
     if (!d.places.empty()) {
+        y += 8.0f;
+    }
+    for (const std::string& l : name_lines) {
+        kit.TextSized(box.Cx() - kit.TextWidthSized(kBody, true, l) * 0.5f,
+                      y + body_lh * 0.5f + kit.CapHeightSized(kBody, true) * 0.5f, kBody, true,
+                      Tok::kOnSurface, l);
+        y += body_lh;
+    }
+    if (cheat) {
         y += 8.0f;
     }
     for (const std::string& l : body_lines) {
@@ -1387,8 +1518,11 @@ void TabMenu::DrawModsDialog(Kit& kit, const ModsDialog& d, const MenuView& view
             action(Id::DialogExtra, d.extra);
         }
     } else {
-        action(Id::DialogConfirm, confirm);
-        action(Id::DialogCancel, "Cancel", !d.places.empty());
+        action(Id::DialogConfirm, confirm, cheat);
+        action(Id::DialogCancel, "Cancel", !d.places.empty() || cheat);
+        if (cheat) {
+            layout.chosen = {Id::DialogCancel}; // where a moved focus starts
+        }
     }
     const auto width = [&kit](const Action& a) {
         return ButtonWidth(kit, a.label, false, a.tonal ? 24.0f : 12.0f);
@@ -1406,6 +1540,9 @@ void TabMenu::DrawModsDialog(Kit& kit, const ModsDialog& d, const MenuView& view
         // AzaharFrame kiuweap2: a short label ("OK") still gets a 48 dp target.
         const float grow = std::max(0.0f, (48.0f - b.W()) * 0.5f);
         AddHit({b.x0 - grow, b.Cy() - 24.0f, b.x1 + grow, b.Cy() + 24.0f}, {a.id}, panel);
+        if (a.id == Id::DialogCancel) { // AzaharVR windowmenu: a stray Enter mustn't close the game
+            layout.chosen = {a.id};
+        }
         right = b.x0 - 8.0f;
     }
 }
@@ -1474,9 +1611,13 @@ void TabMenu::DrawOfferList(Kit& kit, const MenuModel& model, const MenuView& vi
         const int idx = rows[i];
         const ModOffer& o = m.available[static_cast<std::size_t>(idx)];
         const int loaded = LoadedOf(m, opt, o);
-        const Rect row{c.x0 - 12.0f, y, c.x1 + 12.0f, y + rh};
+        const Rect row{c.x0 - kRowOut, y, c.x1 + kRowOut, y + rh};
         const float cy = row.Cy();
         AddHit(row, {Id::ModInstall, kLabelIndex}, list);
+        kit.Row(row, 16.0f,
+                RowState(view, {Id::ModInstall, Id::ModNote, Id::ModLink, Id::ModVersion, Id::ModCompat},
+                         idx),
+                false);
         float right = c.x1;
         if (loaded >= 0 && o.state != OfferState::Installing) {
             // AzaharFrame ctgp7b: installed: its switch and Remove, as the Mods segment's list
@@ -1542,11 +1683,16 @@ void TabMenu::DrawOfferList(Kit& kit, const MenuModel& model, const MenuView& vi
         // outlined; filled for the build that matches the game); hover shows its tooltip
         float name_right = right - kNameGap;
         if (!o.version.empty()) {
-            constexpr float kChipH = 32.0f, kChipPad = 12.0f;
+            constexpr float kChipPad = 12.0f;
+            using Dim::kChipH;
             const float cw = kit.TextWidth(Type::Label, o.version) + kChipPad * 2.0f;
             const Rect chip{right - 16.0f - cw, cy - kChipH * 0.5f, right - 16.0f,
                             cy + kChipH * 0.5f};
-            if (o.version_match) {
+            const bool red = VersionSaysIt(o);
+            if (red) {
+                kit.Fill(chip, 8.0f, Tok::kErrorContainer);
+                kit.TextMid(chip.Cx(), cy, Type::Label, Tok::kOnErrorContainer, o.version, 1);
+            } else if (o.version_match) {
                 kit.Fill(chip, 8.0f, Tok::kSecondaryContainer);
                 kit.TextMid(chip.Cx(), cy, Type::Label, Tok::kOnSecondaryContainer, o.version, 1);
             } else {
@@ -1556,7 +1702,10 @@ void TabMenu::DrawOfferList(Kit& kit, const MenuModel& model, const MenuView& vi
             // The touch target 48 dp round the 32 dp chip, as the Install button's.
             const float hw = std::max(chip.W(), 48.0f) * 0.5f;
             AddHit({chip.Cx() - hw, cy - 24.0f, chip.Cx() + hw, cy + 24.0f},
-                   {Id::ModVersion, idx}, list);
+                   {red ? Id::ModCompat : Id::ModVersion, idx}, list);
+            if (red && view.tooltip == Id::ModCompat && view.tooltip_index == idx) {
+                compat_tip = MakeChipTip(kit, o.mismatch_reason, chip, list, area);
+            }
             if (view.tooltip == Id::ModVersion && view.tooltip_index == idx &&
                 !o.version_tip.empty()) {
                 const float half = kit.TextWidth(Type::Tooltip, o.version_tip) * 0.5f + 10.0f;
@@ -1569,7 +1718,7 @@ void TabMenu::DrawOfferList(Kit& kit, const MenuModel& model, const MenuView& vi
             name_right = chip.x0 - kNameGap;
         }
         // AzaharFrame compat: made for another version: the red chip and the region's
-        if (o.mismatch) {
+        if (o.mismatch && !VersionSaysIt(o)) {
             Rect chips{};
             const float x0 = CompatChips(kit, name_right + kNameGap - (o.version.empty() ? 16.0f : 8.0f), cy,
                                          o.region_chip, &chips);
@@ -1602,7 +1751,10 @@ void TabMenu::DrawOfferList(Kit& kit, const MenuModel& model, const MenuView& vi
         DrawScrollbar(kit, view, list, area.x1, s.content_h, s.max_scroll, s.scroll); // AzaharFrame scroll
     }
     if (tip_row != nullptr) {
-        const std::string text = RowTip(tip_row->mismatch, tip_row->mismatch_reason, tip_row->notes);
+        std::string text = RowTip(tip_row->mismatch, tip_row->mismatch_reason, tip_row->notes);
+        if (Dim::kStripH > 0.0f && tip_row->error && !tip_row->note.empty()) {
+            text = tip_row->note; // cut in the row, whole in the strip
+        }
         if (!text.empty()) {
             note_tip = MakeNoteTip(kit, text, tip_rect, list, area, c.x0, names_right);
         }
@@ -1619,10 +1771,91 @@ void TabMenu::DrawOfferList(Kit& kit, const MenuModel& model, const MenuView& vi
     }
 }
 
+namespace {
+std::string ZipTitle(const ZipModel& m) {
+    if (!m.choices.empty() && !m.working) {
+        return "Choose the Game";
+    }
+    // AzaharFrame ui2: a cheat file's page has the Cheats segment's button's name
+    return LabelFor(m.target == ZipTarget::Cheats        ? Id::InstallCheatFile
+                    : m.target == ZipTarget::Shaders     ? Id::BrowseShader
+                    : m.target == ZipTarget::LosslessDll ? Id::ImportLosslessDll // AzaharVR
+                                                         : Id::InstallFromZip);
+}
+} // namespace
+
+PageName ModsPageNameOf(const Kit& kit, const MenuModel& model, const MenuView& view) {
+    const ZipModel& zip = model.mods.zip;
+    const auto zip_page = [&](ZipTarget target) { return zip.open && zip.target == target; };
+    const PageName zip_name{ZipTitle(zip), {zip.working ? Id::None : Id::ZipBack}};
+    if (view.tab == Tab::Settings && view.section == SettingsSection::Graphics &&
+        (zip_page(ZipTarget::Shaders) || zip_page(ZipTarget::LosslessDll))) {
+        return zip_name;
+    }
+    if (view.tab != Tab::Mods) {
+        return {};
+    }
+    const float zip_button = Is3ds(model.core)
+                                 ? ButtonWidth(kit, LabelFor(Id::InstallFromZip), true, 24.0f) + 12.0f
+                                 : 0.0f;
+    switch (view.mods_segment) {
+    case ModsSegment::Cheats:
+        return zip_page(ZipTarget::Cheats) ? zip_name
+               : CheatsDeletePage(model, view)
+                   ? PageName{kDeleteCheatsPage, {Id::SlotsBack}} // AzaharVR
+                   : PageName{};
+    case ModsSegment::AngelsAim:
+        return zip_page(ZipTarget::Hand) ? zip_name : PageName{};
+    case ModsSegment::Mods:
+        if (view.mods_page != ModsPage::Install) {
+            return {};
+        }
+        return zip_page(ZipTarget::Mods)
+                   ? zip_name
+                   : PageName{LabelFor(Id::InstallMods), {Id::ModsBack}, zip_button};
+    case ModsSegment::Textures:
+        if (view.textures_page == TexturesPage::Download) {
+            return zip_page(ZipTarget::Textures)
+                       ? zip_name
+                       : PageName{LabelFor(Id::DownloadPacks), {Id::TexturesBack}, zip_button};
+        }
+        if (view.textures_page == TexturesPage::Parts) {
+            const TexturePartsModel& m = model.mods.textures.parts;
+            float taken = 12.0f;
+            for (const Id id : {Id::PartsAllOff, Id::PartsAllOn}) {
+                taken += ButtonWidth(kit, LabelFor(id), false, 12.0f) + 8.0f;
+            }
+            return {m.title, {Id::PartsBack}, m.all_buttons && !m.loading ? taken : 0.0f};
+        }
+        break;
+    default:
+        break;
+    }
+    return {};
+}
+
+TabMenu::PageTop TabMenu::DrawPageTop(Kit& kit, const MenuView& view, const Rect& area, Target back,
+                                      bool enabled) {
+    const Rect c{area.x0 + kPad, area.y0 + kTop, area.x1 - kPad, area.y1 - kPadY};
+    if (Dim::kHeadingH > 0.0f) { // DrawMods starts `area` kPadY under the heading
+        const float y0 = area.y0 - kPadY - 41.0f;
+        return {{c.x0, y0, area.x1 - 24.0f, y0 + kBarH}, {0.0f, 0.0f, kPanelW, kPanelH}, area.y0};
+    }
+    const Rect at{c.x0 - 12.0f, c.y0, c.x0 + 36.0f, c.y0 + kBarH};
+    if (enabled) {
+        kit.StateLayer(at, 24.0f, Tok::kOnSurfaceVariant, StateOf(view, back));
+        kit.Icon(at.Cx(), at.Cy(), 24.0f, Sym::kArrowBack, false, Tok::kOnSurface);
+        AddHit(at, back, area);
+    } else {
+        kit.Icon(at.Cx(), at.Cy(), 24.0f, Sym::kArrowBack, false, Tok::kOnSurface, kDisabledContent);
+    }
+    return {{c.x0, c.y0, c.x1, c.y0 + kBarH}, area, c.y0 + kBarH + 8.0f};
+}
+
 void TabMenu::DrawModsList(Kit& kit, const MenuModel& model, const MenuView& view,
                            const Rect& area) {
     const ModsListModel& m = model.mods.mods;
-    const Rect c{area.x0 + kPad, area.y0 + kTop, area.x1 - kPad, area.y1 - kPad};
+    const Rect c{area.x0 + kPad, area.y0 + kTop, area.x1 - kPad, area.y1 - kPadY};
     layout.max_scroll = 0.0f;
     float bottom = area.y1 - 8.0f;
     if (!m.turned_off.empty()) { // AzaharFrame compat
@@ -1639,16 +1872,15 @@ void TabMenu::DrawModsList(Kit& kit, const MenuModel& model, const MenuView& vie
     }
     if (view.mods_page == ModsPage::Install) {
         // ---- Install Mods: the back button and the title, then the title's mods ----
-        const Rect back{c.x0 - 12.0f, c.y0, c.x0 + 36.0f, c.y0 + kBarH};
-        kit.StateLayer(back, 24.0f, Tok::kOnSurfaceVariant, StateOf(view, {Id::ModsBack}));
-        kit.Icon(back.Cx(), back.Cy(), 24.0f, Sym::kArrowBack, false, Tok::kOnSurface);
-        AddHit(back, {Id::ModsBack}, area);
-        kit.TextMid(back.x1 + 12.0f, back.Cy(), Type::Title, Tok::kOnSurface,
-                    LabelFor(Id::InstallMods));
-        if (Is3ds(model.core)) {
-            DrawZipButton(kit, view, area, ZipTarget::Mods, !m.busy); // AzaharFrame zipinstall
+        const PageTop at = DrawPageTop(kit, view, area, {Id::ModsBack});
+        if (Dim::kHeadingH <= 0.0f) {
+            kit.TextMid(c.x0 + 48.0f, at.bar.Cy(), Type::Title, Tok::kOnSurface,
+                        LabelFor(Id::InstallMods));
         }
-        const float top = c.y0 + kBarH + 8.0f;
+        if (Is3ds(model.core)) {
+            DrawZipButton(kit, view, at, ZipTarget::Mods, !m.busy); // AzaharFrame zipinstall
+        }
+        const float top = at.y;
         const Rect list{area.x0, top, area.x1, bottom};
         if (m.catalog == CatalogState::Failed) { // AzaharFrame jsoncrash: no list; Retry asks again
             const Rect area_e{c.x0, top, c.x1, bottom};
@@ -1694,12 +1926,15 @@ void TabMenu::DrawModsList(Kit& kit, const MenuModel& model, const MenuView& vie
         return;
     }
     {
-        const Rect b{c.x0, c.y0, c.x0 + ButtonWidth(kit, install, true, 24.0f), c.y0 + kBarH};
+        const float x0 = Wide(c).x0;
+        const Rect b{x0, c.y0,
+                     Dim::kOneColumn ? Wide(c).x1 : x0 + ButtonWidth(kit, install, true, 24.0f),
+                     c.y0 + kBarH};
         kit.Button(b, ButtonStyle::Tonal, Sym::kDownload, install,
                    StateOf(view, {Id::InstallMods}));
         AddHit(b, {Id::InstallMods}, area);
     }
-    const float top = c.y0 + kBarH + 8.0f;
+    const float top = c.y0 + kBarH + Dim::kBarGap;
     const Rect list{area.x0, top, area.x1, bottom};
     const std::string remove = LabelFor(Id::ModRemove);
     const float remove_w = ButtonWidth(kit, remove, false, 12.0f);
@@ -1727,16 +1962,17 @@ void TabMenu::DrawModsList(Kit& kit, const MenuModel& model, const MenuView& vie
         }
         const int idx = loaded_rows[i];
         const ModRow& r = m.loaded[static_cast<std::size_t>(idx)];
-        const Rect row{c.x0 - 12.0f, y, c.x1 + 12.0f, y + ih};
+        const Rect row{c.x0 - kRowOut, y, c.x1 + kRowOut, y + ih};
         const float cy = row.Cy();
         const bool enabled = !m.busy;
         // The row turns a managed mod on or off, as its switch; your own files have no switch.
         if (r.managed) {
             const State st = StateOf(view, {Id::Mod, idx}, enabled);
-            kit.StateLayer(row, 16.0f, Tok::kOnSurface, st);
+            kit.Row(row, 16.0f, st, true);
             kit.Switch({c.x1 - kSwitchW, row.y0, c.x1, row.y1}, r.active, st);
             AddHit(row, enabled ? Target{Id::Mod, idx} : Target{Id::Mod, kLabelIndex}, list);
         } else {
+            kit.Row(row, 16.0f, RowState(view, {Id::ModRemove, Id::ModLink}, idx, enabled), false);
             AddHit(row, {Id::Mod, kLabelIndex}, list);
         }
         // Remove, in a column left of the switches.
@@ -1787,7 +2023,7 @@ void ArrowButton(Kit& kit, float cx, float cy, bool up, bool enabled, State st);
 void TabMenu::DrawTextures(Kit& kit, const MenuModel& model, const MenuView& view,
                            const Rect& area) {
     const TexturesModel& m = model.mods.textures;
-    const Rect c{area.x0 + kPad, area.y0 + kTop, area.x1 - kPad, area.y1 - kPad};
+    const Rect c{area.x0 + kPad, area.y0 + kTop, area.x1 - kPad, area.y1 - kPadY};
     layout.max_scroll = 0.0f;
     float bottom = area.y1 - 8.0f;
     const std::vector<std::string>& turned_off = model.mods.mods.turned_off; // AzaharFrame compat
@@ -1843,7 +2079,10 @@ void TabMenu::DrawTextures(Kit& kit, const MenuModel& model, const MenuView& vie
         return;
     }
     {
-        const Rect b{c.x0, c.y0, c.x0 + ButtonWidth(kit, download, true, 24.0f), c.y0 + kBarH};
+        const float x0 = Wide(c).x0;
+        const Rect b{x0, c.y0,
+                     Dim::kOneColumn ? Wide(c).x1 : x0 + ButtonWidth(kit, download, true, 24.0f),
+                     c.y0 + kBarH};
         kit.Button(b, ButtonStyle::Tonal, Sym::kDownload, download,
                    StateOf(view, {Id::DownloadPacks}));
         AddHit(b, {Id::DownloadPacks}, area);
@@ -1864,6 +2103,11 @@ void TabMenu::DrawTextures(Kit& kit, const MenuModel& model, const MenuView& vie
     for (int i = 0; i < static_cast<int>(m.packs.size()); i++) {
         const bool two = !m.packs[static_cast<std::size_t>(i)].detail.empty();
         items.push_back({Item::Kind::Pack, Id::TexturePack, i, two ? kRow2 : kRow1});
+        if (two && Dim::kStripH > 0.0f) { // AzaharVR: a look with a narrow column
+            const TexturePackItem& p = m.packs[static_cast<std::size_t>(i)];
+            const float w = PackTextRight(kit, p, c.x1) - c.x0 - kLeading;
+            items.back().h = PackLine(kit, p.detail, w).Wraps() ? kRowCatalog : kRow2;
+        }
     }
     if (!m.layers.empty()) {
         items.push_back({Item::Kind::Subhead, Id::None, -1, kLayerSubhead});
@@ -1876,7 +2120,7 @@ void TabMenu::DrawTextures(Kit& kit, const MenuModel& model, const MenuView& vie
     items.push_back({Item::Kind::Divider, Id::None, -1, kDividerH});
     items.push_back({Item::Kind::Switch, Id::TexturePreload});
 
-    const float top = c.y0 + kBarH + 8.0f;
+    const float top = c.y0 + kBarH + Dim::kBarGap;
     const Rect list{area.x0, top, area.x1, bottom};
     std::vector<float> heights;
     for (const Item& it : items) {
@@ -1917,11 +2161,11 @@ void TabMenu::DrawTextures(Kit& kit, const MenuModel& model, const MenuView& vie
             const float cy = y + it.h * 0.5f - 2.0f;
             kit.Icon(c.x0 + 10.0f, cy, 20.0f, Sym::kInfo, false, Tok::kOnSurfaceVariant);
             const std::string text = "Texture Conflicts: Higher in the List Takes Priority";
-            kit.TextSized(c.x0 + 30.0f, cy + kit.CapHeightSized(kSmall, false) * 0.5f, kSmall, false,
-                          Tok::kOnSurfaceVariant, kit.Fit(Type::Tooltip, text, c.W() - 30.0f));
+            kit.TextSized(c.x0 + 30.0f, cy + kit.CapHeightSized(kSmall, false) * 0.5f, kSmall,
+                          false, Tok::kOnSurfaceVariant, kit.FitSized(kSmall, text, c.W() - 30.0f));
             continue;
         }
-        const Rect row{c.x0 - 12.0f, y, c.x1 + 12.0f, y + it.h};
+        const Rect row{c.x0 - kRowOut, y, c.x1 + kRowOut, y + it.h};
         const float cy = row.Cy();
         const bool listed = it.kind == Item::Kind::Pack || it.kind == Item::Kind::Layer;
         const Target t{it.id, listed ? it.index : -1};
@@ -1932,11 +2176,13 @@ void TabMenu::DrawTextures(Kit& kit, const MenuModel& model, const MenuView& vie
             const State st = StateOf(view, t, enabled && box);
             const float op = enabled ? 1.0f : kDisabledContent;
             if (box) {
-                kit.StateLayer(row, 16.0f, Tok::kOnSurface, st);
+                kit.Row(row, 16.0f, st, true);
                 AddHit(row, enabled ? t : Target{it.id, kLabelIndex}, hits);
                 Checkbox(kit, c.x0 + 12.0f, cy, r.value, enabled);
             } else {
                 // A whole pack, or variants: on with its pack; changed on its Customize page
+                kit.Row(row, 16.0f, RowState(view, {Id::LayerUp, Id::LayerDown}, it.index, enabled),
+                        false);
                 kit.Icon(c.x0 + 12.0f, cy, 24.0f, Sym::kTexture, false, Tok::kOnSurfaceVariant, op);
             }
             constexpr float kBtn = 48.0f;
@@ -1962,13 +2208,15 @@ void TabMenu::DrawTextures(Kit& kit, const MenuModel& model, const MenuView& vie
         }
         const State st = StateOf(view, t, enabled);
         const float op = enabled ? 1.0f : kDisabledContent;
-        kit.StateLayer(row, 16.0f, Tok::kOnSurface, st);
+        kit.Row(row, 16.0f, st, true);
         AddHit(row, enabled ? t : Target{it.id, kLabelIndex}, hits);
         if (it.kind == Item::Kind::Switch) {
             const bool value = it.id == Id::CustomTextures ? m.custom_textures : m.preload;
-            kit.Switch({c.x1 - kSwitchW, row.y0, c.x1, row.y1}, value, st);
+            // A setting among the packs: in the settings' column where there is one.
+            const float sw = Dim::kOneColumn ? Dim::kControlW : kSwitchW;
+            kit.Switch({c.x1 - sw, row.y0, c.x1, row.y1}, value, st);
             kit.TextMid(c.x0, cy, Type::Body, Tok::kOnSurface,
-                        kit.Fit(Type::Body, LabelFor(it.id), c.W() - kSwitchW - kNameGap), 0, op);
+                        kit.Fit(Type::Body, LabelFor(it.id), c.W() - sw - kNameGap), 0, op);
             continue;
         }
         const TexturePackItem& p = m.packs[static_cast<std::size_t>(it.index)];
@@ -2002,9 +2250,19 @@ void TabMenu::DrawTextures(Kit& kit, const MenuModel& model, const MenuView& vie
                 }
                 right = b.x0 + 12.0f - kNameGap;
             }
-            RowText(kit, tx, right, cy, p.name,
-                    p.update ? NameChip::Update : ChipFor(p.verified, p.recommended), p.detail, false,
-                    op); // AzaharFrame fixd
+            const NameChip chip = p.update ? NameChip::Update : ChipFor(p.verified, p.recommended);
+            if (Dim::kStripH > 0.0f && (st == State::Hover || st == State::Pressed) &&
+                kit.TextWidth(Type::Body, p.name) > NameRoom(kit, tx, right, chip)) {
+                tip = {row.Cx(), row.y0, p.name, true}; // cut: the strip has room for all of it
+            }
+            if (it.h == kRowCatalog) {
+                const BylineFit f = PackLine(kit, p.detail, right - tx);
+                RowText(kit, tx, right, row.y0 + kCatalogNameY, p.name, chip, "", false, op);
+                DrawByline(kit, tx, right, row.y0 + kCatalogByY, row.y0 + kCatalogWrapY, f, false,
+                           State::Rest, std::string::npos, op);
+                continue;
+            }
+            RowText(kit, tx, right, cy, p.name, chip, p.detail, false, op); // AzaharFrame fixd
         }
     }
     kit.ClearClip();
@@ -2019,15 +2277,14 @@ void TabMenu::DrawTextures(Kit& kit, const MenuModel& model, const MenuView& vie
 void TabMenu::DrawPackDownloads(Kit& kit, const TexturesModel& m, const MenuView& view,
                                 const Rect& area, float bottom) {
     // ---- Download Packs: the back button and the title, then the title's packs ----
-    const Rect c{area.x0 + kPad, area.y0 + kTop, area.x1 - kPad, area.y1 - kPad};
-    const Rect back{c.x0 - 12.0f, c.y0, c.x0 + 36.0f, c.y0 + kBarH};
-    kit.StateLayer(back, 24.0f, Tok::kOnSurfaceVariant, StateOf(view, {Id::TexturesBack}));
-    kit.Icon(back.Cx(), back.Cy(), 24.0f, Sym::kArrowBack, false, Tok::kOnSurface);
-    AddHit(back, {Id::TexturesBack}, area);
-    kit.TextMid(back.x1 + 12.0f, back.Cy(), Type::Title, Tok::kOnSurface,
-                LabelFor(Id::DownloadPacks));
-    DrawZipButton(kit, view, area, ZipTarget::Textures, true); // AzaharFrame ui2
-    const float top = c.y0 + kBarH + 8.0f;
+    const Rect c{area.x0 + kPad, area.y0 + kTop, area.x1 - kPad, area.y1 - kPadY};
+    const PageTop at = DrawPageTop(kit, view, area, {Id::TexturesBack});
+    if (Dim::kHeadingH <= 0.0f) {
+        kit.TextMid(c.x0 + 48.0f, at.bar.Cy(), Type::Title, Tok::kOnSurface,
+                    LabelFor(Id::DownloadPacks));
+    }
+    DrawZipButton(kit, view, at, ZipTarget::Textures, true); // AzaharFrame ui2
+    const float top = at.y;
     const Rect list{area.x0, top, area.x1, bottom};
     if (m.downloads.empty()) {
         EmptyState(kit, {c.x0, top, c.x1, bottom}, Sym::kTexture, false, 0,
@@ -2056,9 +2313,12 @@ void TabMenu::DrawPackDownloads(Kit& kit, const TexturesModel& m, const MenuView
         }
         const PackOffer& o = m.downloads[i];
         const int idx = static_cast<int>(i);
-        const Rect row{c.x0 - 12.0f, y, c.x1 + 12.0f, y + rh};
+        const Rect row{c.x0 - kRowOut, y, c.x1 + kRowOut, y + rh};
         const float cy = row.Cy();
         AddHit(row, {Id::PackDownload, kLabelIndex}, list);
+        kit.Row(row, 16.0f,
+                RowState(view, {Id::PackDownload, Id::PackNote, Id::PackLink, Id::PackCompat}, idx),
+                false);
         float right = c.x1;
         switch (o.state) {
         case PackOfferState::Download:
@@ -2140,7 +2400,10 @@ void TabMenu::DrawPackDownloads(Kit& kit, const TexturesModel& m, const MenuView
     kit.ClearClip();
     DrawScrollbar(kit, view, list, area.x1, s.content_h, s.max_scroll, s.scroll); // AzaharFrame scroll
     if (tip_row != nullptr) {
-        const std::string text = RowTip(tip_row->mismatch, tip_row->mismatch_reason, tip_row->notes);
+        std::string text = RowTip(tip_row->mismatch, tip_row->mismatch_reason, tip_row->notes);
+        if (Dim::kStripH > 0.0f && tip_row->state == PackOfferState::Failed) {
+            text = PackOfferParts(*tip_row).front();
+        }
         if (!text.empty()) {
             note_tip = MakeNoteTip(kit, text, tip_rect, list, area, c.x0, names_right);
         }
@@ -2156,16 +2419,16 @@ void TabMenu::DrawPackDownloads(Kit& kit, const TexturesModel& m, const MenuView
 
 // AzaharFrame ui2: Install from Zip at the end of a download page's bar (Install Mods, Download
 // Packs), in the same place with the same words on both.
-void TabMenu::DrawZipButton(Kit& kit, const MenuView& view, const Rect& area, ZipTarget target,
+void TabMenu::DrawZipButton(Kit& kit, const MenuView& view, const PageTop& at, ZipTarget target,
                             bool enabled) {
-    const Rect c{area.x0 + kPad, area.y0 + kTop, area.x1 - kPad, area.y1 - kPad};
+    const Rect& c = at.bar;
     const std::string zip = LabelFor(Id::InstallFromZip);
     const Target zt{Id::InstallFromZip, static_cast<int>(target)};
     const Rect b{c.x1 - ButtonWidth(kit, zip, true, 24.0f), c.y0 + (kBarH - kButtonH) * 0.5f, c.x1,
                  c.y0 + (kBarH + kButtonH) * 0.5f};
     kit.Button(b, ButtonStyle::Tonal, Sym::kFolderOpen, zip, StateOf(view, zt, enabled));
     if (enabled) {
-        AddHit({b.x0, c.y0, b.x1, c.y0 + kBarH}, zt, area);
+        AddHit({b.x0, c.y0, b.x1, c.y0 + kBarH}, zt, at.clip);
     }
 }
 
@@ -2182,25 +2445,13 @@ void TabMenu::DrawZipButton(Kit& kit, const MenuView& view, const Rect& area, Zi
 
 void TabMenu::DrawZip(Kit& kit, const ZipModel& m, const MenuView& view, const Rect& area,
                       float bottom) {
-    const Rect c{area.x0 + kPad, area.y0 + kTop, area.x1 - kPad, area.y1 - kPad};
+    const Rect c{area.x0 + kPad, area.y0 + kTop, area.x1 - kPad, area.y1 - kPadY};
     const bool choosing = !m.choices.empty() && !m.working;
-    const Rect back{c.x0 - 12.0f, c.y0, c.x0 + 36.0f, c.y0 + kBarH};
-    if (!m.working) {
-        kit.StateLayer(back, 24.0f, Tok::kOnSurfaceVariant, StateOf(view, {Id::ZipBack}));
-        kit.Icon(back.Cx(), back.Cy(), 24.0f, Sym::kArrowBack, false, Tok::kOnSurface);
-        AddHit(back, {Id::ZipBack}, area);
-    } else {
-        kit.Icon(back.Cx(), back.Cy(), 24.0f, Sym::kArrowBack, false, Tok::kOnSurface,
-                 kDisabledContent);
+    const PageTop at = DrawPageTop(kit, view, area, {Id::ZipBack}, !m.working);
+    if (Dim::kHeadingH <= 0.0f) {
+        kit.TextMid(c.x0 + 48.0f, at.bar.Cy(), Type::Title, Tok::kOnSurface, ZipTitle(m));
     }
-    // AzaharFrame ui2: a cheat file's page has the Cheats segment's button's name
-    const std::string title =
-        LabelFor(m.target == ZipTarget::Cheats  ? Id::InstallCheatFile
-                 : m.target == ZipTarget::Shaders ? Id::BrowseShader
-                                                  : Id::InstallFromZip);
-    kit.TextMid(back.x1 + 12.0f, back.Cy(), Type::Title, Tok::kOnSurface,
-                choosing ? std::string("Choose the Game") : title);
-    float top = c.y0 + kBarH + 8.0f;
+    float top = at.y;
     const Rect rest{c.x0, top, c.x1, bottom};
     if (m.working) {
         EmptyState(kit, rest, 0, true, m.spin, m.phase.empty() ? std::string("Installing") : m.phase,
@@ -2225,7 +2476,22 @@ void TabMenu::DrawZip(Kit& kit, const ZipModel& m, const MenuView& view, const R
         // The quick folders: Material filter chips (the remap row's look)
         constexpr float kChipH = 32.0f, kChipR = 8.0f, kCheckW = 18.0f + 8.0f;
         float x = c.x0;
-        for (std::size_t i = 0; i < m.chips.size(); i++) {
+        if (Dim::kOneColumn && !m.chips.empty()) { // the look's choices, across the page
+            const Rect w = Wide(c), seg{w.x0, top, w.x1, top + kBarH};
+            std::vector<std::string> names;
+            int chosen = -1;
+            for (const ZipChip& chip : m.chips) {
+                chosen = chip.path == m.folder ? static_cast<int>(names.size()) : chosen;
+                names.push_back(chip.label);
+            }
+            kit.Segmented(seg, names, chosen, view.hover.id == Id::ZipChip ? view.hover.index : -1,
+                          view.pressed.id == Id::ZipChip ? view.pressed.index : -1);
+            const auto e = kit.SegmentEdges(seg, names);
+            for (std::size_t i = 0; i < names.size(); i++) {
+                AddHit({e[i], seg.y0, e[i + 1], seg.y1}, {Id::ZipChip, static_cast<int>(i)}, area);
+            }
+        }
+        for (std::size_t i = 0; !Dim::kOneColumn && i < m.chips.size(); i++) {
             const ZipChip& chip = m.chips[i];
             const bool chosen = chip.path == m.folder;
             const float w = (chosen ? 8.0f + kCheckW : 16.0f) + kit.TextWidth(Type::Label, chip.label) + 16.0f;
@@ -2250,10 +2516,11 @@ void TabMenu::DrawZip(Kit& kit, const ZipModel& m, const MenuView& view, const R
         top += kRow1;
         // The folder, or why the last archive was not installed
         const bool failed = !m.error.empty();
-        const std::string line = failed ? (m.file.empty() ? m.error : m.file + ": " + m.error)
-                                        : m.folder_text;
-        kit.TextSized(c.x0, top + 14.0f, kSmall, false, failed ? Tok::kError : Tok::kOnSurfaceVariant,
-                      kit.Fit(Type::Tooltip, line, c.W()));
+        const std::string line =
+            failed ? (m.file.empty() ? m.error : m.file + ": " + m.error) : m.folder_text;
+        kit.TextSized(c.x0, top + 14.0f, kSmall, false,
+                      failed ? Tok::kError : Tok::kOnSurfaceVariant,
+                      kit.FitSized(kSmall, line, c.W()));
         top += 24.0f;
         if (m.can_go_up && !m.loading) {
             rows.push_back({Id::ZipUp, -1, "..", "", Sym::kFolderOpen});
@@ -2261,8 +2528,10 @@ void TabMenu::DrawZip(Kit& kit, const ZipModel& m, const MenuView& view, const R
         if (!m.loading) {
             const char32_t archive =
                 m.target == ZipTarget::Mods      ? Sym::kExtension
-                : (m.target == ZipTarget::Cheats || m.target == ZipTarget::Shaders) ? Sym::kCode
-                                                                                    : Sym::kTexture;
+                : (m.target == ZipTarget::Cheats || m.target == ZipTarget::Shaders ||
+                   m.target == ZipTarget::LosslessDll)
+                    ? Sym::kCode
+                    : Sym::kTexture;
             for (std::size_t i = 0; i < m.entries.size(); i++) {
                 const ZipEntry& e = m.entries[i];
                 rows.push_back({Id::ZipEntry, static_cast<int>(i), e.name, e.detail,
@@ -2274,14 +2543,15 @@ void TabMenu::DrawZip(Kit& kit, const ZipModel& m, const MenuView& view, const R
     if (!choosing && !m.browse) {
         // Flat: Qt's dialog picked the file; only a failure is left to show
         EmptyState(kit, {c.x0, top, c.x1, bottom}, Sym::kInfo, false, 0,
-                   m.error.empty() ? title : m.error, m.file);
+                   m.error.empty() ? ZipTitle(m) : m.error, m.file);
     } else if (m.browse && m.loading) {
         EmptyState(kit, {c.x0, top, c.x1, bottom}, 0, true, m.spin, "Loading", "");
     } else if (m.browse && rows.empty()) {
         EmptyState(kit, {c.x0, top, c.x1, bottom}, Sym::kFolderOpen, false, 0,
                    m.target == ZipTarget::Cheats    ? "No Cheat or Zip Files"
                    : m.target == ZipTarget::Shaders ? "No .slang Shader Files"
-                                                    : "No Zip Files",
+                   : m.target == ZipTarget::LosslessDll ? "No .dll Files" // draft
+                                                        : "No Zip Files",
                    "");
     } else {
         std::vector<float> heights(rows.size(), kRow1);
@@ -2295,9 +2565,9 @@ void TabMenu::DrawZip(Kit& kit, const ZipModel& m, const MenuView& view, const R
                 continue; // AzaharFrame scroll: out of view (a part row shows cut)
             }
             const Row& r = rows[i];
-            const Rect row{c.x0 - 12.0f, y, c.x1 + 12.0f, y + kRow1};
+            const Rect row{c.x0 - kRowOut, y, c.x1 + kRowOut, y + kRow1};
             const Target t{r.id, r.index};
-            kit.StateLayer(row, 16.0f, Tok::kOnSurface, StateOf(view, t));
+            kit.Row(row, 16.0f, StateOf(view, t), true);
             AddHit(row, t, list);
             float tx = c.x0;
             if (r.icon != 0) {
@@ -2385,29 +2655,33 @@ float PartRowHeight(const TexturePartRow& r) {
 
 void TabMenu::DrawTextureParts(Kit& kit, const TexturePartsModel& m, const MenuView& view,
                                const Rect& area, float bottom) {
-    const Rect c{area.x0 + kPad, area.y0 + kTop, area.x1 - kPad, area.y1 - kPad};
+    const Rect c{area.x0 + kPad, area.y0 + kTop, area.x1 - kPad, area.y1 - kPadY};
     // The top bar: back, the pack's name, All On and All Off.
-    const Rect back{c.x0 - 12.0f, c.y0, c.x0 + 36.0f, c.y0 + kBarH};
-    kit.StateLayer(back, 24.0f, Tok::kOnSurfaceVariant, StateOf(view, {Id::PartsBack}));
-    kit.Icon(back.Cx(), back.Cy(), 24.0f, Sym::kArrowBack, false, Tok::kOnSurface);
-    AddHit(back, {Id::PartsBack}, area);
+    const PageTop at = DrawPageTop(kit, view, area, {Id::PartsBack});
+    const bool in_heading = Dim::kHeadingH > 0.0f;
+    const Rect& back = at.bar; // where the buttons are across
     float title_right = c.x1;
     if (m.all_buttons && !m.loading) {
-        float right = c.x1 + 12.0f; // a text button's padding lines its label up with the edge
+        // A text button's padding lines its label up with the edge.
+        float right = in_heading                    ? at.bar.x1
+                      : CurrentLook().parts.button ? Wide(c).x1
+                                                   : c.x1 + 12.0f;
         for (const Id id : {Id::PartsAllOff, Id::PartsAllOn}) {
             const std::string label = LabelFor(id);
             const float w = ButtonWidth(kit, label, false, 12.0f);
             const Rect b{right - w, back.Cy() - kButtonH * 0.5f, right,
                          back.Cy() + kButtonH * 0.5f};
             kit.Button(b, ButtonStyle::Text, 0, label, StateOf(view, {id}));
-            AddHit({b.x0, back.y0, b.x1, back.y1}, {id}, area);
+            AddHit({b.x0, back.y0, b.x1, back.y1}, {id}, at.clip);
             right = b.x0 - 8.0f;
         }
         title_right = right - 8.0f;
     }
-    kit.TextMid(back.x1 + 12.0f, back.Cy(), Type::Title, Tok::kOnSurface,
-                kit.Fit(Type::Title, m.title, title_right - back.x1 - 12.0f));
-    float y = c.y0 + kBarH;
+    if (!in_heading) {
+        kit.TextMid(c.x0 + 48.0f, back.Cy(), Type::Title, Tok::kOnSurface,
+                    kit.Fit(Type::Title, m.title, title_right - c.x0 - 48.0f));
+    }
+    float y = in_heading ? at.y - 8.0f : c.y0 + kBarH;
     if (!m.author.empty() || !m.rest.empty()) {
         CreatedBy(kit, c.x0, c.x1, y + 20.0f - 13.0f - kit.CapHeightSized(kSmall, false) * 0.5f,
                   m.author, false, State::Rest, m.rest, false, 1.0f);
@@ -2422,7 +2696,7 @@ void TabMenu::DrawTextureParts(Kit& kit, const TexturePartsModel& m, const MenuV
         kit.Icon(c.x0 + 10.0f, y + 14.0f, 20.0f, Sym::kInfo, false, Tok::kOnSurfaceVariant);
         const std::string text = "Texture Conflicts: Parts Higher in the List Take Priority";
         kit.TextSized(c.x0 + 30.0f, y + 14.0f + kit.CapHeightSized(kSmall, false) * 0.5f, kSmall,
-                      false, Tok::kOnSurfaceVariant, kit.Fit(Type::Tooltip, text, c.W() - 30.0f));
+                      false, Tok::kOnSurfaceVariant, kit.FitSized(kSmall, text, c.W() - 30.0f));
         y += 32.0f;
     }
     const float top = y + 4.0f;
@@ -2448,21 +2722,21 @@ void TabMenu::DrawTextureParts(Kit& kit, const TexturePartsModel& m, const MenuV
             continue; // AzaharFrame scroll: out of view (a part row shows cut)
         }
         const int idx = static_cast<int>(i);
-        const Rect row{c.x0 - 12.0f, ry, c.x1 + 12.0f, ry + h};
+        const Rect row{c.x0 - kRowOut, ry, c.x1 + kRowOut, ry + h};
         const float cy = row.Cy();
         const bool title = r.kind == PartRowKind::ChoiceTitle;
         if (title) {
             // Material list subheader: the choice's name.
             const float w = c.W() - (r.arrows ? 2.0f * kIconBtn : 0.0f);
             kit.TextSized(c.x0, ry + h - 12.0f, kSmall, true, Tok::kPrimary,
-                          kit.Fit(Type::Tooltip, r.name, w));
+                          kit.FitSized(kSmall, r.name, w));
             if (!r.arrows) {
                 continue;
             }
         } else {
             const Target t{Id::TexturePart, idx};
             const State st = StateOf(view, t);
-            kit.StateLayer(row, 16.0f, Tok::kOnSurface, st);
+            kit.Row(row, 16.0f, st, true);
             AddHit(row, t, list);
         }
         const float indent = r.child ? kIndent : 0.0f;

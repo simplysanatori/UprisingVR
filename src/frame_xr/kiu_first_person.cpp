@@ -12,6 +12,7 @@
 #include <string_view>
 #include "common/frame_flat.h" // AzaharFrame kiumode: frame_flat_mono
 #include "common/frame_test_switches.h"
+#include "common/frame_way.h" // AzaharVR
 #include "common/logging/log.h"
 #include "common/settings.h"
 #include "frame_xr/immersive_layout.h" // AzaharFrame kiufov
@@ -124,6 +125,14 @@ void SetCStickMod(bool loaded, bool left_out) {
     g_cstick_block_said.store(false, std::memory_order_relaxed);
 }
 
+void SetCStickModInMemory(bool loaded) {
+    if (g_cstick_loaded.exchange(loaded, std::memory_order_relaxed) != loaded) {
+        g_cstick_block_said.store(false, std::memory_order_relaxed);
+        LOG_INFO(Frontend, "xr: Kid Icarus: the C-Stick mod's code is {} the game's memory",
+                 loaded ? "in" : "not in");
+    }
+}
+
 bool CStickModLoaded() {
     return g_cstick_loaded.load(std::memory_order_relaxed);
 }
@@ -206,7 +215,8 @@ void SupplyRegisters(bool on) {
 }
 
 bool AimNoModWanted() {
-    return SwitchOn(kSwitchAimNoMod) || SwitchOn(kSwitchAim6Dof) || (AngelsAim() && DirectAim());
+    return SwitchOn(kSwitchAimNoMod) || SwitchOn(kSwitchAim6Dof) || (AngelsAim() && DirectAim()) ||
+           (Common::FrameWay::AimsByItself() && DirectAim() && !CStickModLoaded()); // AzaharVR
 }
 
 bool Aim6DofOn() {
@@ -392,11 +402,18 @@ namespace {
 std::atomic<bool> g_cutscene{false};
 std::atomic<float> g_cutscene_tan{0.0f};
 std::atomic<bool> g_battle{false};
+std::atomic<bool> g_only_seen{false};                         // AzaharVR
 std::atomic<bool> g_battle_page{false}, g_pause_panel{false}; // AzaharFrame kiu1s
 std::atomic<bool> g_menu_page{false}; // AzaharFrame kiuhud
 std::atomic<bool> g_menu_panel{false};
+std::atomic<ButtonsPanel> g_buttons_panel{ButtonsPanel::None}; // AzaharVR
+std::atomic<bool> g_plays_other{false};
+std::atomic<bool> g_panel_comes{false};
 std::atomic<PortraitState> g_portraits{PortraitState::Off};
 std::atomic<int> g_menu{-1};
+std::atomic<bool> g_asks{false}; // AzaharVR
+std::atomic<bool> g_lesson{false}; // AzaharVR
+std::atomic<bool> g_box_alone{false}; // AzaharVR
 std::atomic<bool> g_weapon_hidden{false};
 } // namespace
 
@@ -417,10 +434,34 @@ void SetBattle(bool on) {
 bool Battle() {
     return g_battle.load(std::memory_order_relaxed);
 }
+void SetOnlySeen(bool on) { // AzaharVR
+    g_only_seen.store(on, std::memory_order_relaxed);
+}
+bool OnlySeen() {
+    return g_only_seen.load(std::memory_order_relaxed);
+}
 void SetBattleUi(bool page, bool pause_panel, bool menu) {
     g_battle_page.store(page, std::memory_order_relaxed);
     g_pause_panel.store(pause_panel, std::memory_order_relaxed);
     g_menu_page.store(page && menu, std::memory_order_relaxed);
+}
+void SetButtonsPanel(ButtonsPanel panel) { // AzaharVR
+    g_buttons_panel.store(panel, std::memory_order_relaxed);
+}
+void SetPlaysOther(bool on) { // AzaharVR
+    g_plays_other.store(on, std::memory_order_relaxed);
+}
+bool PlaysOther() {
+    return g_plays_other.load(std::memory_order_relaxed);
+}
+void SetPanelComes(bool comes) {
+    g_panel_comes.store(comes, std::memory_order_relaxed);
+}
+bool PanelComes() {
+    return g_panel_comes.load(std::memory_order_relaxed);
+}
+ButtonsPanel ButtonsPanelNow() {
+    return g_buttons_panel.load(std::memory_order_relaxed);
 }
 bool MenuPage() {
     return g_menu_page.load(std::memory_order_relaxed);
@@ -451,6 +492,10 @@ bool TalkTopWanted() {
     return TalkTopFor(text ? text->c_str() : nullptr,
                       BottomScreenNow().mode == BottomScreen::Persistent);
 }
+bool PortraitsBoth() {
+    const auto text = Common::FrameTestSwitches::Value("AZAHARFRAME_KIU_PORTRAITS_BOTH");
+    return text ? *text == "1" : Settings::values.vr_kiu_portraits_both.GetValue();
+}
 float PortraitAlpha() {
     return BottomAlphaFor(Settings::values.vr_kiu_talk_portraits_opacity.GetValue());
 }
@@ -462,6 +507,20 @@ bool WeaponHidden() {
 }
 int MenuUp() {
     return g_menu.load(std::memory_order_relaxed);
+}
+void SetAsks(bool asks, bool film, bool alone) {
+    g_asks.store(asks, std::memory_order_relaxed);
+    g_lesson.store(film, std::memory_order_relaxed);
+    g_box_alone.store(alone, std::memory_order_relaxed);
+}
+bool BoxAlone() {
+    return g_box_alone.load(std::memory_order_relaxed);
+}
+bool LessonFilm() {
+    return g_lesson.load(std::memory_order_relaxed);
+}
+bool Asks() {
+    return g_asks.load(std::memory_order_relaxed);
 }
 bool MenuPanel() {
     return g_menu_panel.load(std::memory_order_relaxed) && MenuUp() >= 0;
@@ -481,6 +540,14 @@ bool HudInView() {
 
 bool WordsPlane() { // AzaharFrame kiuhs3a
     const auto text = Common::FrameTestSwitches::Value(kSwitchWordsPlane);
+    return !text || *text != "0";
+}
+
+bool HudLocked() { // AzaharVR
+    if (!Common::FrameWay::HasWays() || !WordsPlane()) {
+        return false;
+    }
+    const auto text = Common::FrameTestSwitches::Value(kSwitchHudLock);
     return !text || *text != "0";
 }
 

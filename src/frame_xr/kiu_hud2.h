@@ -255,6 +255,7 @@ struct Fields {
     bool powers_here = false;    ///< the item box's place, else the power icon's
     float item_alpha = 0.0f, power_alpha = 0.0f;
     bool boss = false;           ///< a boss's art instead of the strip
+    float boss_share = 0.0f;     ///< how much of it shows
     uint32_t popup = 0;          ///< the pop-up's object
     float popup_alpha = 0.0f;
     uint32_t held = 0;           ///< the item held (0: none)
@@ -276,7 +277,8 @@ Fields ReadFields(const Reader& m, uint32_t ctx) {
     f.item_alpha = std::bit_cast<float>(item);
     f.power_alpha = std::bit_cast<float>(power);
     // The strip is left out for a boss's art (the game's test: an art and its share above 0.001).
-    f.boss = static_cast<int32_t>(boss) >= 0 && std::bit_cast<float>(share) > 0.001f;
+    f.boss_share = std::bit_cast<float>(share);
+    f.boss = static_cast<int32_t>(boss) >= 0 && f.boss_share > 0.001f;
     if (f.popup != 0) {
         uint32_t alpha = 0, held_alpha = 0;
         if (f.popup < 0x08000000u || f.popup >= 0x40000000u || (f.popup & 3u) != 0 ||
@@ -308,6 +310,9 @@ using VideoCore::KiuHud2::Pieces;
 /// - the pop-up: texture 2 across the middle (23..301 x 118..191, by the reference, not seen).
 inline std::size_t PieceOf(const Run& r, bool powers_here) {
     const Rect& q = r.rect;
+    if (!r.moved && VideoCore::KiuHud2::IsBossTile(q.x0, q.y0, q.x1, q.y1)) {
+        return static_cast<std::size_t>(Piece::Boss); // AzaharFrame kiubosscard
+    }
     if (r.moved || q.Empty() || q.x1 > 330.0f || q.y1 > 250.0f) {
         return kPieces; // the backdrop, the pictures
     }
@@ -340,19 +345,49 @@ inline bool OnFor(const char* hud2, bool first_person, FirstPerson::BottomScreen
     return first_person && bottom == FirstPerson::BottomScreen::Off;
 }
 
+/// AzaharVR: in Angel's Aim the part is there for what is at work alone where OnFor says no (the
+/// bottom screen in view or on the wrist, where the game shows no time for it), for a program that
+/// asks (`wanted`).
+inline bool ForEffectsAlone(const char* hud2, bool first_person, bool wanted) {
+    return first_person && wanted && !(hud2 && std::string_view{hud2} == "0");
+}
+
 /// What is asked: OnFor, each piece by Bottom Screen HUD's rows unless its own switch is 0 or 1,
 /// and the item box only without the Power Menu (which shows the same).
 struct Asked {
     bool on = false;
-    std::array<bool, kPieces> piece{true, true, true, true, true};
+    std::array<bool, kPieces> piece{true, true, true, true, true, true};
     bool power_menu = false; ///< the Power Menu shows the powers (the item box's)
     bool power_dots = false; ///< and the special attack's charge (the power icon's)
+    bool words_on_top = false; ///< AzaharVR: the hearts also under a line of the talk
 };
 
+/// AzaharVR: the item box is left out with the Power Menu's list, and with ways also at its Off: no
+/// powers then, as on one screen. The special attack's icon in the air stays.
+constexpr bool NoItemBox(bool list, bool ways) {
+    return list || ways;
+}
+
 /// The pieces Bottom Screen HUD's settings ask for: Hearts and Intensity (the strip), Items (the item
-/// box, the power icon, the item held), Treasure Pop-up.
+/// box, the power icon, the item held), Treasure Pop-up. A boss's card has no row of its own
+/// (AZAHARFRAME_KIU_HUD2_BOSS=0 leaves it out).
 inline std::array<bool, kPieces> PiecesWanted(bool hearts, bool items, bool popup) {
-    return {hearts, items, items, items, popup};
+    // AzaharFrame kiubosscard: a boss's card with any of them.
+    return {hearts, items, items, items, popup, hearts || items || popup};
+}
+
+/// What a boss's art stands for: a card in its film (no health bar then) or the name in the fight.
+constexpr VideoCore::KiuHud2::Boss BossNow(const Fields& f, const Ui::State& ui) {
+    return !f.boss                                 ? VideoCore::KiuHud2::Boss::None
+           : (ui.raw_parts & Ui::kPartHealth) != 0 ? VideoCore::KiuHud2::Boss::Fight
+                                                   : VideoCore::KiuHud2::Boss::Shown;
+}
+
+/// AzaharVR: Pit is in a battle with the battle's own HUD on both screens: no pause, page or film,
+/// whatever the rows ask for. What is at work on him shows then (kiu_effects.h).
+constexpr bool InTheFight(bool battle, const Ui::State& ui, const Fields& f) {
+    return battle && ui.known && ui.shown && !ui.page && !ui.paused && f.known &&
+           (f.flags & Ui::kBottomOther) == 0 && BossNow(f, ui) != VideoCore::KiuHud2::Boss::Shown;
 }
 
 /// Each piece drawn by the game's own tests, where its runs are. A piece drawn whose runs are not
@@ -377,11 +412,11 @@ public:
         std::array<float, kPieces> alpha{};
         if (any) {
             const auto at = [](Piece p) { return static_cast<std::size_t>(p); };
-            alpha[at(Piece::Hearts)] =
-                (f.flags & (kFlagNoHearts | kFlagHeartsFade)) == 0 && !f.boss &&
-                        !ui.illustration && !ui.talk_below
-                    ? 1.0f
-                    : 0.0f;
+            alpha[at(Piece::Hearts)] = (f.flags & (kFlagNoHearts | kFlagHeartsFade)) == 0 &&
+                                               !f.boss && !ui.illustration &&
+                                               (!ui.talk_below || asked.words_on_top)
+                                           ? 1.0f
+                                           : 0.0f;
             alpha[at(Piece::Item)] =
                 f.powers_here && !asked.power_menu ? std::clamp(f.item_alpha, 0.0f, 1.0f) : 0.0f;
             alpha[at(Piece::Power)] = !f.powers_here && (f.flags & kFlagPowerIcon) != 0 &&
@@ -391,6 +426,9 @@ public:
             alpha[at(Piece::Held)] = f.held != 0 ? std::clamp(f.held_alpha, 0.0f, 1.0f) : 0.0f;
             alpha[at(Piece::Popup)] =
                 f.popup_alpha >= kLeastAlpha ? std::clamp(f.popup_alpha, 0.0f, 1.0f) : 0.0f;
+            alpha[at(Piece::Boss)] = f.boss ? std::clamp(f.boss_share, 0.0f, 1.0f) : 0.0f;
+            out.boss = asked.piece[at(Piece::Boss)] ? BossNow(f, ui)
+                                                    : VideoCore::KiuHud2::Boss::None;
         }
         for (std::size_t i = 0; i < kPieces; ++i) {
             if (!found[i].Empty()) {
@@ -405,6 +443,9 @@ public:
             if (asked.piece[i] && place && alpha[i] * 255.0f >= 1.0f) {
                 out.at[i] = {last_[i].x0, last_[i].y0, last_[i].x1, last_[i].y1};
                 out.alpha[i] = alpha[i];
+                if (i == static_cast<std::size_t>(Piece::Boss)) { // AzaharFrame kiubosscard
+                    out.at[i] = VideoCore::KiuHud2::BossCut(out.boss == VideoCore::KiuHud2::Boss::Fight);
+                }
             }
         }
         return out;
@@ -414,6 +455,167 @@ private:
     std::array<Rect, kPieces> last_{};
     std::array<int, kPieces> held_{};
 };
+
+/// AzaharVR: the How to Play film's stage (the bottom UI's flag for all of it; the game tests it at
+/// EUR 0xA186BC, USA 0xA18440). Its Quit and the arrows to the lesson before and after are on the
+/// bottom screen for five seconds after a touch there, and take one only while they are whole (EUR
+/// 0xA12D38). There is no such screen here: the program says when the player looks for them.
+/// (These fields: UprisingHack, MIT.)
+inline constexpr uint32_t kFlagFilm = 0x20;
+inline constexpr uint32_t kUiQuitFade = 0x1160, kUiQuitTime = 0x1164;
+inline constexpr uint32_t kUiMoves = 4, kMoveQuitOut = 0x400; ///< it is fading out
+template <class Memory>
+bool OnFilm(Memory& m, uint32_t ctx) {
+    uint32_t flags = 0;
+    return m.Read32(ctx + Ui::kBottom, flags) && (flags & kFlagFilm) != 0;
+}
+/// How much of them is there, 0 to 1; `wake`: all of it again, and the five seconds from now.
+template <class Memory>
+float FilmQuit(Memory& m, uint32_t ctx, bool wake) {
+    const uint32_t ui = ctx + Ui::kBottom;
+    uint32_t moves = 0, fade = 0;
+    if (!m.Read32(ui + kUiMoves, moves) || !m.Read32(ui + kUiQuitFade, fade)) {
+        return 0.0f;
+    }
+    if (!wake) {
+        const float there = std::bit_cast<float>(fade);
+        return there > 0.0f ? std::min(there, 1.0f) : 0.0f;
+    }
+    if ((moves & kMoveQuitOut) != 0) {
+        m.WriteData(ui + kUiMoves, moves & ~kMoveQuitOut);
+    }
+    m.WriteData(ui + kUiQuitFade, 0x3F800000); // 1
+    m.WriteData(ui + kUiQuitTime, 0);
+    return 1.0f;
+}
+
+/// AzaharVR: a room's bottom screen (Together) is the "other" one. Before the match, the practice
+/// arena's; at its end, the page with the hearts.
+inline constexpr uint32_t kFlagArena = 0x2000, kFlagMatchOver = 0x100000;
+constexpr VideoCore::KiuHud2::Together RoomOf(bool in_room, const Ui::State& ui, const Fields& f) {
+    using VideoCore::KiuHud2::Together;
+    return !in_room || !ui.known || !ui.shown || !f.known || (f.flags & Ui::kBottomOther) == 0
+               ? Together::None
+           : (f.flags & kFlagMatchOver) != 0 ? Together::Over
+           : (f.flags & kFlagArena) != 0     ? Together::Arena
+                                             : Together::Match;
+}
+/// The arena's own Options (START there) has no flag that was found: told by its one button, all
+/// across the middle.
+inline bool OptionsButton(const std::vector<Run>& runs) {
+    return std::any_of(runs.begin(), runs.end(), [](const Run& r) {
+        const Rect& q = r.rect;
+        return !r.moved && q.x0 >= 20.0f && q.x0 <= 40.0f && q.x1 >= 280.0f && q.x1 <= 300.0f &&
+               q.y0 >= 114.0f && q.y0 <= 130.0f && q.y1 >= 138.0f && q.y1 <= 156.0f;
+    });
+}
+
+/// AzaharVR: whether it is known what the bottom screen has in a battle's picture. Only then may it
+/// be hidden: elsewhere the game's only way out, or all there is to press, can be on it. Known are
+/// the chapters, a room's battle and the How to Play film. The Practice Range, Try It! and
+/// Reticle/Camera's try-outs are battles to the game as well, without a chapter's number, and so is
+/// whatever nobody has seen yet.
+///
+/// The chapter's number, from 0, and 0x100 more in its land part; 0xFFFF outside a chapter (read in
+/// both builds, the same place; it stays while Battle Results and the page after a fall are up).
+inline constexpr uint32_t kStage = 0xE5F2C8, kNoStage = 0xFFFF;
+constexpr bool IsChapter(uint32_t stage) {
+    return (stage & 0xFF) < 25 && (stage & ~0x1FFu) == 0;
+}
+/// The bottom UI's Back arrow, alone at the left top (its draw: EUR 0xA15674).
+inline constexpr uint32_t kFlagBack = 4;
+/// Reticle/Camera: the page's sliders over the picture (the top pass's flag, seen on both).
+inline constexpr uint32_t kFlagAdjust = 0x20;
+/// The arrow with nothing but what a battle has (all bits seen there): the Practice Range, Try It!.
+inline constexpr uint32_t kPracticeMost = 0x1880409E;
+constexpr bool IsPractice(uint32_t stage, const Fields& f) {
+    return (f.flags & kFlagBack) != 0 && (f.flags & ~kPracticeMost) == 0 && !IsChapter(stage);
+}
+/// The practice's arrow has a place where the bottom screen isn't: in the picture, and in the view.
+constexpr bool KnowsBelow(uint32_t stage, bool in_room, const Ui::State& ui, const Fields& f) {
+    return (ui.raw_flags & kFlagAdjust) == 0 &&
+           ((f.flags & kFlagBack) != 0 ? !in_room && IsPractice(stage, f)
+                                       : in_room || IsChapter(stage) || (f.flags & kFlagFilm) != 0);
+}
+
+/// AzaharVR: what a pause has on the bottom screen, by what the game draws there: its flags are the
+/// same for all of it (read in both battles, the arena and the Practice Range).
+enum class PauseShows {
+    Own,  ///< its own page or its Options' list: one page of ours has both
+    More, ///< More Controls
+    Volume,
+    Config,  ///< Control Configuration, how to move and how to aim
+    Buttons, ///< and its last step, what each button does
+    Adjust, ///< Reticle/Camera, land or air, from the menus' Options too
+    Other   ///< anything else: ours have no place for it
+};
+/// The pause's and the lists' plates have one size and place: its Options at 124, the list from 52
+/// down (a room's shorter one from further below), More Controls' from 39.
+inline PauseShows PauseHere(const std::vector<Run>& runs) {
+    const auto near = [](float a, float b) { return std::abs(a - b) <= 2.0f; };
+    const auto is = [&](const Run& r, const Rect& at) {
+        return !r.moved && near(r.rect.x0, at.x0) && near(r.rect.y0, at.y0) &&
+               near(r.rect.x1, at.x1) && near(r.rect.y1, at.y1);
+    };
+    const auto find = [&](const Rect& at) {
+        return std::ranges::find_if(runs, [&](const Run& r) { return is(r, at); });
+    };
+    // With its way back, and nothing over it, which would have a dim of its own.
+    const auto page = [&](const Rect& row, const Rect& back) {
+        const auto first = find(row);
+        return first != runs.end() && find(back) != runs.end() &&
+               std::none_of(first, runs.end(), [&](const Run& r) { return is(r, kScreen); });
+    };
+    constexpr Rect kBack{2.0f, 197.0f, 49.0f, 238.0f};
+    if (page({35.0f, 39.0f, 285.0f, 59.0f}, kBack)) {
+        return PauseShows::More;
+    }
+    if (page({21.0f, 36.0f, 301.0f, 78.0f}, {16.0f, 177.0f, 63.0f, 218.0f})) {
+        return PauseShows::Volume;
+    }
+    constexpr Rect kConfigBack{0.0f, 216.0f, 28.0f, 240.0f};
+    if (page({31.0f, 39.0f, 139.0f, 215.0f}, kConfigBack) ||
+        page({106.0f, 39.0f, 214.0f, 215.0f}, kConfigBack)) {
+        return PauseShows::Config;
+    }
+    if (page({14.0f, 2.0f, 162.0f, 33.0f}, kConfigBack)) { // L's plate
+        return PauseShows::Buttons;
+    }
+    // By its sliders: the field's arrows lie elsewhere once one of its directions is inverted.
+    if (page({2.0f, 0.0f, 318.0f, 66.0f}, {218.0f, 185.0f, 320.0f, 240.0f})) {
+        return PauseShows::Adjust;
+    }
+    float first = kScreen.y1;
+    for (const Run& r : runs) {
+        if (!r.moved && near(r.rect.x0, 35.0f) && near(r.rect.x1, 285.0f) &&
+            near(r.rect.Height(), 20.0f)) {
+            first = std::min(first, r.rect.y0);
+        }
+    }
+    return first >= 50.0f && first <= 126.0f ? PauseShows::Own : PauseShows::Other;
+}
+
+/// AzaharVR: in a battle the bottom screen shows nothing but its backdrop, the pieces above, the
+/// powers' list, the talk's pictures and a boss: what one screen draws in the top screen's
+/// picture (video_core/kiu_hud2.h KiuOneScreen). Not with a line of the talk that is on it alone
+/// (`words_on_top`: KH::Group::TalkTop is in), nor another UI there (a pause, a page). In a room's
+/// arena and match it has pieces of its own.
+constexpr bool OnlyPieces(const Ui::State& ui, const Fields& f, bool words_on_top,
+                          VideoCore::KiuHud2::Together room = VideoCore::KiuHud2::Together::None) {
+    using VideoCore::KiuHud2::Together;
+    return ui.known && ui.shown && ui.quads != 0 && !ui.page && !ui.paused &&
+           (!ui.talk_below || words_on_top) && ui.menu == Ui::kNoMenu &&
+           (ui.raw_flags & Ui::kFlagOtherBottom) == 0 && f.known &&
+           ((f.flags & Ui::kBottomOther) == 0 || room == Together::Arena ||
+            room == Together::Match);
+}
+
+/// AzaharVR: Battle Results: the top screen has all of it, below is the boss's card with
+/// "Defeated!" at most, and any button goes on.
+constexpr bool OnlyResults(const Ui::State& ui, bool words_on_top) {
+    return ui.known && ui.results && !ui.paused && (!ui.talk_below || words_on_top) &&
+           ui.menu == Ui::kNoMenu;
+}
 
 /// Live, any thread: OnFor with Angel's Aim's first person and its Bottom Screen now
 /// (FirstPerson::BottomScreenNow), the rows' settings, the switches (AZAHARFRAME_KIU_HUD2_HEARTS

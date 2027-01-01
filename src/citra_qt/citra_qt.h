@@ -6,6 +6,7 @@
 
 #include <array>
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -113,7 +114,35 @@ namespace Service::FS {
 enum class MediaType : u32;
 }
 
+#ifdef ENABLE_FRAME_XR
+namespace FrameXr {
+struct MenuRequest;
+}
+#endif
+
 int LaunchQtFrontend(int argc, char* argv[]);
+#ifdef ENABLE_FRAME_XR
+/// AzaharVR: VR or the window, as the chord and the menu's buttons do it. GUI thread.
+void FrameSwitchVr(bool vr);
+/// AzaharVR windowmenu: for a program with a menu in its window (frame_xr/window_menu.h). GUI
+/// thread. The in-game menu, as Menu held opens and closes it; whether it's open; what a row of it
+/// asks for (FrontendHooks::menu_request); the window's fullscreen, as F11.
+void FrameToggleMenu();
+/// R3 in the window of a program with ways: its two screens change places, while both are shown.
+void FrameSwapFlatScreens();
+bool FrameMenuOpen();
+void FrameMenuRequested(const FrameXr::MenuRequest& request);
+/// FrameXr::MenuPauses may have another answer than when the menu opened: the game stops or goes on
+/// under it.
+void FrameMenuPauseAgain();
+/// Fast Forward on or off, as the controllers' View and Right Trigger.
+void FrameFastForward();
+/// Common::FrameWay::Together has another answer: a room among others was entered or left. What it
+/// doesn't allow ends.
+void FrameTogetherChanged();
+void FrameToggleFullscreen();
+bool FrameIsFullscreen();
+#endif
 
 class GApplicationEventFilter : public QObject {
     Q_OBJECT
@@ -218,6 +247,7 @@ private:
     bool LoadROM(const QString& filename);
     void BootGame(const QString& filename);
     void ShutdownGame();
+    void FrameCloseWithGame(); // AzaharVR appnames
     /// A DS, GBA or GB game runs: emulation_running is true, but there is no emu_thread and no 3DS
     /// application in `system`.
     bool AltGameRunning() const;
@@ -330,6 +360,9 @@ private:
     void FrameAutosaveWritten(const Core::Autosave::Writer::Done& done);
     void FrameSlotSaveFailed(Core::SaveFailure failure, const std::string& path); // savemem
     void FrameAutosaveFailed(Core::Autosave::Failure failure);        // AzaharFrame advfix
+    void FrameAskCore(bool save, std::function<bool()> ask);          // AzaharVR
+    void FrameAsksGivenUp(bool save);                                 // AzaharVR
+    void FrameLoadAnywaySent();                                       // AzaharVR
     void FrameUndoOffered(int slot);                                  // AzaharFrame advfix
     std::vector<Core::SaveBackup::Part> FrameSaveParts(u64 title_id); // AzaharFrame advfix
     /// Load Anyway's backup of the game's save data (and the marker for Restore Save Data);
@@ -451,6 +484,10 @@ private slots:
     void OnStopVideoDumping();
 #endif
     void OnCoreError(Core::System::ResultStatus, std::string);
+    /// AzaharVR: these two for a program whose window is the game alone (Identity::bare_window):
+    /// OnCoreError's errors asked in the in-game menu, and why the game couldn't start.
+    void FrameGameStopped(Core::System::ResultStatus result, const std::string& details);
+    void FrameCantStart(const QString& title, const QString& body);
     bool ShowExceptionDialog(Core::System::ResultStatus result, const std::string& details);
     /// Called whenever a user selects Help->About Azahar
     void OnMenuAboutCitra();
@@ -596,6 +633,7 @@ private:
     // AzaharFrame savestate
     std::function<void(int)> frame_notice_answer;  ///< the in-game menu's notice, unanswered
     bool frame_notice_opened_menu = false;         ///< the notice opened the menu (Cancel closes it)
+    bool frame_notice_stays = false; ///< AzaharVR: set by the answer: the menu stays open after it
     // AzaharFrame memwarn
 #ifdef ENABLE_FRAME_XR // AzaharVR: builds with ENABLE_FRAME_XR off
     std::unique_ptr<FrameMemWarn> frame_memwarn;
@@ -628,6 +666,12 @@ private:
     QAction* action_undo_load = nullptr;
     QAction* action_autosave = nullptr; ///< Emulation > Autosave (checkable)
     QAction* frame_autosave_separator = nullptr;
+    struct FrameCoreAsk {
+        bool save;
+        std::function<bool()> ask;
+    };
+    std::deque<FrameCoreAsk> frame_core_asks; ///< AzaharVR: FrameAskCore's that wait
+    QTimer frame_load_anyway_timer;           ///< AzaharVR: FrameLoadAnywaySent
     bool frame_undo_available = false; ///< a slot or an autosave was loaded: Undo Load
     std::string frame_undo_text; ///< AzaharFrame advfix: the snackbar's "Slot 3 Loaded: 10:22"
     Core::Autosave::FailureNotice frame_autosave_failures; ///< AzaharFrame advfix

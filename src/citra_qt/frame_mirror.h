@@ -24,6 +24,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <mutex>
 #include <vector>
@@ -72,6 +73,10 @@ public:
     /// The window back to the size for the mode, even when that size was asked for before (a
     /// fullscreen window that went back to normal: its old geometry is not this mode's).
     void RefitWindow();
+    /// AzaharVR windowmenu: the player's own window, kept until flat is back: called before the
+    /// first resize for VR, whoever does it. While it's kept the settings get its geometry.
+    static void KeepWindow(const QWidget& main);
+    static std::optional<QByteArray> KeptGeometry();
     /// AzaharFrame vrqol: a button in the row at the top of the window that shows only while the
     /// in-game menu is open in VR (never on the desktop or in flat). New buttons go to the right
     /// of the ones before. `callback` runs on the GUI thread when the button is clicked (a

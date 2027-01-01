@@ -4,6 +4,8 @@
 
 #include "citra_qt/frame_mods.h"
 #include "citra_qt/frame_open_link.h" // AzaharVR
+#include "common/frame_app.h"
+#include "common/frame_way.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -42,19 +44,23 @@
 #include "core/mods/transfer.h" // AzaharFrame fixes7
 #include "core/mods/library.h"
 #include "core/mods/zip_install.h" // AzaharFrame zipinstall
+#include "core/state_mods.h"
 #include "citra_qt/frame_crash_guard.h" // AzaharFrame compat
+#include "citra_qt/frame_dqxi.h" // AzaharVR dqxi
 #include "citra_qt/frame_preload_confirm.h" // AzaharFrame memguard
 #include <cmath>
 #include "common/scm_rev.h"
 #include "core/frame_crash_send.h"
 #include "common/settings.h"
 #include "frame_xr/frame_xr.h"
+#include "frame_xr/window_menu.h" // AzaharVR windowmenu
 #include "frame_xr/controls_presets.h" // AzaharFrame kiufix: CStickModInstalled
 #include "frame_xr/kiu_scan.h"         // AzaharFrame kiufix: IsKidIcarus
 #include "frame_xr/menu/angels_aim_tab.h"
 #include "frame_xr/menu/cheat_entry.h" // AzaharFrame ui2
 #include "frame_xr/menu/ctgp7_tab.h"   // AzaharFrame ctgp7
 #include "frame_xr/vis/hand_import.h" // AzaharFrame kiu140
+#include "frame_xr/vis/frame_gen_logic.h" // AzaharVR: Import Lossless.dll
 
 namespace Menu = FrameXr::Menu;
 
@@ -254,6 +260,7 @@ void FrameMods::Open(u64 title_id_, int run_) {
         anyway.clear();
         unscanned_ok.clear();
         mods = {};
+        game_lost_mod = false;
         textures = {};
         packs.clear();
         layers.reset(); // AzaharFrame texlayers
@@ -588,18 +595,38 @@ void FrameMods::TextureSettingChanged() {
 
 // ---- Mods ----
 
-void FrameMods::RefreshLoaded() {
+// AzaharVR: whether the game runs with this mod: it's on, and not only waiting to go in.
+bool FrameMods::GameHas(const std::string& id) const {
+    return !waiting.contains(id) &&
+           std::any_of(mods.loaded.begin(), mods.loaded.end(),
+                       [&](const Menu::ModRow& row) { return row.id == id && row.active; });
+}
+
+void FrameMods::RefreshLoaded(bool took_off) {
     const u64 tid = title_id;
     OffThread(
         this, [tid] { return Mods::Default().ListLoaded(tid); },
-        [this, tid](const std::vector<Mods::ModInfo>& list) {
+        [this, tid, took_off](const std::vector<Mods::ModInfo>& list) {
+            FrameDqxi::ModsListed(tid, list); // AzaharVR dqxi: its row in the Homebrew tab
             if (tid != title_id) {
                 return;
             }
             mods.loaded.clear();
+            waiting.clear(); // AzaharVR
             const Mods::Catalog catalog = Mods::Default().GetCatalog();
             for (const Mods::ModInfo& info : list) {
+                if (Common::FrameWay::HasWays() && info.pending == "remove") {
+                    continue; // gone but for the running game: the bar asks for Restart
+                }
                 mods.loaded.push_back(ToRow(info, catalog));
+                if (info.pending == "activate") { // AzaharVR
+                    waiting.insert(info.id);
+                }
+            }
+            if (Common::FrameWay::HasWays() && took_off && !game_lost_mod) {
+                // One the running game never had: with nothing else to apply the bar goes.
+                mods.needs_restart = std::any_of(
+                    list.begin(), list.end(), [](const auto& info) { return !info.pending.empty(); });
             }
             PublishMods();
             RefreshAngelsAim(); // AzaharFrame kiufix: the mod may have come or gone
@@ -676,6 +703,7 @@ void FrameMods::RefreshAngelsAim() {
             if (Menu::kPitArmOffered && m.mapped && !m.hand_installed) {
                 m.hand_zip = FrameXr::Vis::FindHandZip(downloads);
             }
+            m.can_send = Core::CrashReport::CanSend(); // AzaharVR appnames
             m.report_url = Menu::AngelsAimReportUrl(AppVersion(), game, m.mod_installed);
             return m;
         },
@@ -788,6 +816,9 @@ void FrameMods::ListAvailable(bool network) {
                 return out;
             }
             out.list = lib.ListAvailable(tid, game_in.code_crc, &game_in);
+            if (Common::FrameApp::Get().one_game) {
+                Mods::KeepFitting(out.list);
+            }
             const auto ms =
                 std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
             LOG_INFO(Frontend, "xr: mods: {} catalog mods for {:016X} in {} ms ({})",
@@ -1008,6 +1039,10 @@ void FrameMods::PollProgress() {
         // AzaharFrame fixes7: the size too, so a slow start still shows it moving
         text += " \u00b7 " + Menu::ProgressSizeText(st.done, st.total);
     }
+    // AzaharVR layerpatches: a mod built from the game's own files
+    if (st.phase == Mods::State::Phase::Installing && st.total > 0) {
+        text = fmt::format("Building {}%", std::min<u64>(100, st.done * 100 / st.total));
+    }
     if (!text.empty() && text != o->note) {
         o->note = text;
         PublishMods();
@@ -1030,11 +1065,12 @@ void FrameMods::Deactivate(const std::string& id) {
             }
             if (out.ok) {
                 mods.needs_restart = true;
+                game_lost_mod |= GameHas(id); // AzaharVR
                 FrameCrashGuard::NoteOff(tid, Mods::CrashGuard::Item::Kind::Mod, id); // AzaharFrame compat
             } else {
                 LOG_WARNING(Frontend, "xr: mods: turning off {} failed: {}", id, out.error);
             }
-            RefreshLoaded();
+            RefreshLoaded(out.ok);
             if (mods.catalog == Menu::CatalogState::Ready) {
                 RefreshAvailable();
             }
@@ -1059,11 +1095,12 @@ void FrameMods::Remove(const std::string& id) {
             }
             if (out.ok) {
                 mods.needs_restart = true;
+                game_lost_mod |= GameHas(id); // AzaharVR
                 FrameCrashGuard::NoteOff(tid, Mods::CrashGuard::Item::Kind::Mod, id); // AzaharFrame compat
             } else {
                 LOG_WARNING(Frontend, "xr: mods: remove {} failed: {}", id, out.error);
             }
-            RefreshLoaded();
+            RefreshLoaded(out.ok);
             if (mods.catalog == Menu::CatalogState::Ready) {
                 RefreshAvailable();
             }
@@ -1088,6 +1125,7 @@ void FrameMods::TurnBackOn() {
         }
         mods.needs_restart = true;
         textures.needs_restart = true;
+        game_lost_mod = true; // AzaharVR
         RefreshLoaded();
         RefreshPacks();
         if (mods.catalog == Menu::CatalogState::Ready) {
@@ -1100,6 +1138,13 @@ void FrameMods::TurnBackOn() {
 
 void FrameMods::PublishMods() {
     if (Layout::GetAltScreens()) { // a DS game's are shown (frame_alt_mods.cpp)
+        return;
+    }
+    if (Core::StateMods::LeftOut()) { // AzaharVR: by the state that was loaded
+        Menu::ModsListModel shown = mods;
+        shown.needs_restart = true;
+        shown.notice = "Restart to Use Your Mods"; // draft
+        FrameXr::SetInGameMenuModsList(shown);
         return;
     }
     FrameXr::SetInGameMenuModsList(mods);
@@ -2072,8 +2117,32 @@ bool IsShaderFileName(const std::string& name) {
     return EndsWithNoCase(name, ".slang") || EndsWithNoCase(name, ".slangp");
 }
 
+/// AzaharVR: Import Lossless.dll lists DLLs only.
+bool IsDllFileName(const std::string& name) {
+    return EndsWithNoCase(name, ".dll");
+}
+
+/// AzaharVR: Lossless Scaling's folder in a Steam library where there is one (Import Lossless.dll's
+/// first chip and start).
+QString LosslessScalingFolder() {
+    const QString home = QDir::homePath();
+    const QStringList tries{
+        home + QStringLiteral("/.local/share/Steam/steamapps/common/Lossless Scaling"),
+        home + QStringLiteral("/.steam/steam/steamapps/common/Lossless Scaling"),
+        home + QStringLiteral("/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/"
+                              "common/Lossless Scaling"),
+        QStringLiteral("C:/Program Files (x86)/Steam/steamapps/common/Lossless Scaling"),
+    };
+    for (const QString& t : tries) {
+        if (QFileInfo(t).isDir()) {
+            return QDir::cleanPath(t);
+        }
+    }
+    return {};
+}
+
 Listing ListFolder(const std::string& folder, bool cheat_files, bool zip_only,
-                   bool shader_files = false) {
+                   bool shader_files = false, bool dll_files = false) {
     namespace fs = std::filesystem;
     constexpr std::size_t kMax = 1000;
     Listing out;
@@ -2094,8 +2163,8 @@ Listing ListFolder(const std::string& folder, bool cheat_files, bool zip_only,
         if (it->is_directory(e2)) {
             folders.push_back({name, true, {}});
         } else if (it->is_regular_file(e2) &&
-                   (shader_files
-                        ? IsShaderFileName(name)
+                   (dll_files      ? IsDllFileName(name)
+                    : shader_files ? IsShaderFileName(name)
                         : ((zip_only ? EndsWithNoCase(name, ".zip") : IsArchiveName(name)) ||
                            (cheat_files && IsCheatFileName(name))))) {
             const auto size = it->file_size(e2);
@@ -2131,7 +2200,7 @@ void FrameMods::ZipCloseJob() {
 }
 
 void FrameMods::ZipStart(int target) {
-    if (zip.working || target < 0 || target > 4) { // 2 Cheats, 3 Hand, 4 Shaders
+    if (zip.working || target < 0 || target > 5) { // 2 Cheats, 3 Hand, 4 Shaders, 5 LosslessDll
         return;
     }
     ZipCloseJob();
@@ -2160,10 +2229,17 @@ void FrameMods::ZipStart(int target) {
             start = sdir;
         }
     }
+    if (zip.target == Menu::ZipTarget::LosslessDll) { // AzaharVR: Steam's Lossless Scaling first
+        const QString lossless = LosslessScalingFolder();
+        if (!lossless.isEmpty()) {
+            zip.chips.insert(zip.chips.begin(), {"Lossless Scaling", lossless.toStdString()});
+            start = lossless.toStdString();
+        }
+    }
     if (start.empty() || !QFileInfo(QString::fromStdString(start)).isDir()) {
         start = zip.chips.empty() ? HomeDir() : zip.chips.front().path; // Downloads
     }
-    if (FrameXr::VrShowing()) {
+    if (FrameXr::MenuShows()) {
         // The menu's own browser: the portal's chooser would open on Steam's display, out of sight.
         LOG_INFO(Frontend, "xr: zip: browser opened");
         zip.open = true;
@@ -2186,14 +2262,17 @@ void FrameMods::ZipStart(int target) {
         const bool cheats = guard->zip.target == Menu::ZipTarget::Cheats; // AzaharFrame ui2
         const bool hand = guard->zip.target == Menu::ZipTarget::Hand;     // AzaharFrame kiu140
         const bool shaders = guard->zip.target == Menu::ZipTarget::Shaders;
+        const bool dll = guard->zip.target == Menu::ZipTarget::LosslessDll; // AzaharVR
         const QString path = QFileDialog::getOpenFileName(
             owner,
-            shaders  ? QStringLiteral("Select Vulkan Shader")
-            : cheats ? QStringLiteral("Install from File")
-                     : QStringLiteral("Install from Zip"),
+            dll       ? QStringLiteral("Import Lossless.dll") // draft
+            : shaders ? QStringLiteral("Select Vulkan Shader")
+            : cheats  ? QStringLiteral("Install from File")
+                      : QStringLiteral("Install from Zip"),
             QString::fromStdString(start),
-            shaders  ? QStringLiteral("Vulkan Shader (*.slang *.slangp *.SLANG *.SLANGP)")
-            : cheats ? QStringLiteral("Cheat File or Zip (*.txt *.zip *.7z *.TXT *.ZIP *.7Z)")
+            dll       ? QStringLiteral("Lossless.dll (*.dll *.DLL)")
+            : shaders ? QStringLiteral("Vulkan Shader (*.slang *.slangp *.SLANG *.SLANGP)")
+            : cheats  ? QStringLiteral("Cheat File or Zip (*.txt *.zip *.7z *.TXT *.ZIP *.7Z)")
             : hand   ? QStringLiteral("Zip (*.zip *.ZIP)")
                      : QStringLiteral("Zip or 7z (*.zip *.7z *.ZIP *.7Z)"),
             nullptr, QFileDialog::DontUseNativeDialog);
@@ -2224,8 +2303,9 @@ void FrameMods::ZipBrowse(const std::string& folder_in) {
         this,
         [folder, cheats = zip.target == Menu::ZipTarget::Cheats,
          hand = zip.target == Menu::ZipTarget::Hand,
-         shaders = zip.target == Menu::ZipTarget::Shaders] {
-            return ListFolder(folder, cheats, hand, shaders);
+         shaders = zip.target == Menu::ZipTarget::Shaders,
+         dll = zip.target == Menu::ZipTarget::LosslessDll] {
+            return ListFolder(folder, cheats, hand, shaders, dll);
         },
         [this, folder](const Listing& listing) {
             if (zip.folder != folder) {
@@ -2254,6 +2334,9 @@ void FrameMods::ZipPick(const std::string& path) {
     }
     if (zip.target == Menu::ZipTarget::Shaders) {
         return ZipShader(path);
+    }
+    if (zip.target == Menu::ZipTarget::LosslessDll) { // AzaharVR
+        return ZipLosslessDll(path);
     }
     ZipCloseJob();
     zip.working = true;
@@ -2298,6 +2381,23 @@ void FrameMods::ZipPick(const std::string& path) {
                 zip_job = o.job;
                 ZipCloseJob();
                 return ZipFail(Zip::kNoGame);
+            }
+            if (Common::FrameApp::Get().one_game) {
+                Mods::Compat::Families families;
+                for (const auto& e : Mods::Default().GetCatalog().mods) {
+                    families.Add(e.title, e.title_ids);
+                }
+                const Zip::OwnTitle own = Zip::ResolveOwnTitle(d, title_id, [&](u64 other) {
+                    return families.SameGame(other, title_id);
+                });
+                if (own.error) {
+                    LOG_INFO(Frontend, "xr: zip: {}: {}", zip.file, own.error);
+                    zip_job = o.job;
+                    ZipCloseJob();
+                    return ZipFail(own.error);
+                }
+                o.job->source_title = own.source_title;
+                return ZipInstall(o.job, own.title_id, false);
             }
             if (choice.title_id == 0) {
                 // Several games, none of them this one: the player chooses.
@@ -2401,7 +2501,12 @@ void FrameMods::ZipAnswer(bool yes) {
     if (q == ZipQuestion::ReplaceOther || q == ZipQuestion::Blocked) {
         const std::string id = zip_mod_id;
         OffThread(
-            this, [tid, id] { return Mods::Default().Remove(tid, id); },
+            this,
+            [tid, id] {
+                // AzaharVR: the one it would have replaced stays
+                return Mods::Default().DropWaiting(tid, id) ? Mods::RemoveOutcome{}
+                                                            : Mods::Default().Remove(tid, id);
+            },
             [this](const Mods::RemoveOutcome&) { RefreshLoaded(); });
     }
     if (!zip.browse) {
@@ -2512,6 +2617,37 @@ void FrameMods::ZipShader(const std::string& path) {
     FrameXr::ShowToastText("Shader: " + fname, FrameXr::ToastTime::Short);
 }
 
+// AzaharVR: Import Lossless.dll: checked and copied off the GUI thread (a few MB: no progress
+// shown), then the page closes and a toast says how it went.
+void FrameMods::ZipLosslessDll(const std::string& path) {
+    if (lossless_importing) {
+        return;
+    }
+    lossless_importing = true;
+    LOG_INFO(Frontend, "xr: zip: Lossless.dll picked");
+    OffThread(
+        this,
+        [path] {
+            return FrameXr::Vis::ImportLosslessDll(
+                path, FileUtil::GetUserPath(FileUtil::UserPath::UserDir));
+        },
+        [this, path](const FrameXr::Vis::LosslessImport& result) {
+            lossless_importing = false;
+            const bool ok = result == FrameXr::Vis::LosslessImport::Imported;
+            if (ok) {
+                zip.open = false;
+                zip.file.clear();
+                zip.error.clear();
+            } else { // the page stays, saying why (Flat shows only this)
+                zip.file = std::filesystem::path(path).filename().string();
+                zip.error = FrameXr::Vis::LosslessImportToast(result);
+            }
+            PublishZip();
+            FrameXr::ShowToastText(FrameXr::Vis::LosslessImportToast(result),
+                                   ok ? FrameXr::ToastTime::Short : FrameXr::ToastTime::Long);
+        });
+}
+
 // AzaharFrame ui2: Install from File in the Cheats segment. A .txt is read as it is; an archive is
 // unpacked as Install from Zip does and its cheat file taken (cheat_entry.h PickCheatFile). The
 // cheats whose names the game's list does not have yet are added, off, and the file saved; the
@@ -2580,7 +2716,8 @@ void FrameMods::ZipCheats(const std::string& path) {
             }
             const Menu::CheatFileText parsed = Menu::ParseCheatFile(r.text, r.name);
             if (parsed.cheats.empty()) {
-                return ZipFail("No Cheats in This File");
+                return ZipFail(parsed.wrong > 0 ? "Wrong Code in This File" // AzaharVR, draft
+                                                : "No Cheats in This File");
             }
             auto& engine = Core::System::GetInstance().CheatEngine();
             std::set<std::string> names;
@@ -2605,6 +2742,7 @@ void FrameMods::ZipCheats(const std::string& path) {
             zip.error.clear();
             zip.file.clear();
             PublishZip();
-            FrameXr::ShowToastText(Menu::CheatsAddedText(added), FrameXr::ToastTime::Long);
+            FrameXr::ShowToastText(Menu::CheatsAddedText(added, parsed.wrong),
+                                   FrameXr::ToastTime::Long);
         });
 }

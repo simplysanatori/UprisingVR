@@ -1,0 +1,31 @@
+// The program's icon (Qt takes IDI_ICON1) and what Explorer shows about the file.
+// uprising-vr.ico: steam-frame/uprising/art/icon-256.png in the usual sizes.
+#include <winver.h>
+
+IDI_ICON1 ICON "@UPRISING_VR_SOURCE@/windows/uprising-vr.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION @UPRISING_VR_NUMBERS@,0
+PRODUCTVERSION @UPRISING_VR_NUMBERS@,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "simplysanatori"
+            VALUE "FileDescription", "Uprising VR"
+            VALUE "FileVersion", "@UPRISING_VR_VERSION@"
+            VALUE "InternalName", "uprising-vr"
+            VALUE "LegalCopyright", "GNU General Public License, version 3 or later"
+            VALUE "OriginalFilename", "uprising-vr.exe"
+            VALUE "ProductName", "Uprising VR"
+            VALUE "ProductVersion", "@UPRISING_VR_VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

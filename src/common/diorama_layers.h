@@ -121,6 +121,7 @@ struct OwnedStack {
 struct Config {
     StereoStyle style = StereoStyle::FlatStereo;
     VolumeMode volume = VolumeMode::Flat;
+    uint32_t shadow_mode = 0; ///< Shadows: 0 Off, 1 Soft, 2 Strong (front layers onto the ones behind)
     AutoDepthMode auto_depth = AutoDepthMode::Off;
     DebugTint debug_tint = DebugTint::Off;
     uint32_t depth_level = 0; ///< 0 = off, 1..6 = increasing physical depth span
@@ -389,6 +390,7 @@ private:
 struct Shared {
     std::atomic<StereoStyle> style{StereoStyle::FlatStereo};
     std::atomic<VolumeMode> volume{VolumeMode::Flat};
+    std::atomic<uint32_t> shadow_mode{0}; ///< 0 Off, 1 Soft, 2 Strong
     std::atomic<AutoDepthMode> auto_depth{AutoDepthMode::Off};
     std::atomic<DebugTint> debug_tint{DebugTint::Off};
     std::atomic<uint32_t> depth_level{0};
@@ -408,6 +410,7 @@ struct Shared {
         Config c{};
         c.style = style.load(std::memory_order_relaxed);
         c.volume = volume.load(std::memory_order_relaxed);
+        c.shadow_mode = shadow_mode.load(std::memory_order_relaxed);
         c.auto_depth = auto_depth.load(std::memory_order_relaxed);
         c.debug_tint = debug_tint.load(std::memory_order_relaxed);
         c.depth_level = depth_level.load(std::memory_order_relaxed);

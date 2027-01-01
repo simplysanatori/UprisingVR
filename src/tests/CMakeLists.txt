@@ -1,5 +1,6 @@
 add_executable(tests
     core/alt_screens.cpp # AzaharVR
+    core/bcfnt_stand_in.cpp # AzaharVR
     frame_xr/input_engine.cpp # AzaharFrame
     frame_xr/input_geometry.cpp # AzaharFrame
     frame_xr/input_mapper.cpp # AzaharFrame
@@ -12,10 +13,17 @@ add_executable(tests
     frame_xr/qt_pad_nav.cpp # AzaharFrame qtfit
     frame_xr/mouse.cpp # AzaharFrame padsui
     frame_xr/reticle.cpp # AzaharFrame mouse
+    frame_xr/steam_frame_features.cpp # Steam Frame eye-tracking, FDM offset & refresh-rate tests
+    ../frame_xr/vis/lsfg_import.cpp # AzaharVR: Import Lossless.dll
+    ../frame_xr/vis/lsfg/lsfg_dll.c
+    ../frame_xr/vis/lsfg/lsfg_dxbc.c
     frame_xr/keyboard_layout.cpp # AzaharFrame
     frame_xr/presets.cpp # AzaharFrame vrqol
     frame_xr/shader_notice.cpp # AzaharFrame stall
     ../frame_xr/presets.cpp # AzaharFrame vrqol
+    ../frame_xr/sm3dl_fixes.cpp # AzaharVR sm3dl
+    ../frame_xr/dq8_fixes.cpp # AzaharVR dq8
+    ../frame_xr/cull_turn.cpp
     ../frame_xr/controls_presets.cpp # AzaharFrame kiu
     ../frame_xr/input/geometry.cpp # AzaharFrame
     ../frame_xr/input/mapper.cpp # AzaharFrame
@@ -62,6 +70,8 @@ add_executable(tests
     frame_xr/pokedaisy_3ds_romfs.cpp # PokeDaisy 3DS Companion cart readers
     frame_xr/kiu_trigger_layout.cpp # AzaharFrame kiufire
     frame_xr/kiu_hooks.cpp # AzaharFrame kiuhook
+    frame_xr/sm3dl_fixes.cpp # AzaharVR sm3dl
+    frame_xr/dq8_fixes.cpp # AzaharVR dq8
     frame_xr/kiu_room.cpp # AzaharFrame kiuvr
     frame_xr/kiu_model.cpp # AzaharFrame kiu133
     frame_xr/kiu_view.cpp # AzaharFrame kiuview
@@ -88,17 +98,24 @@ add_executable(tests
     ../frame_xr/vis/help_layout.cpp # AzaharFrame screenswap
     ../frame_xr/vis/model_file.cpp # AzaharFrame vrvis
     ../frame_xr/vis/stats_place.cpp # AzaharFrame statspos
+    ../frame_xr/vis/stats_rows.cpp # AzaharVR statsorder
     ../frame_xr/vis/power_menu.cpp # AzaharFrame kiupowers
     ../frame_xr/vis/wrist_screen.cpp # AzaharFrame kiuwrist
     frame_xr/kiu_wrist_screen.cpp # AzaharFrame kiuwrist
     frame_xr/kiu_panel_hold.cpp # AzaharFrame kiu140
+    frame_xr/side_panel_place.cpp # AzaharVR sidepanel
     frame_xr/kiu_cutscene.cpp # AzaharFrame kiu140
     frame_xr/kiu_hud.cpp # AzaharFrame kiu140
     frame_xr/kiu_powers.cpp # AzaharFrame kiupowers
     frame_xr/kiu_talk.cpp # AzaharFrame kiutalk
+    frame_xr/kiu_effects.cpp # AzaharVR
     frame_xr/kiu_hud2.cpp # AzaharFrame kiuhud2
+    frame_xr/kiu_hud_apart.cpp # AzaharVR
+    frame_xr/optimize_probe.cpp # AzaharVR Optimize
+    frame_xr/kiu_scene.cpp # AzaharVR
     frame_xr/kiu_ui.cpp # AzaharFrame kiu1s
     frame_xr/kiu_camera_tap.cpp # AzaharFrame kiucam
+    frame_xr/kiu_dodge.cpp
     frame_xr/kiu_sheets.cpp # AzaharFrame kiu140
     frame_xr/kiu_panel.cpp # AzaharFrame kiupanel
     frame_xr/vis.cpp # AzaharFrame vrvis
@@ -107,6 +124,7 @@ add_executable(tests
     frame_xr/flat_fit.cpp # AzaharFrame flatdialog
     frame_xr/mem_guard.cpp # AzaharFrame modfix
     frame_xr/crash_report.cpp # AzaharFrame crashreport
+    frame_xr/app_identity.cpp # AzaharVR appnames
     frame_xr/preload_budget.cpp # AzaharFrame memguard
     frame_xr/mem_watch.cpp # AzaharFrame memwarn
     frame_xr/startup_escape.cpp # AzaharFrame memguard
@@ -114,11 +132,14 @@ add_executable(tests
     frame_xr/flat_pads.cpp # AzaharFrame flat
     frame_xr/flat_vr_hold.cpp # AzaharFrame flat
     frame_xr/instance_policy.cpp # AzaharFrame flat2
+    frame_xr/local_origin.cpp # AzaharVR pcfloor
+    frame_xr/stall_watch.cpp # AzaharVR stallwatch
     frame_xr/swkbd.cpp # AzaharFrame kbd
     ../frame_xr/menu/swkbd_model.cpp # AzaharFrame kbd
     ../frame_xr/swkbd_config.cpp # AzaharFrame kbd
     frame_xr/dynamic_resolution.cpp # AzaharFrame menuux
     ../frame_xr/dynamic_resolution.cpp # AzaharFrame menuux
+    ../frame_xr/optimize_probe.cpp # AzaharVR Optimize
     frame_xr/ui_sound.cpp # AzaharFrame menuux
     ../frame_xr/ui_sound_wav.cpp # AzaharFrame menuux
     frame_xr/toast_fit.cpp # AzaharFrame menuux
@@ -137,6 +158,8 @@ add_executable(tests
     frame_xr/proj_path.cpp # AzaharFrame projdef
     frame_xr/pose_guard.cpp # AzaharFrame ctrlglitch
     frame_xr/model_canvas.cpp # AzaharFrame ctrlglitch
+    common/async_handle.cpp
+    common/bounded_queue.cpp
     common/bit_field.cpp
     common/file_util.cpp
     common/param_package.cpp
@@ -150,16 +173,24 @@ add_executable(tests
     citra_qt/update_version.cpp # AzaharVR updatecheck
     ../citra_qt/update_checker.cpp # AzaharVR updatecheck: the stoppable GET
     core/core_timing.cpp
+    network/bad_packets.cpp # AzaharVR rooms
+    core/processor_clock.cpp # AzaharVR timing
+    core/steam_pad_model.cpp # AzaharVR padmodel
     core/sharkive.cpp # AzaharFrame cheats
     core/game_version.cpp # AzaharFrame versions
     core/cheats_online.cpp # AzaharFrame cheats
     core/frame_covers.cpp # AzaharVR
+    core/frame_cover_sources.cpp
+    core/frame_cover_logins.cpp
+    core/frame_online_http.cpp
     core/mods_library.cpp # AzaharFrame moddata
     core/mods_mega.cpp # AzaharFrame mega
     core/frame_desktop_pads.cpp # AzaharFrame qtfit
     core/mods_catalog3.cpp # AzaharFrame catalog3
     core/mods_running.cpp # AzaharFrame catalog3
+    core/mods_layerpatches.cpp # AzaharVR layerpatches
     core/mods_compat.cpp # AzaharFrame compat
+    core/code_manifest.cpp # AzaharVR timing
     core/harden.cpp # AzaharFrame harden
     core/mods_transfer.cpp # AzaharFrame fixes7
     core/catalog_verified.cpp # AzaharFrame fixd
@@ -182,6 +213,7 @@ add_executable(tests
     core/emerald_detect.cpp # AzaharFrame emhb
     core/homebrew_update_check.cpp # AzaharFrame ui3
     core/homebrew_handheld.cpp # AzaharVR homebrew
+    core/homebrew_dqxi.cpp # AzaharVR dqxi
     core/savestate_frame.cpp # AzaharFrame savestate
     core/savestate_memory.cpp # AzaharFrame savemem
     core/autosave_frame.cpp # AzaharFrame autosave
@@ -198,6 +230,8 @@ add_executable(tests
     core/file_sys/kiu_60fps.cpp # AzaharFrame kiu60
     core/file_sys/path_parser.cpp
     core/file_sys/romfs_load.cpp # AzaharFrame romfsload
+    core/file_sys/state_paths.cpp # AzaharVR
+    core/state_mods.cpp # AzaharVR
     core/hle/kernel/hle_ipc.cpp
     core/memory/memory.cpp
     core/memory/vm_manager.cpp
@@ -215,15 +249,26 @@ add_executable(tests
     video_core/shader.cpp
     video_core/right_eye_disabler.cpp # AzaharFrame feshimmer
     video_core/kiu_clear.cpp # AzaharFrame kiuhs3
+    video_core/kiu_menu_cover.cpp # AzaharVR
     video_core/kiu_camera_cone.cpp # AzaharVR
+    video_core/load_hold.cpp # AzaharVR
+    video_core/scope_mask.cpp # AzaharVR
+    video_core/kiu_screen_texture.cpp # AzaharVR
     video_core/kiu_sky.cpp # AzaharVR
+    video_core/redrawn_targets.cpp # AzaharVR
+    input_common/frame_battery.cpp # AzaharVR
+    video_core/sky_draw.cpp # Next-gen 3D
     video_core/kiu_sprite_turn.cpp # AzaharFrame kiu2d
     video_core/transfer_overlap.cpp # AzaharFrame feshimmer
+    video_core/pacing_policy.cpp # AzaharVR timing
     video_core/rasterizer_cache_clear.cpp # AzaharFrame savemem
     video_core/custom_texture_filter.cpp # AzaharFrame texfilt
     video_core/custom_texture_astc_decode.cpp
     video_core/foveation_low_rings.cpp # AzaharVR: ASTC decoded for GPUs without it
+    video_core/super_resolution.cpp # AzaharVR: AMD CAS and Qualcomm SGSR 1.0 super resolution
     video_core/vr_content_repeat.cpp # AzaharFrame bfikit
+    video_core/draw_savings.cpp # AzaharVR
+    video_core/used_program.cpp # AzaharVR
     video_core/gpu_merge.cpp # AzaharFrame gpumerge
     video_core/surface_sync.cpp # AzaharFrame eyeshaders
     video_core/gpu_pass_stats.cpp # AzaharFrame gpupasses
@@ -243,6 +288,7 @@ if (BSD STREQUAL "NetBSD")
 endif()
 
 target_link_libraries(tests PRIVATE citra_common citra_core video_core audio_core)
+target_link_libraries(tests PRIVATE network enet) # AzaharVR rooms: network/bad_packets.cpp
 if (TARGET frame_cores)
     target_sources(tests PRIVATE frame_cores/alt_cores_tests.cpp frame_cores/microphone_tests.cpp
         frame_cores/second_screen_tests.cpp frame_cores/frame_driver_tests.cpp
@@ -256,6 +302,10 @@ if (TARGET frame_cores)
         include(frame_cores/core_header_tests.cmake)
     endif()
     target_sources(tests PRIVATE $<TARGET_OBJECTS:nds_resolution_tests>)
+    if (TARGET pokedaisy_nds) # AzaharVR: PokeDaisy's DS companion
+        target_sources(tests PRIVATE frame_cores/pokedaisy_nds_tests.cpp)
+        target_link_libraries(tests PRIVATE pokedaisy_nds)
+    endif()
 endif()
 if (TARGET gbads_game)
     target_sources(tests PRIVATE $<TARGET_OBJECTS:gbads_driver_tests>)
@@ -285,7 +335,7 @@ if (ENABLE_VULKAN)
 endif()
 if (TARGET vulkan-headers)
     # AzaharVR: frame_xr/vis.cpp and diorama_renderer.cpp include vk_shader_util.h
-    target_link_libraries(tests PRIVATE vulkan-headers)
+    target_link_libraries(tests PRIVATE vulkan-headers sirit)
 endif()
 
 if (ENABLE_LIBRETRO)
@@ -304,7 +354,8 @@ endif()
 
 
 if (CITRA_USE_PRECOMPILED_HEADERS)
-    target_precompile_headers(tests PRIVATE precompiled_headers.h)
+    # C++ only: lsfg_dll.c (Import Lossless.dll's check) is C
+    target_precompile_headers(tests PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/precompiled_headers.h>)
 endif()
 
 if (MSVC)

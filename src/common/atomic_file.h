@@ -152,12 +152,15 @@ public:
         return true;
     }
     /// Puts the file in place (see the class). False when anything failed: `path` is untouched.
-    bool Commit() {
+    /// `durable` false: no fsync, for a file nobody misses after a power cut. The disk can hold an
+    /// fsync up for many seconds. `path` is still the old file or the whole new one for everything
+    /// that runs; only a power cut soon after can leave it damaged.
+    bool Commit(bool durable = true) {
         if (!ok || committed) {
             return ok && committed;
         }
 #ifndef _WIN32
-        const bool synced = ::fsync(fd) == 0;
+        const bool synced = !durable || ::fsync(fd) == 0;
         const bool closed = Close();
         if (!synced || !closed) {
             ok = false;
@@ -178,7 +181,9 @@ public:
             return false;
         }
         committed = true;
-        SyncDirectory(std::filesystem::path(path).parent_path().string());
+        if (durable) {
+            SyncDirectory(std::filesystem::path(path).parent_path().string());
+        }
         return true;
     }
 

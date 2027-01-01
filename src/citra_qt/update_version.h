@@ -47,6 +47,10 @@ bool IsUpdateAvailable(std::string_view build, std::string_view release_tag);
 /// pre-release) release with a tag that parses; else nullopt.
 std::optional<std::string> TagFromReleaseJson(std::string_view body);
 
+/// The same of the whole reply: nullopt for any status but 200 (404: no release, or pre-releases
+/// only).
+std::optional<std::string> TagFromLatestReply(int status, std::string_view body);
+
 /// The release's page in this project's repository, for a tag that parses.
 std::string ReleasePageUrl(std::string_view tag);
 

@@ -115,6 +115,15 @@ TEST_CASE("FrameDesktopPads: the keys and the gamepads together", "[frame_xr]") 
     std::tie(x, y) = circle->GetStatus();
     REQUIRE(y == Catch::Approx(0.5f));
 
+    // An app's filter has the last word, taken away the gamepad is as it was
+    s.buttons[NB::A] = true;
+    Pads::SetFilter([](Pads::State& state, std::int64_t) { state.buttons[NB::A] = false; });
+    Give(s);
+    REQUIRE_FALSE(a->GetStatus());
+    Pads::SetFilter(nullptr);
+    Give(s);
+    REQUIRE(a->GetStatus());
+
     // A source with nothing to give (listening) and no source at all: the keys only
     s.buttons[NB::A] = true;
     Give(s, false);

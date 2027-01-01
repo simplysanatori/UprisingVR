@@ -20,15 +20,18 @@
 #include "input_common/main.h"
 #include "input_common/udp/client.h"
 #include "network/network.h"
+#include "video_core/draw_savings.h" // AzaharVR
 #include "video_core/renderer_vulkan/vk_foveation.h" // LowRings
 #include "citra_qt/configuration/frame_per_game_ini.h" // AzaharFrame useglobal
+#include "frame_xr/per_game_keys.h"
 #ifdef ENABLE_FRAME_XR
 #include "frame_xr/controls_presets.h" // AzaharFrame kiugyro: the Gyro Aim mirror
 #include "frame_xr/immersive.h"         // AzaharFrame widerview: SavedHeadSize
 #include "frame_xr/immersive_layout.h" // LevelForOldWiderView
 #endif
 
-QtConfig::QtConfig(const std::string& config_name, ConfigType config_type) : type{config_type} {
+QtConfig::QtConfig(const std::string& config_name, ConfigType config_type, Reads reads_)
+    : type{config_type}, reads{reads_} {
     global = config_type == ConfigType::GlobalConfig;
     Initialize(config_name);
 }
@@ -214,11 +217,18 @@ void QtConfig::ReadBasicSetting(Settings::Setting<Type, ranged>& setting) {
 
 template <typename Type, bool ranged>
 void QtConfig::ReadGlobalSetting(Settings::SwitchableSetting<Type, ranged>& setting) {
-    QString name = QString::fromStdString(setting.GetLabel());
-    const bool use_global = qt_config->value(name + QStringLiteral("/use_global"), true).toBool();
-    setting.SetGlobal(use_global);
-    if (global || !use_global) {
-        ReadBasicSetting(setting);
+    // AzaharFrame: a game that runs keeps what the menu set (per_game_keys.h)
+    if (reads == Reads::Everything || !FrameXr::PerGame::IsMenuKey(setting.GetLabel())) {
+        QString name = QString::fromStdString(setting.GetLabel());
+        const bool use_global =
+            qt_config->value(name + QStringLiteral("/use_global"), true).toBool();
+        setting.SetGlobal(use_global);
+        if (global || !use_global) {
+            ReadBasicSetting(setting);
+        }
+    }
+    if (s_at_setting && !global) {
+        s_at_setting(setting.GetLabel());
     }
 }
 
@@ -534,9 +544,23 @@ void QtConfig::ReadUtilityValues() {
 void QtConfig::ReadVrValues() {
     qt_config->beginGroup(QStringLiteral("VR"));
 
+    // An older build's keys become today's when the game starts; while it runs they have.
+    const bool converts = reads == Reads::Everything;
     if (global) {
         ReadBasicSetting(Settings::values.vr_xr_image_lag); // AzaharFrame imglag (internal)
         ReadBasicSetting(Settings::values.vr_angels_aim_intro_shown); // AzaharFrame kiuweap2
+        // AzaharVR: ini only, never written (video_core/draw_savings.h)
+        const auto saving = [this](const char* key) {
+            return qt_config->value(QString::fromLatin1(key), true).toBool();
+        };
+        namespace DS = VideoCore::DrawSavings;
+        DS::g_skip_copy_blend = saving("vr_draw_skip_copy_blend");
+        // 2 (a test aid): a reversed depth range too on every driver
+        const bool all_ranges =
+            qt_config->value(QStringLiteral("vr_draw_viewport_depth"), 1).toInt() == 2;
+        DS::g_viewport_depth = all_ranges ? 2u : saving("vr_draw_viewport_depth") ? 1u : 0u;
+        DS::g_depth_only_shader = saving("vr_draw_depth_only_shader");
+        DS::g_skip_black_lights = saving("vr_draw_skip_black_lights");
     }
     ReadGlobalSetting(Settings::values.vr_immersive_mode);
     ReadGlobalSetting(Settings::values.vr_immersive_positional_game_scaler);
@@ -549,6 +573,9 @@ void QtConfig::ReadVrValues() {
     ReadGlobalSetting(Settings::values.vr_synthetic_3d);
     ReadGlobalSetting(Settings::values.vr_hud_depth);
     ReadGlobalSetting(Settings::values.vr_convergence);
+    ReadGlobalSetting(Settings::values.vr_eye_tracked_convergence);
+    ReadGlobalSetting(Settings::values.vr_holo_window);
+    ReadGlobalSetting(Settings::values.vr_eye_convergence_speed);
     ReadGlobalSetting(Settings::values.vr_stereo_debug_tint);
     ReadGlobalSetting(Settings::values.vr_camera_zoom);
     // AzaharFrame fixa: vr_motion_clarity (1.2.0's development builds) is no longer read or
@@ -565,6 +592,8 @@ void QtConfig::ReadVrValues() {
     ReadGlobalSetting(Settings::values.vr_immersive_world_set);
     ReadGlobalSetting(Settings::values.vr_immersive_eye_per_far);
     ReadGlobalSetting(Settings::values.vr_hide_bottom_screen);
+    ReadGlobalSetting(Settings::values.vr_gaze_dim_secondary);
+    ReadGlobalSetting(Settings::values.vr_gaze_dim_amount);
     ReadGlobalSetting(Settings::values.vr_show_controllers);     // 1.2.0 RC2: per game
     ReadGlobalSetting(Settings::values.vr_controllers_in_front); // 1.2.0 RC2: per game
     ReadGlobalSetting(Settings::values.vr_top_aspect);
@@ -573,7 +602,19 @@ void QtConfig::ReadVrValues() {
     ReadGlobalSetting(Settings::values.vr_wrist_screen_size); // AzaharVR
     ReadGlobalSetting(Settings::values.vr_wrist_screen_opacity); // AzaharVR
     ReadGlobalSetting(Settings::values.vr_wrist_screen_angle); // AzaharVR
-    ReadGlobalSetting(Settings::values.vr_wrist_screen_along); // AzaharVR
+    ReadGlobalSetting(Settings::values.vr_wrist_screen_arm); // AzaharVR: Arm Position
+    // A file with only the old count (vr_wrist_screen_along) keeps its place once
+    // (FrameConfig::MigratedArmPosition), then the old key goes on save.
+    if (const auto migrated = FrameConfig::MigratedArmPosition(*qt_config, global);
+        migrated && converts) {
+        auto& arm = Settings::values.vr_wrist_screen_arm;
+        if (!global) {
+            arm.SetGlobal(false);
+        }
+        arm.SetValue(*migrated);
+        LOG_INFO(Config, "{} vr_wrist_screen_along became vr_wrist_screen_arm {} cm",
+                 global ? "Global" : "Per-game", *migrated);
+    }
     ReadGlobalSetting(Settings::values.vr_screen_curve); // AzaharFrame curve; AzaharVR: per game too
     ReadGlobalSetting(Settings::values.vr_immersive_game_fov);
     ReadGlobalSetting(Settings::values.vr_immersive_pullback);
@@ -581,7 +622,8 @@ void QtConfig::ReadVrValues() {
     // AzaharFrame fovonce: Off | Set Once | Always; a config with only the old switch keeps its
     // choice (on is Always, off is Off).
     ReadGlobalSetting(Settings::values.vr_immersive_match_camera_mode);
-    if (const auto migrated = FrameConfig::MigratedMatchCamera(*qt_config, global)) {
+    if (const auto migrated = FrameConfig::MigratedMatchCamera(*qt_config, global);
+        migrated && converts) {
         auto& match = Settings::values.vr_immersive_match_camera_mode;
         if (!global) {
             match.SetGlobal(false);
@@ -599,7 +641,8 @@ void QtConfig::ReadVrValues() {
         auto& old_switch = Settings::values.vr_immersive_wider_view;
         auto& level = Settings::values.vr_immersive_wider_view_level;
         const QString key = QString::fromStdString(level.GetLabel());
-        if (!qt_config->contains(key) && !qt_config->contains(key + QStringLiteral("/use_global"))) {
+        if (converts && !qt_config->contains(key) &&
+            !qt_config->contains(key + QStringLiteral("/use_global"))) {
             if (global) {
                 // AzaharFrame immersive2: a switch never set keeps the new default (1.4x).
                 const QString old_key = QString::fromStdString(old_switch.GetLabel());
@@ -643,7 +686,8 @@ void QtConfig::ReadVrValues() {
         const QString old = y ? QStringLiteral("vr_immersive_squeeze_y")
                               : QStringLiteral("vr_immersive_squeeze");
         const QString now = QString::fromStdString(scale->GetLabel());
-        if (const auto migrated = FrameConfig::MigratedScale(*qt_config, global, old, now)) {
+        if (const auto migrated = FrameConfig::MigratedScale(*qt_config, global, old, now);
+            migrated && converts) {
             if (!global) {
                 scale->SetGlobal(false);
             }
@@ -695,6 +739,9 @@ void QtConfig::ReadVrValues() {
     Settings::ForEachConsoleSetting([this](auto& setting) { ReadGlobalSetting(setting); });
     // AzaharFrame reticle: the Controls tab's rows, a global value and a game's own (Per-Game)
     ReadGlobalSetting(Settings::values.vr_touchpad_touch);
+    ReadGlobalSetting(Settings::values.vr_touchpad_side); // AzaharVR input
+    ReadGlobalSetting(Settings::values.vr_touchpad_touch_left);
+    ReadGlobalSetting(Settings::values.vr_pointer_dot);
     ReadGlobalSetting(Settings::values.vr_bottom_screen_reticle);
     ReadGlobalSetting(Settings::values.vr_reticle_at_edge);
     ReadGlobalSetting(Settings::values.vr_reticle_speed);
@@ -737,6 +784,7 @@ void QtConfig::ReadVrValues() {
     ReadGlobalSetting(Settings::values.vr_kiu_bottom_hud_hearts); // AzaharFrame kiuhud2
     ReadGlobalSetting(Settings::values.vr_kiu_bottom_hud_items);
     ReadGlobalSetting(Settings::values.vr_kiu_bottom_hud_popup);
+    ReadGlobalSetting(Settings::values.vr_kiu_portraits_both);
     ReadGlobalSetting(Settings::values.vr_kiu_portraits_linked);
     ReadGlobalSetting(Settings::values.vr_kiu_portraits_across);
     ReadGlobalSetting(Settings::values.vr_kiu_portraits_height);
@@ -753,7 +801,7 @@ void QtConfig::ReadVrValues() {
         // the save gives the same.
         const FrameConfig::WristAngleCarry carry = FrameConfig::CarriedWristAngle(
             *qt_config, global, Settings::values.vr_kiu_wrist_angle_from.GetValue());
-        if (carry.angle) {
+        if (carry.angle && converts) {
             Settings::values.vr_kiu_wrist_angle.SetValue(*carry.angle);
         }
         if (global) {
@@ -781,12 +829,17 @@ void QtConfig::ReadVrValues() {
     ReadGlobalSetting(Settings::values.vr_kiu_game_camera); // AzaharFrame kiu133
     ReadGlobalSetting(Settings::values.vr_kiu_pit_opacity);
     ReadGlobalSetting(Settings::values.vr_kiu_stick_click); // AzaharFrame kiucam
+    ReadGlobalSetting(Settings::values.vr_kiu_dodge);
     ReadGlobalSetting(Settings::values.vr_kiu_60fps); // AzaharFrame kiu60
+    ReadGlobalSetting(Settings::values.vr_sm3dl_wider_culling);    // AzaharVR sm3dl
+    ReadGlobalSetting(Settings::values.vr_sm3dl_no_cutscene_bars); // AzaharVR sm3dl
+    ReadGlobalSetting(Settings::values.vr_dq8_culling_follows_head); // AzaharVR dq8
     ReadGlobalSetting(Settings::values.vr_pd3ds_camera);
     ReadGlobalSetting(Settings::values.vr_pd3ds_zoom);
     ReadGlobalSetting(Settings::values.vr_pokedaisy_hud_upscaling);
     ReadGlobalSetting(Settings::values.vr_pd3ds_companion);
     ReadGlobalSetting(Settings::values.vr_pd3ds_companion_location);
+    ReadGlobalSetting(Settings::values.pd_companion_flat);
     ReadGlobalSetting(Settings::values.vr_background);
     ReadGlobalSetting(Settings::values.vr_chroma_key_color); // AzaharVR passthrough
     ReadGlobalSetting(Settings::values.vr_free_screen_position);
@@ -796,17 +849,21 @@ void QtConfig::ReadVrValues() {
         ReadGlobalSetting(Settings::values.vr_controls_preset_done);
 #ifdef ENABLE_FRAME_XR
         // AzaharFrame kiugyro: a Gyro Aim an older build dropped comes back from its mirror.
-        FrameXr::RestoreGyroAim();
-        FrameXr::RestoreWeaponInHand(); // AzaharFrame kiuguns
-        FrameXr::RestoreAimExtras();    // AzaharFrame kiufix
+        if (converts) {
+            FrameXr::RestoreGyroAim();
+            FrameXr::RestoreWeaponInHand(); // AzaharFrame kiuguns
+            FrameXr::RestoreAimExtras();    // AzaharFrame kiufix
+        }
 #endif
     }
     // AzaharFrame: global only, so a per-application file never carries or overrides them.
     if (global) {
         ReadGlobalSetting(Settings::values.vr_face_buttons);
+        ReadGlobalSetting(Settings::values.vr_share_buttons); // AzaharVR: Edit Controls
         ReadGlobalSetting(Settings::values.vr_pc_face_buttons); // AzaharVR: per game too
         ReadGlobalSetting(Settings::values.vr_controller_type); // AzaharVR pchelp
         ReadGlobalSetting(Settings::values.vr_menu_pauses_game); // AzaharVR
+        ReadGlobalSetting(Settings::values.vr_menu_sounds);
         ReadGlobalSetting(Settings::values.vr_use_all_cpu_cores); // AzaharVR cpuwide
         ReadGlobalSetting(Settings::values.vr_show_stats);       // AzaharFrame vrvis
         ReadGlobalSetting(Settings::values.vr_stats_position);   // AzaharFrame statspos
@@ -870,6 +927,7 @@ void QtConfig::ReadDebuggingValues() {
     ReadBasicSetting(Settings::values.pica_debugging);
     ReadBasicSetting(Settings::values.dump_command_buffers);
     ReadBasicSetting(Settings::values.instant_debug_log);
+    ReadBasicSetting(Settings::values.deterministic_async_operations);
     ReadBasicSetting(Settings::values.enable_rpc_server);
     ReadBasicSetting(Settings::values.toggle_unique_data_console_type);
     ReadBasicSetting(Settings::values.enable_exception_handler);
@@ -889,7 +947,6 @@ void QtConfig::ReadLayoutValues() {
     ReadGlobalSetting(Settings::values.render_3d);
     ReadGlobalSetting(Settings::values.factor_3d);
     ReadGlobalSetting(Settings::values.swap_eyes_3d);
-    ReadGlobalSetting(Settings::values.render_3d_which_display);
     ReadGlobalSetting(Settings::values.filter_mode);
     ReadGlobalSetting(Settings::values.pp_shader_name);
     ReadGlobalSetting(Settings::values.anaglyph_shader_name);
@@ -1076,11 +1133,14 @@ void QtConfig::ReadRendererValues() {
     ReadGlobalSetting(Settings::values.async_presentation);
     ReadGlobalSetting(Settings::values.use_hw_shader);
     ReadGlobalSetting(Settings::values.shaders_accurate_mul);
+    ReadGlobalSetting(Settings::values.shaders_fast_precision);
     ReadGlobalSetting(Settings::values.use_disk_shader_cache);
     ReadGlobalSetting(Settings::values.use_vsync);
+    ReadGlobalSetting(Settings::values.use_limit_frames_ahead_of_gpu);
     ReadGlobalSetting(Settings::values.use_skip_duplicate_frames);
     ReadGlobalSetting(Settings::values.use_display_refresh_rate_detection);
     ReadGlobalSetting(Settings::values.resolution_factor);
+    ReadGlobalSetting(Settings::values.antialiasing);
     ReadGlobalSetting(Settings::values.use_integer_scaling);
     ReadGlobalSetting(Settings::values.frame_limit);
     ReadGlobalSetting(Settings::values.turbo_limit);
@@ -1097,6 +1157,7 @@ void QtConfig::ReadRendererValues() {
     ReadGlobalSetting(Settings::values.image_copy_accuracy); // AzaharFrame accxfer, xfergpu
 
     ReadGlobalSetting(Settings::values.simulate_3ds_gpu_timings);
+    ReadGlobalSetting(Settings::values.pace_render_ahead); // AzaharVR timing
 
     if (global) {
         ReadBasicSetting(Settings::values.use_shader_jit);
@@ -1132,6 +1193,7 @@ void QtConfig::ReadSystemValues() {
     qt_config->beginGroup(QStringLiteral("System"));
 
     ReadGlobalSetting(Settings::values.is_new_3ds);
+    ReadGlobalSetting(Settings::values.new_3ds_clock); // AzaharVR timing
     ReadGlobalSetting(Settings::values.lle_applets);
     ReadGlobalSetting(Settings::values.enable_required_online_lle_modules);
     ReadGlobalSetting(Settings::values.region_value);
@@ -1488,6 +1550,9 @@ void QtConfig::SaveVrValues() {
     WriteGlobalSetting(Settings::values.vr_synthetic_3d);
     WriteGlobalSetting(Settings::values.vr_hud_depth);
     WriteGlobalSetting(Settings::values.vr_convergence);
+    WriteGlobalSetting(Settings::values.vr_eye_tracked_convergence);
+    WriteGlobalSetting(Settings::values.vr_holo_window);
+    WriteGlobalSetting(Settings::values.vr_eye_convergence_speed);
     WriteGlobalSetting(Settings::values.vr_stereo_debug_tint);
     WriteGlobalSetting(Settings::values.vr_camera_zoom);
     WriteGlobalSetting(Settings::values.vr_motion_clarity_immersive); // AzaharFrame projdef
@@ -1500,6 +1565,8 @@ void QtConfig::SaveVrValues() {
     WriteGlobalSetting(Settings::values.vr_immersive_world_set);
     WriteGlobalSetting(Settings::values.vr_immersive_eye_per_far);
     WriteGlobalSetting(Settings::values.vr_hide_bottom_screen);
+    WriteGlobalSetting(Settings::values.vr_gaze_dim_secondary);
+    WriteGlobalSetting(Settings::values.vr_gaze_dim_amount);
     WriteGlobalSetting(Settings::values.vr_show_controllers);     // 1.2.0 RC2: per game
     WriteGlobalSetting(Settings::values.vr_controllers_in_front); // 1.2.0 RC2: per game
     WriteGlobalSetting(Settings::values.vr_top_aspect);
@@ -1508,7 +1575,8 @@ void QtConfig::SaveVrValues() {
     WriteGlobalSetting(Settings::values.vr_wrist_screen_size); // AzaharVR
     WriteGlobalSetting(Settings::values.vr_wrist_screen_opacity); // AzaharVR
     WriteGlobalSetting(Settings::values.vr_wrist_screen_angle); // AzaharVR
-    WriteGlobalSetting(Settings::values.vr_wrist_screen_along); // AzaharVR
+    WriteGlobalSetting(Settings::values.vr_wrist_screen_arm); // AzaharVR
+    qt_config->remove(QStringLiteral("vr_wrist_screen_along")); // read once into Arm Position
     WriteGlobalSetting(Settings::values.vr_screen_curve); // AzaharFrame curve; AzaharVR: per game too
     WriteGlobalSetting(Settings::values.vr_immersive_game_fov);
     WriteGlobalSetting(Settings::values.vr_immersive_pullback);
@@ -1550,6 +1618,9 @@ void QtConfig::SaveVrValues() {
     Settings::ForEachConsoleSetting([this](auto& setting) { WriteGlobalSetting(setting); });
     // AzaharFrame reticle: the Controls tab's rows, a global value and a game's own (Per-Game)
     WriteGlobalSetting(Settings::values.vr_touchpad_touch);
+    WriteGlobalSetting(Settings::values.vr_touchpad_side); // AzaharVR input
+    WriteGlobalSetting(Settings::values.vr_touchpad_touch_left);
+    WriteGlobalSetting(Settings::values.vr_pointer_dot);
     WriteGlobalSetting(Settings::values.vr_bottom_screen_reticle);
     WriteGlobalSetting(Settings::values.vr_reticle_at_edge);
     WriteGlobalSetting(Settings::values.vr_reticle_speed);
@@ -1592,6 +1663,7 @@ void QtConfig::SaveVrValues() {
     WriteGlobalSetting(Settings::values.vr_kiu_bottom_hud_hearts); // AzaharFrame kiuhud2
     WriteGlobalSetting(Settings::values.vr_kiu_bottom_hud_items);
     WriteGlobalSetting(Settings::values.vr_kiu_bottom_hud_popup);
+    WriteGlobalSetting(Settings::values.vr_kiu_portraits_both);
     WriteGlobalSetting(Settings::values.vr_kiu_portraits_linked);
     WriteGlobalSetting(Settings::values.vr_kiu_portraits_across);
     WriteGlobalSetting(Settings::values.vr_kiu_portraits_height);
@@ -1628,12 +1700,17 @@ void QtConfig::SaveVrValues() {
     WriteGlobalSetting(Settings::values.vr_kiu_game_camera); // AzaharFrame kiu133
     WriteGlobalSetting(Settings::values.vr_kiu_pit_opacity);
     WriteGlobalSetting(Settings::values.vr_kiu_stick_click); // AzaharFrame kiucam
+    WriteGlobalSetting(Settings::values.vr_kiu_dodge);
     WriteGlobalSetting(Settings::values.vr_kiu_60fps); // AzaharFrame kiu60
+    WriteGlobalSetting(Settings::values.vr_sm3dl_wider_culling);    // AzaharVR sm3dl
+    WriteGlobalSetting(Settings::values.vr_sm3dl_no_cutscene_bars); // AzaharVR sm3dl
+    WriteGlobalSetting(Settings::values.vr_dq8_culling_follows_head); // AzaharVR dq8
     WriteGlobalSetting(Settings::values.vr_pd3ds_camera);
     WriteGlobalSetting(Settings::values.vr_pd3ds_zoom);
     WriteGlobalSetting(Settings::values.vr_pokedaisy_hud_upscaling);
     WriteGlobalSetting(Settings::values.vr_pd3ds_companion);
     WriteGlobalSetting(Settings::values.vr_pd3ds_companion_location);
+    WriteGlobalSetting(Settings::values.pd_companion_flat);
     WriteGlobalSetting(Settings::values.vr_background);
     WriteGlobalSetting(Settings::values.vr_chroma_key_color); // AzaharVR passthrough
     WriteGlobalSetting(Settings::values.vr_free_screen_position);
@@ -1649,9 +1726,11 @@ void QtConfig::SaveVrValues() {
     // AzaharFrame: global only (see ReadVrValues).
     if (global) {
         WriteGlobalSetting(Settings::values.vr_face_buttons);
+        WriteGlobalSetting(Settings::values.vr_share_buttons); // AzaharVR: Edit Controls
         WriteGlobalSetting(Settings::values.vr_pc_face_buttons); // AzaharVR: per game too
         WriteGlobalSetting(Settings::values.vr_controller_type); // AzaharVR pchelp
         WriteGlobalSetting(Settings::values.vr_menu_pauses_game); // AzaharVR
+        WriteGlobalSetting(Settings::values.vr_menu_sounds);
         WriteGlobalSetting(Settings::values.vr_use_all_cpu_cores); // AzaharVR cpuwide
         WriteGlobalSetting(Settings::values.vr_show_stats);       // AzaharFrame vrvis
         WriteGlobalSetting(Settings::values.vr_stats_position);   // AzaharFrame statspos
@@ -1709,6 +1788,7 @@ void QtConfig::SaveDebuggingValues() {
     WriteBasicSetting(Settings::values.renderer_debug);
     WriteBasicSetting(Settings::values.pica_debugging);
     WriteBasicSetting(Settings::values.instant_debug_log);
+    WriteBasicSetting(Settings::values.deterministic_async_operations);
     WriteBasicSetting(Settings::values.enable_rpc_server);
     WriteBasicSetting(Settings::values.toggle_unique_data_console_type);
     WriteBasicSetting(Settings::values.enable_exception_handler);
@@ -1728,7 +1808,6 @@ void QtConfig::SaveLayoutValues() {
     WriteGlobalSetting(Settings::values.render_3d);
     WriteGlobalSetting(Settings::values.factor_3d);
     WriteGlobalSetting(Settings::values.swap_eyes_3d);
-    WriteGlobalSetting(Settings::values.render_3d_which_display);
     WriteGlobalSetting(Settings::values.filter_mode);
     WriteGlobalSetting(Settings::values.pp_shader_name);
     WriteGlobalSetting(Settings::values.anaglyph_shader_name);
@@ -1864,11 +1943,14 @@ void QtConfig::SaveRendererValues() {
     WriteGlobalSetting(Settings::values.async_presentation);
     WriteGlobalSetting(Settings::values.use_hw_shader);
     WriteGlobalSetting(Settings::values.shaders_accurate_mul);
+    WriteGlobalSetting(Settings::values.shaders_fast_precision);
     WriteGlobalSetting(Settings::values.use_disk_shader_cache);
     WriteGlobalSetting(Settings::values.use_vsync);
+    WriteGlobalSetting(Settings::values.use_limit_frames_ahead_of_gpu);
     WriteGlobalSetting(Settings::values.use_skip_duplicate_frames);
     WriteGlobalSetting(Settings::values.use_display_refresh_rate_detection);
     WriteGlobalSetting(Settings::values.resolution_factor);
+    WriteGlobalSetting(Settings::values.antialiasing);
     WriteGlobalSetting(Settings::values.use_integer_scaling);
     WriteGlobalSetting(Settings::values.frame_limit);
     WriteGlobalSetting(Settings::values.turbo_limit);
@@ -1885,6 +1967,7 @@ void QtConfig::SaveRendererValues() {
     WriteGlobalSetting(Settings::values.image_copy_accuracy); // AzaharFrame accxfer, xfergpu
 
     WriteGlobalSetting(Settings::values.simulate_3ds_gpu_timings);
+    WriteGlobalSetting(Settings::values.pace_render_ahead); // AzaharVR timing
 
     if (global) {
         WriteSetting(Settings::QKeys::use_shader_jit, Settings::values.use_shader_jit.GetValue(),
@@ -1920,6 +2003,7 @@ void QtConfig::SaveSystemValues() {
     qt_config->beginGroup(QStringLiteral("System"));
 
     WriteGlobalSetting(Settings::values.is_new_3ds);
+    WriteGlobalSetting(Settings::values.new_3ds_clock); // AzaharVR timing
     WriteGlobalSetting(Settings::values.lle_applets);
     WriteGlobalSetting(Settings::values.enable_required_online_lle_modules);
     WriteGlobalSetting(Settings::values.region_value);

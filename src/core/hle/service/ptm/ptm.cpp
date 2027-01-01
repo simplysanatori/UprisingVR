@@ -5,6 +5,7 @@
 #include "common/archives.h"
 #include "common/common_paths.h"
 #include "common/file_util.h"
+#include "common/frame_way.h" // AzaharVR
 #include "common/logging/log.h"
 #include "common/settings.h"
 #include "core/core.h"
@@ -19,6 +20,7 @@
 #include "core/hle/service/ptm/ptm_sets.h"
 #include "core/hle/service/ptm/ptm_sysm.h"
 #include "core/hle/service/ptm/ptm_u.h"
+#include "input_common/frame_battery.h" // AzaharVR
 #include "input_common/main.h"
 
 SERIALIZE_EXPORT_IMPL(Service::PTM::Module)
@@ -340,6 +342,13 @@ void Module::UpdateSharedPage() {
     case Settings::BatteryLevelSource::Fixed:
         battery_is_charging = Settings::values.battery_charging.GetValue();
         break;
+    }
+    if (Common::FrameWay::HasWays() && // AzaharVR: Uprising VR, the headset's own battery
+        Settings::values.battery_state_source.GetValue() == Settings::BatteryLevelSource::System) {
+        if (const auto battery = InputCommon::Battery::Read()) {
+            charge_level = static_cast<ChargeLevels>(InputCommon::Battery::Level(battery->percent));
+            battery_is_charging = battery->plugged;
+        }
     }
     // Charging and charger connected is in sync for now.
     // TODO(PabloMK7): Determine when they may differ.

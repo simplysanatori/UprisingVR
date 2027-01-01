@@ -108,7 +108,7 @@ void Fill(Canvas& cv, float x0, float y0, float x1, float y1, Dist dist, Paint p
     const int iy0 = static_cast<int>(std::fmax(0.0f, std::floor(y0 - 1.0f)));
     const int ix1 = static_cast<int>(std::fmin(static_cast<float>(cv.w), std::ceil(x1 + 1.0f)));
     const int iy1 = static_cast<int>(std::fmin(static_cast<float>(cv.h), std::ceil(y1 + 1.0f)));
-    for (int y = iy0; y < iy1; y++) {
+    for (int y = std::max(iy0, cv.clip_y0); y < std::min(iy1, cv.clip_y1); y++) {
         for (int x = ix0; x < ix1; x++) {
             const float d = dist(x + 0.5f, y + 0.5f);
             const float cov = std::fmin(1.0f, std::fmax(0.0f, 0.5f - d));
@@ -283,22 +283,29 @@ std::vector<std::string> WrapText(const std::function<float(const std::string&)>
 void Canvas::Init(int width, int height) {
     w = width;
     h = height;
-    px.assign(static_cast<size_t>(w) * h, 0);
+    if (const size_t all = static_cast<size_t>(w) * h; band_y0 > 0 || band_y1 < h) {
+        px.resize(all);
+        std::fill(px.begin() + static_cast<std::ptrdiff_t>(std::min(band_y0, h)) * w,
+                  px.begin() + static_cast<std::ptrdiff_t>(std::min(band_y1, h)) * w, 0u);
+    } else {
+        px.assign(all, 0);
+    }
     ResetClip();
 }
 
 void Canvas::SetClip(float x0, float y0, float x1, float y1) {
     clip_x0 = std::clamp(static_cast<int>(std::floor(x0)), 0, w);
-    clip_y0 = std::clamp(static_cast<int>(std::floor(y0)), 0, h);
+    const int top = std::min(band_y0, h), bottom = std::min(band_y1, h);
+    clip_y0 = std::clamp(static_cast<int>(std::floor(y0)), top, bottom);
     clip_x1 = std::clamp(static_cast<int>(std::ceil(x1)), clip_x0, w);
-    clip_y1 = std::clamp(static_cast<int>(std::ceil(y1)), clip_y0, h);
+    clip_y1 = std::clamp(static_cast<int>(std::ceil(y1)), clip_y0, bottom);
 }
 
 void Canvas::ResetClip() {
     clip_x0 = 0;
-    clip_y0 = 0;
+    clip_y0 = std::min(band_y0, h);
     clip_x1 = w;
-    clip_y1 = h;
+    clip_y1 = std::min(band_y1, h);
 }
 
 void Canvas::Clear(const Color& c) {
@@ -329,7 +336,7 @@ void Canvas::FillRect(float x0, float y0, float x1, float y1, const Color& c) {
     const int iy0 = std::max(0, static_cast<int>(std::lround(y0)));
     const int ix1 = std::min(w, static_cast<int>(std::lround(x1)));
     const int iy1 = std::min(h, static_cast<int>(std::lround(y1)));
-    for (int y = iy0; y < iy1; y++) {
+    for (int y = std::max(iy0, clip_y0); y < std::min(iy1, clip_y1); y++) {
         for (int x = ix0; x < ix1; x++) {
             Blend(x, y, c, 1.0f);
         }

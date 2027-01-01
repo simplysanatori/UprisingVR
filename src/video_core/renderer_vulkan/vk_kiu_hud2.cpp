@@ -10,12 +10,45 @@
 
 #include "common/logging/log.h"
 #include "core/memory.h"
+#include "video_core/kiu_effects.h"
 #include "video_core/renderer_vulkan/vk_kiu_hud2.h"
 
 namespace Vulkan {
 
 namespace K2 = VideoCore::KiuHud2;
 namespace KT = VideoCore::KiuTalk;
+
+namespace {
+
+/// The quad `q` of a draw whose 16 bit indices are at `index`: top left, top right, bottom left,
+/// bottom right.
+bool ReadQuad(const Pica::RegsInternal& regs, Memory::MemorySystem& memory, const u8* index, u32 q,
+              KT::Quad& out) {
+    const auto& va = regs.pipeline.vertex_attributes;
+    u16 first = 0xFFFF;
+    for (u32 k = 0; k < 6; ++k) {
+        u16 i;
+        std::memcpy(&i, index + (q * 6 + k) * 2, 2);
+        first = std::min(first, i);
+    }
+    for (u32 k = 0; k < 4; ++k) {
+        const u8* const v = memory.GetPhysicalPointer(
+            va.GetPhysicalBaseAddress() + va.attribute_loaders[0].data_offset + (first + k) * 24u);
+        if (!v) {
+            return false;
+        }
+        float f[6];
+        std::memcpy(f, v, sizeof f);
+        std::memcpy(&out.color[k], v + 12, 4);
+        out.x[k] = f[0];
+        out.y[k] = f[1];
+        out.u[k] = f[4];
+        out.v[k] = f[5];
+    }
+    return KT::Finite(out);
+}
+
+} // namespace
 
 void KiuHud2Draws::NewPicture() {
     if (K2::g_live.trace.load(std::memory_order_relaxed)) {
@@ -36,6 +69,56 @@ void KiuHud2Draws::NewPicture() {
     textures.clear();
     pairs.clear();
     held_draws = 0;
+    icon_sheet = digit_sheet = bar_sheet = kNoSheet;
+    // Kept while something is at work: the game may leave a draw out for a picture.
+    if (!VideoCore::KiuEffects::g_live.Any()) {
+        kept_icons.reset();
+        kept_digits.reset();
+        return;
+    }
+    const auto keep = [this](const auto& texture, u32& sheet) {
+        if (texture) {
+            sheet = static_cast<u32>(pairs.size());
+            pairs.emplace_back(static_cast<u32>(textures.size()),
+                               static_cast<u32>(textures.size()));
+            textures.push_back(*texture);
+        }
+    };
+    keep(kept_icons, icon_sheet);
+    keep(kept_digits, digit_sheet);
+    if (tick - bar_drawn > 6 && // the top screen draws it each time
+        !VideoCore::KiuEffects::g_live.bar_kept.load(std::memory_order_relaxed)) {
+        kept_bar.reset();
+    }
+    keep(kept_bar, bar_sheet);
+}
+
+void KiuHud2Draws::NoteBar(const Pica::RegsInternal& regs, Memory::MemorySystem& memory) {
+    if (!VideoCore::KiuEffects::g_live.wanted.load(std::memory_order_relaxed) ||
+        regs.pipeline.num_vertices != 6) {
+        return;
+    }
+    const auto& va = regs.pipeline.vertex_attributes;
+    const auto& index_array = regs.pipeline.index_array;
+    const auto& tex = regs.texturing;
+    const u32 at = va.GetPhysicalBaseAddress() + index_array.offset;
+    if (tex.main_config.texture0_enable == 0 || tex.texture0.width != 256 ||
+        tex.texture0.height != 256 || index_array.format.Value() == 0 ||
+        va.attribute_loaders[0].byte_count != 24 ||
+        Pica::f24::FromRaw(regs.rasterizer.viewport_size_y).ToFloat32() * 2.0f != 400.0f ||
+        !VideoCore::KiuHud::InBatch(K2::g_live.GetBatch(), va.GetPhysicalBaseAddress(),
+                                    index_array.offset, 6)) {
+        return;
+    }
+    const u8* const index = memory.GetPhysicalPointer(at);
+    KT::Quad q;
+    if (index && ReadQuad(regs, memory, index, 0, q) &&
+        VideoCore::KiuEffects::IsBarsPicture(q.x[0], q.y[0], q.x[3], q.y[3], q.u[0], q.v[0],
+                                             q.u[3], q.v[3])) {
+        kept_bar.emplace(tex.GetTextures()[0]);
+        bar_drawn = tick;
+        VideoCore::KiuEffects::g_live.bar_seen.store(true, std::memory_order_relaxed);
+    }
 }
 
 void KiuHud2Draws::Note(const Pica::RegsInternal& regs, Memory::MemorySystem& memory) {
@@ -66,29 +149,6 @@ void KiuHud2Draws::Note(const Pica::RegsInternal& regs, Memory::MemorySystem& me
     if (!index) {
         return;
     }
-    const auto read = [&](u32 q, KT::Quad& out) {
-        u16 first = 0xFFFF;
-        for (u32 k = 0; k < 6; ++k) {
-            u16 i;
-            std::memcpy(&i, index + (q * 6 + k) * 2, 2);
-            first = std::min(first, i);
-        }
-        for (u32 k = 0; k < 4; ++k) { // top left, top right, bottom left, bottom right
-            const u8* const v =
-                memory.GetPhysicalPointer(base + loader.data_offset + (first + k) * 24u);
-            if (!v) {
-                return false;
-            }
-            float f[6];
-            std::memcpy(f, v, sizeof f);
-            std::memcpy(&out.color[k], v + 12, 4);
-            out.x[k] = f[0];
-            out.y[k] = f[1];
-            out.u[k] = f[4];
-            out.v[k] = f[5];
-        }
-        return KT::Finite(out);
-    };
     const u32 quads = regs.pipeline.num_vertices / 6;
     if (quads == 0 || sprites.size() + quads > kMost) {
         return;
@@ -97,7 +157,7 @@ void KiuHud2Draws::Note(const Pica::RegsInternal& regs, Memory::MemorySystem& me
     std::vector<KT::Quad> read_quads(quads);
     float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
     for (u32 q = 0; q < quads; ++q) {
-        if (!read(q, read_quads[q])) {
+        if (!ReadQuad(regs, memory, index, q, read_quads[q])) {
             return;
         }
         for (int k = 0; k < 4; ++k) {
@@ -107,7 +167,39 @@ void KiuHud2Draws::Note(const Pica::RegsInternal& regs, Memory::MemorySystem& me
             y1 = std::max(y1, read_quads[q].y[k]);
         }
     }
-    const K2::Region region = K2::RegionOf(x0, y0, x1, y1);
+    if (VideoCore::KiuEffects::g_live.wanted.load(std::memory_order_relaxed) &&
+        VideoCore::KiuEffects::IsGamesIcon(quads, x0, y0, x1, y1)) { // AzaharVR
+        const auto texture = regs.texturing.GetTextures()[0];
+        if (texture.enabled != 0 && texture.format == Pica::TexturingRegs::TextureFormat::ETC1A4 &&
+            texture.config.width == 256 && texture.config.height == 256) {
+            kept_icons.emplace(texture);
+            icon_sheet = static_cast<u32>(pairs.size());
+            pairs.emplace_back(static_cast<u32>(textures.size()),
+                               static_cast<u32>(textures.size()));
+            textures.push_back(texture);
+            return;
+        }
+    }
+    const K2::Together room = K2::g_live.room.load(std::memory_order_relaxed); // AzaharVR
+    const auto in_room = [room](const KT::Quad& q) {
+        const auto [left, right] = std::minmax_element(q.x.begin(), q.x.end());
+        const auto [top, foot] = std::minmax_element(q.y.begin(), q.y.end());
+        return K2::RegionInRoom(room, *left, *top, *right, *foot);
+    };
+    if (room != K2::Together::None) { // whose it is is the quad's to say, not the draw's
+        std::erase_if(read_quads,
+                      [&](const KT::Quad& q) { return in_room(q) == K2::Region::None; });
+        if (read_quads.empty()) {
+            return;
+        }
+    }
+    const K2::Region region =
+        room != K2::Together::None ? in_room(read_quads[0])
+        : K2::g_live.film.load(std::memory_order_relaxed)
+            ? K2::RegionInFilm(x0, y0, x1, y1) // AzaharVR
+        : K2::g_live.back.load(std::memory_order_relaxed) && K2::IsBack(x0, y0, x1, y1)
+            ? K2::Region::Back
+            : K2::RegionOf(x0, y0, x1, y1);
     if (region == K2::Region::None) {
         return;
     }
@@ -116,7 +208,8 @@ void KiuHud2Draws::Note(const Pica::RegsInternal& regs, Memory::MemorySystem& me
     const auto& om = regs.framebuffer.output_merger;
     if (om.alphablend_enable == 0 ||
         om.alpha_blending.factor_source_rgb != Factor::SourceAlpha ||
-        om.alpha_blending.factor_dest_rgb != Factor::OneMinusSourceAlpha) {
+        (om.alpha_blending.factor_dest_rgb != Factor::OneMinusSourceAlpha &&
+         region != K2::Region::Back)) { // AzaharVR: the arrow is taken away
         return;
     }
     const auto& tex = regs.texturing;
@@ -166,6 +259,12 @@ void KiuHud2Draws::Note(const Pica::RegsInternal& regs, Memory::MemorySystem& me
     if (s.sources == 0x0F030FE0 && s.modifiers == 0x00002000 && s.ops == 0x00010000) {
         s.tev = 3;
     }
+    // A boss's card (kiubosscard, the Chapter 1 and 2 bosses): the texture times the colour, alpha the
+    // colour's (the texture's own is a grey copy of the art).
+    if (region == K2::Region::Boss && s.sources == 0x0FE00F03 && s.modifiers == 0 &&
+        s.ops == 0x00000001) {
+        s.tev = 7;
+    }
     // An icon without alpha of its own (ETC1) whose alpha is texture 1's (the pop-up's, the item
     // held's).
     if (icon) {
@@ -185,8 +284,15 @@ void KiuHud2Draws::Note(const Pica::RegsInternal& regs, Memory::MemorySystem& me
     }
     s.texture = t0;
     s.set = static_cast<u32>(pairs.size());
+    if ((region == K2::Region::Hearts || region == K2::Region::Corner) &&
+        tex.texture0_format == Pica::TexturingRegs::TextureFormat::IA4 &&
+        all[0].config.width == 256 && all[0].config.height == 256) { // AzaharVR
+        digit_sheet = s.set;
+        kept_digits.emplace(all[0]);
+    }
     pairs.emplace_back(t0, t1);
     for (const KT::Quad& q : read_quads) {
+        s.region = room != K2::Together::None ? in_room(q) : region; // AzaharVR
         s.quad = q;
         sprites.push_back(s);
     }

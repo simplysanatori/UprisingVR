@@ -15,11 +15,15 @@ it. CitraVR is released under the GNU General Public License, version 3 or any
 later version: see [LICENSE.txt](LICENSE.txt). CitraVR's own README is kept as
 [README.upstream.md](README.upstream.md).
 
+## Azahar RF
+
+Speed and frame pacing work is taken from Azahar RF (https://github.com/rfandango/azahar-rf) by rfandango, released under the GNU General Public License, version 3; the source files that carry it say so. The Mods list also offers Azahar RF's 60 FPS, 30 FPS, free camera and high detail mods. None of them is shipped: when the player installs one, its patch is downloaded from that repository at a fixed commit and checked against the SHA-256 the list gives. The free camera's idea comes from Nessy's OoT3D Standalone Free Cam and the OoT3D Randomizer's free camera.
+
 ## Azahar and Citra
 
 The emulator is Azahar (https://github.com/azahar-emu/azahar), which continues
 the Citra project (https://github.com/citra-emu/citra). CitraVR carries Azahar
-2127.0-alpha4, which Azahar for Frame is merged with. Citra's code is under the GNU
+2127.0-alpha4; Azahar for Frame is merged with 2127.1.1. Citra's code is under the GNU
 General Public License, version 2 or later; Azahar's changes are under version 3
 or any later version, and so is Azahar for Frame as a whole. Source files carry the
 notice "Copyright Citra Emulator Project / Azahar Emulator Project, licensed
@@ -38,12 +42,12 @@ Game Boy Advance core modules and second-screen map capture are provided by gba-
 
 ## mGBA
 
-Game Boy Advance, Game Boy, and Game Boy Color emulation is powered by libmgba from mGBA (https://github.com/mgba-emu/mgba) by Vicki Pfau (endrift) and contributors, licensed under the Mozilla Public License, version 2.0. Full licence text: [steam-frame/portable/licenses/mGBA-LICENSE.txt](steam-frame/portable/licenses/mGBA-LICENSE.txt).
+Game Boy Advance, Game Boy, and Game Boy Color emulation is powered by libmgba from mGBA (https://github.com/mgba-emu/mgba) by Vicki Pfau (endrift) and contributors, licensed under the Mozilla Public License, version 2.0. Full licence text: [steam-frame/portable/licenses/mGBA-LICENSE.txt](steam-frame/portable/licenses/mGBA-LICENSE.txt). It is built with gba-ds's patches on mGBA's sources (`externals/gba-ds/third_party/mgba-patches`, by cmyksoda and kyannon, under mGBA's licence, MPL-2.0), applied to a copy in the build folder; `gba-audio-fast.patch` is left out.
 
 ## PokeDaisy
 
-Based on PokeDaisy by Lidor Itzhari - https://github.com/lidor30/pokedaisy
-(PokeDaisy is now at https://gitlab.com/pokedaisy/pokedaisy.)
+Based on PokeDaisy by Lidor Itzhari - https://pokedaisy.com
+(Source: https://gitlab.com/pokedaisy/pokedaisy.)
 
 The companion second screen and game editing for Pokémon games on Game Boy, Game Boy Color and Game Boy Advance are PokeDaisy, Copyright (C) 2026 Lidor Itzhari, under the GNU General Public License, version 3, with an additional term under section 7(b): the line above must be kept in the NOTICE file, the README and the credits. The files of its shared C code that the program builds are in `externals/pokedaisy`, unmodified, with its LICENSE and NOTICE; the build and our stubs are in `externals/pokedaisy_cmake`.
 
@@ -74,6 +78,14 @@ For a DS game it has a widescreen hack for, the Mods tab's widescreen mod is tha
 ## LibreSSL
 
 The Download Cheats button, the Mods tab's downloads and the Homebrew downloads talk HTTPS with cpp-httplib 0.14.0 (MIT) and LibreSSL 4.4.1 (https://www.libressl.org/, ISC licence with OpenSSL and SSLeay terms for its older parts), both from `externals/` (LibreSSL is the official release tarball without its tools and tests, see `externals/libressl/AZAHARFRAME-VENDORED.txt`) and linked into the program. LibreSSL's licence text is in `externals/libressl/COPYING`.
+
+## OnlineLibrary
+
+The client for RomM and SteamGridDB is OnlineLibrary from Boto VR (https://github.com/simplysanatori/BotoVR, `Source/Core/OnlineLibrary`), by the Boto VR contributors, under the GNU General Public License, version 2 or any later version. It is in `externals/online-library`, unmodified, at the commit `AZAHARVR-VENDORED.txt` there gives. Its tests are not built.
+
+## picojson
+
+OnlineLibrary reads JSON with picojson (https://github.com/kazuho/picojson) by Cybozu Labs, Inc. and Kazuho Oku, under the BSD 2-Clause licence. Full licence text: [steam-frame/portable/licenses/picojson-LICENSE.txt](steam-frame/portable/licenses/picojson-LICENSE.txt).
 
 ## 7-Zip
 
@@ -174,6 +186,11 @@ The in-game menu (`src/frame_xr/menu/`) follows the structure of CitraVR's VR me
 - **Material Symbols Rounded**, Copyright Google LLC (https://github.com/google/material-design-icons), under the Apache License, Version 2.0: [src/frame_xr/menu/licenses/MaterialSymbols-LICENSE.txt](src/frame_xr/menu/licenses/MaterialSymbols-LICENSE.txt) (in a release: licenses/MaterialSymbols-LICENSE.txt).
 - Its text and icons are drawn with the stb_truetype above.
 
+Uprising VR's menu (`src/uprising_vr/look/`) has two more families in `src/uprising_vr/look/look_fonts.h`, modified only by `src/uprising_vr/look/make_fonts.py`: cut to fixed weights and to the characters the menu uses, and renamed.
+
+- **Playfair Display SC**, Copyright 2017 The Playfair Display Project Authors (https://github.com/clauseggers/Playfair-Display), with Reserved Font Name "Playfair Display", under the SIL Open Font License 1.1: [src/uprising_vr/look/licenses/PlayfairDisplaySC-OFL.txt](src/uprising_vr/look/licenses/PlayfairDisplaySC-OFL.txt). The cut copy is named Uprising Head.
+- **Montserrat**, Copyright 2024 The Montserrat.Git Project Authors (https://github.com/JulietaUla/Montserrat.git), under the SIL Open Font License 1.1: [src/uprising_vr/look/licenses/Montserrat-OFL.txt](src/uprising_vr/look/licenses/Montserrat-OFL.txt).
+
 ## Controller models, beams and panels in VR
 
 The controller models' converter (`azahar --frame-controller-models`, `src/core/frame_controller_models.cpp`), their file format, posing and shaders (`src/frame_xr/vis/`), and the look of the pointer beam come from Moonlight XR Native, by the same author, under the GNU General Public License, version 3.
@@ -186,6 +203,118 @@ The controller models' converter (`azahar --frame-controller-models`, `src/core/
 The readers of Nintendo's darc archives and NW4C CGFX (`.bcres`) models (`src/core/frame_cgfx.cpp`) were written for this project from the structure layouts documented by SPICA by gdkchan (https://github.com/gdkchan/SPICA), which is released into the public domain (the Unlicense). No SPICA code is included.
 
 - The weapon models are the game's own. They are made on your machine from your copy of the game (`azahar --frame-weapon-models`, or when the game starts), kept in your user folder, and are not part of this repository or of the release.
+
+## Kid Icarus: Uprising's fixes from UprisingHack
+
+60 FPS for Kid Icarus: Uprising uses the six word changes of [UprisingHack](https://github.com/patricksmill/UprisingHack)'s 60 FPS patch (`src/core/file_sys/kiu_60fps.h`) and starts a scripted fade as its script fade fix does (`fade_stub` in `tools/kiu_hooks/stubs.s`). It dashes and dodges on a button where its Dodge does (`dash_stub`, `dodge_stub` and `dodge_way_stub` there). In Uprising VR, the places and sizes of a battle's display on one screen started from its numbers (`src/uprising_vr/one_screen/hud/` and `shape/`), and so did the menus' parts, their boxes and most of their places (`src/uprising_vr/one_screen/menus/`) and where the buttons are in the game's pictures (`src/uprising_vr/one_screen/prompts/`), what in the game goes by an update's length is what it found (`src/uprising_vr/refresh/game_code.h`), and aiming with the right stick and the gyro, the held stylus and what the keys and buttons do in a battle follow its method (`src/uprising_vr/one_screen/aim/`), and so do turning the camera as the other characters and in vehicles (`src/frame_xr/input/kiu_turn.h`), the ranges of the camera's distance and the walk's speed, the dodge key and Flick to Dash, and leaving the right eye out without 3D (`src/uprising_vr/play/`). Those parts are under the MIT License:
+
+```
+MIT License
+
+Copyright (c) 2026 fearkov
+Copyright (c) 2026 Patrick Mill
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Frame Generation (Lossless Scaling Frame Generation)
+
+The frame generation code (`src/frame_xr/vis/lsfg/`, `src/frame_xr/vis/frame_gen.cpp`) is adapted
+from the Eden emulator and Peanuts Native, which adapted it from lsfg-vk. Copyright 2025 lsfg-vk, copyright 2026 Eden
+Emulator Project. GNU GPL version 3 or later (`LICENSE.txt`). `lsfg_dxbc.c` and `lsfg_dxbc.h` there are this project's own,
+GNU GPL version 2 or later.
+
+- Lossless Scaling's own frame generation shaders are not part of Azahar VR. They are read at run
+  time from your own copy of Lossless Scaling's `Lossless.dll`, which you import yourself.
+
+## Upscaling and sharpening
+
+The Super Resolution shaders (`src/video_core/renderer_vulkan/vk_post_process.cpp`) are ports of:
+
+- AMD FidelityFX Contrast Adaptive Sharpening (CAS), https://github.com/GPUOpen-Effects/FidelityFX-CAS.
+  Copyright (c) 2020 Advanced Micro Devices, Inc. All rights reserved. MIT licence (below).
+- AMD FidelityFX Super Resolution 1's RCAS sharpening, https://github.com/GPUOpen-Effects/FidelityFX-FSR.
+  Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved. MIT licence (below).
+- Qualcomm Snapdragon Game Super Resolution 1 (SGSR 1), https://github.com/SnapdragonStudios/snapdragon-gsr.
+  Copyright (c) 2023, Qualcomm Innovation Center, Inc. All rights reserved. BSD-3-Clause (below).
+- The SGSR 2 choice is written for this project after Qualcomm's published SGSR 2 design. Its
+  Lanczos filter follows SGSR 1 and its sharpening follows RCAS, under the licences above. It is
+  not Qualcomm's SGSR 2 code.
+
+MIT licence (AMD FidelityFX CAS and FSR 1):
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or
+substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES
+OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+BSD-3-Clause (Qualcomm Snapdragon Game Super Resolution):
+
+Redistribution and use in source and binary forms, with or without modification, are permitted
+provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions
+   and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice, this list of
+   conditions and the following disclaimer in the documentation and/or other materials provided
+   with the distribution.
+3. Neither the name of the copyright holder nor the names of its contributors may be used to
+   endorse or promote products derived from this software without specific prior written
+   permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER
+IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
+THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## Screen shaders
+
+The LCD and CRT shaders (`src/video_core/renderer_vulkan/vk_post_process.cpp`, `steam-frame/shaders/`)
+are ported from, or based on, libretro's slang-shaders (https://github.com/libretro/slang-shaders):
+
+- Dot Matrix (`handheld/shaders/dot.slang`) by Themaister, and LCD (`lcd3x.slang`) by Gigaherz: public domain.
+- LCD Grid (`zfast_lcd`) and Fast CRT (`zfast_crt`), copyright (C) 2017 Greg Hogan (SoltanGris42).
+- SimpleTex LCD (`simpletex_lcd`) by jdgleaver, with code from zfast_lcd.
+- CRT (`crt-pi`), copyright (C) 2015-2016 davej.
+- CRT Geom (`crt-geom`), copyright (C) 2010-2012 cgwg, Themaister and DOLLS.
+
+These are under the GNU GPL version 2 or (at your option) any later version, used here under
+version 3 (`LICENSE.txt`).
+
+## Menu sound
+
+The in-game menu's click is Steam's own navigation sound, read at run time from your Steam install
+(`steamui/sounds/deck_ui_navigation.wav`). It is not part of Azahar VR.
 
 ## SDL
 
@@ -288,6 +417,59 @@ The built-in post-processing shaders (`src/video_core/renderer_vulkan/vk_post_pr
 - `crt-geom.slang` by cgwg / Themaister / DOLLS (GNU GPL-2.0-or-later).
 - `simpletex_lcd` by T.W. / libretro contributors (GNU GPL-2.0-or-later).
 - Handheld LCD colour-correction matrices (GBA, GBC, DS Lite, DS Phat) are based on profi200 / hunterk / Pokefan531 measurements (public domain / MIT).
+
+## Uprising VR for Windows
+
+The Windows zip of Uprising VR holds the program and these beside it. The licence
+texts are in its `licenses/` folder.
+
+- **Qt 6.10.3** (https://www.qt.io), the Qt Company's own libraries and plugins,
+  unchanged: Core, Gui, Widgets, Network, Multimedia, Svg and Concurrent, and the
+  plugins in `plugins/`. GNU Lesser General Public License, version 3
+  (`Qt-LGPL-3.0.txt`, `Qt-GPL-3.0.txt`). The source is at
+  https://download.qt.io, and you can replace the DLLs with your own build of the
+  same Qt version. The third-party code inside them is listed with its licences in
+  `Qt-third-party.txt`. This software is based in part on the work of the
+  Independent JPEG Group.
+- **OpenXR loader 1.1.49** (`openxr_loader.dll`), Khronos's own from
+  [OpenXR-SDK-Source](https://github.com/KhronosGroup/OpenXR-SDK-Source),
+  unchanged, Apache License 2.0 (`OpenXR-loader-LICENSE.txt`). It contains
+  JsonCpp, public domain or MIT (`jsoncpp-LICENSE.txt`).
+- **Microsoft Visual C++ runtime** (`msvcp140*.dll`, `vcruntime140*.dll`,
+  `concrt140.dll`), Microsoft's
+  [redistributable files](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution),
+  unchanged, under Microsoft's terms.
+- **Certificates** (`certs/cacert.pem`), Mozilla's root certificates as
+  [curl publishes them](https://curl.se/docs/caextract.html), Mozilla Public
+  License 2.0 (the text is in `mGBA-LICENSE.txt`).
+- **Noto Sans** (`art/`), SIL Open Font License 1.1 (`NotoSans-OFL.txt`).
+- **Shaders** (`shaders/`), see [Screen shaders](#screen-shaders) above.
+
+Built into the program as in the other builds, with what Windows on x86 adds:
+SDL 2 (`externals/sdl2/SDL/LICENSE.txt`, zlib), OpenAL Soft
+(`externals/openal-soft/COPYING`, LGPL-2.0), Xbyak
+(`externals/xbyak/COPYRIGHT`, BSD-3-Clause), and Dynarmic's x86-64 backend with
+Zydis, Zycore, mcl and robin-map (MIT, `externals/dynarmic/externals/`).
+
+## Uprising VR for Linux and the Steam Frame
+
+The Linux PC package and the Steam Frame package of Uprising VR carry these beside
+the program. The licence texts are in the package's `licenses/` folder.
+
+- **Qt 6.10.3** (https://www.qt.io), the Qt Company's own libraries and plugins in
+  `lib/` and `plugins/`, with only their library search path changed: GNU Lesser
+  General Public License, version 3 (`Qt-LGPL-3.0.txt`, `Qt-GPL-3.0.txt`). The
+  source is at https://download.qt.io, and you can replace the libraries with your
+  own build of the same Qt version. With it the ICU libraries (`ICU-LICENSE.txt`).
+- **SDL 3** and **sdl2-compat** (https://libsdl.org), built from their release
+  archives, zlib licence (`SDL3-LICENSE.txt`, `sdl2-compat-LICENSE.txt`).
+- **Libraries from Ubuntu 24.04**, unchanged but for the search path: the ones in
+  `lib/` that are neither Qt, ICU nor SDL. `licenses/PACKAGES.txt` names each with
+  its package, and that package's copyright file is beside it. In the PC package
+  one of them is Khronos's OpenXR loader (`libopenxr_loader.so.1`, Apache License
+  2.0), and the Steam Frame uses SteamVR's.
+- **7-Zip** (`tools/7zz`), Igor Pavlov's own build, see [7-Zip](#7-zip) above.
+- **Shaders** (`shaders/`), see [Screen shaders](#screen-shaders) above.
 
 ## Not included
 

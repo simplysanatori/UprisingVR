@@ -21,7 +21,9 @@
 #include <algorithm>
 #include <cmath>
 #include <unordered_map>
+#include <utility>
 
+#include "frame_xr/menu/app_menu.h"
 #include "frame_xr/menu/md3_fonts.h"
 #include "frame_xr/menu/mods_segments.h" // AzaharFrame ui2: ZipTarget
 #include "frame_xr/menu/name_chip.h"     // AzaharFrame fixd
@@ -33,15 +35,17 @@ namespace Sym = ::FrameXr::Menu::Icon;
 
 namespace {
 
-constexpr float kPad = 24.0f;     ///< inside the pane, as the other tabs
-constexpr float kBarH = 48.0f;    ///< the top bar's buttons
+using Dim::kPad;
+using Dim::kPadY;
+using Dim::kRowOut;
+using Dim::kSwitchW;
+const float& kBarH = Dim::kControlH; ///< the top bar's buttons
 constexpr float kBarSide = 16.0f; ///< AzaharFrame ui2: their sides, so four fit in the bar
 constexpr float kStatusH = 24.0f; ///< the status line under the bar
 constexpr float kItemH = 48.0f;   ///< a list item (48 dp, the minimum touch target)
-constexpr float kSwitchW = 52.0f;
 constexpr float kTrailGap = 16.0f; ///< between the trailing chip and the switch
 constexpr float kNameGap = 24.0f;  ///< between the name and what trails it
-constexpr float kChipH = 32.0f;
+using Dim::kChipH;
 constexpr float kChipPad = 12.0f;
 constexpr float kSmall = 14.0f; ///< Body Small, one step up as the menu's type scale
 constexpr float kPi = 3.14159265f;
@@ -94,9 +98,47 @@ void ProgressBar(Kit& kit, float x0, float x1, float cy, int spin) {
     track(a1 + gap, x1);
 }
 
+/// One column's: how far it is, and the percentage at the end.
+void PercentBar(Kit& kit, float x0, float x1, float cy, int percent) {
+    const float h = 10.0f, bar = x1 - 60.0f;
+    kit.TextMid(x1, cy, Type::Label, Tok::kOnSurface, std::to_string(percent) + "%", 2);
+    kit.Fill({x0, cy - h * 0.5f, bar, cy + h * 0.5f}, h * 0.5f, Tok::kSecondaryContainer);
+    if (percent > 0) {
+        const float to = x0 + std::max(h, (bar - x0) * static_cast<float>(percent) / 100.0f);
+        kit.Fill({x0, cy - h * 0.5f, to, cy + h * 0.5f}, h * 0.5f, Tok::kPrimary);
+    }
+}
+
 /// A button's width for its label and icon (Material: 24 dp each side, icon 20 and gap 8).
 float ButtonWidth(const Kit& kit, const std::string& label, bool icon, float side = 24.0f) {
     return kit.TextWidth(Type::Label, label) + (icon ? 28.0f : 0.0f) + side * 2.0f;
+}
+
+/// A category or For Another Version: it opens and closes what is under it. Material: a divider,
+/// the title in the primary colour, a chevron where the switches are. In one column a card between
+/// the rows' bars, its chevron at their right edge.
+void SectionRow(Kit& kit, const Rect& c, const Rect& row, const std::string& title, bool open,
+                bool divider, State state) {
+    const float cy = row.Cy(), d = open ? -1.0f : 1.0f;
+    float vx = c.x1 - kSwitchW * 0.5f, stroke = 2.0f;
+    if (Dim::kOneColumn) {
+        const Rect w = Wide(c);
+        kit.Card({w.x0 + 3.0f, row.y0 + 3.0f, w.x1 - 3.0f, row.y1 - 3.0f}, CardKind::Slot, 12.0f,
+                 Tok::kSurfaceContainerHigh, 1.0f, Tok::kOnSurface, state);
+        vx = c.x1 - 10.0f;
+        stroke = 3.0f;
+        kit.TextMid(c.x0, cy, Type::Body, Tok::kOnSurface,
+                    kit.Fit(Type::Body, title, c.W() - 40.0f));
+    } else {
+        if (divider) {
+            kit.Line(c.x0, row.y0, c.x1, row.y0, 1.0f, Tok::kOutlineVariant);
+        }
+        kit.Row(row, 12.0f, state, true);
+        kit.TextMid(c.x0, cy, Type::Label, Tok::kPrimary,
+                    kit.Fit(Type::Label, title, c.W() - 48.0f));
+    }
+    kit.Line(vx - 6.0f, cy - 3.0f * d, vx, cy + 3.0f * d, stroke, Tok::kOnSurfaceVariant);
+    kit.Line(vx, cy + 3.0f * d, vx + 6.0f, cy - 3.0f * d, stroke, Tok::kOnSurfaceVariant);
 }
 
 } // namespace
@@ -110,6 +152,11 @@ std::string VersionChip(const std::string& note) {
         v = v.substr(0, 8); // a chip, not a sentence
     }
     return v;
+}
+
+int CheatChip(const CheatItem& cheat) {
+    // A built-in fix shows no chip until it is recommended (owner: Recommended, not Verified).
+    return static_cast<int>(ChipFor(cheat.source == CheatSource::Developer, cheat.recommended));
 }
 
 bool CheatForOtherVersion(const CheatItem& cheat) {
@@ -171,6 +218,14 @@ std::vector<CheatRow> CheatRows(const CheatsModel& m, bool other_open,
             }
         }
     }
+    // AzaharVR sm3dl: recommended cheats first in their section (file order otherwise).
+    const auto recommended = [&m](int i) { return m.cheats[static_cast<std::size_t>(i)].recommended; };
+    std::stable_partition(rows.begin(), rows.end(),
+                          [&](const CheatRow& r) { return recommended(r.index); });
+    for (auto& items : cat_items) {
+        std::stable_partition(items.begin(), items.end(), recommended);
+    }
+    std::stable_partition(other.begin(), other.end(), recommended);
     // Small lists (<= 3 groups) start expanded; large multi-folder lists (like DQ IX) start
     // collapsed so players see the clean folder list right away.
     const bool default_open = cats.size() <= 3;
@@ -215,6 +270,20 @@ std::vector<CheatRow> CheatRows(const CheatsModel& m, bool other_open) {
     return CheatRows(m, other_open, kEmpty);
 }
 
+bool CanDeleteCheat(const CheatItem& cheat) {
+    return cheat.source != CheatSource::BuiltIn;
+}
+
+bool CanDeleteCheats(const CheatsModel& m) {
+    return std::any_of(m.cheats.begin(), m.cheats.end(), CanDeleteCheat);
+}
+
+bool CheatsDeletePage(const MenuModel& model, const MenuView& view) {
+    return view.cheats_delete && Dim::kOneColumn && CurrentAppMenu().delete_cheats &&
+           view.tab == Tab::Mods && view.mods_segment == ModsSegment::Cheats &&
+           CanDeleteCheats(model.mods.cheats);
+}
+
 std::string CheatMismatchBody(const std::string& note) {
     // "for v1.1, installed v1.0" / "for v1.0, this game is v1.1" / "for Rev0, this cartridge is
     // Rev1": the word after "for", and the last word.
@@ -256,9 +325,26 @@ std::string FailureReason(const std::string& error) {
     return why;
 }
 
+std::string FailureText(CheatsFailure why) {
+    switch (why) {
+    case CheatsFailure::NoConnection:
+        return "Check your internet connection, then try again.";
+    case CheatsFailure::TooMany:
+        return "Too many downloads for now. Try again later.";
+    case CheatsFailure::Other:
+        break;
+    }
+    return "The cheat lists can't be reached right now. Try again later.";
+}
+
+int DownloadPercent(const CheatsModel& m) {
+    return m.total > 0 ? static_cast<int>(std::clamp<int64_t>(m.done * 100 / m.total, 0, 100)) : 0;
+}
+
 void TabMenu::DrawCheats(Kit& kit, const MenuModel& model, const MenuView& view, const Rect& area) {
     const CheatsModel& m = model.mods.cheats;
-    const Rect c{area.x0 + kPad, area.y0, area.x1 - kPad, area.y1 - kPad};
+    const Rect c{area.x0 + kPad, area.y0, area.x1 - kPad, area.y1 - kPadY};
+    const Rect w = Wide(c);
     const bool downloading = m.download == DownloadState::Downloading;
     const bool failed = m.download == DownloadState::Failed;
     // Cheat files and Azahar's cheat window are for 3DS cheats only.
@@ -274,37 +360,86 @@ void TabMenu::DrawCheats(Kit& kit, const MenuModel& model, const MenuView& view,
     // ---- Top bar: Download and Add Cheat on the left (with a list), Azahar's Window and
     // Install from File on the right (AzaharFrame ui2: at the bar's end, as Install from Zip on
     // the Mods and Textures pages) ----
+    // In one column they stand side by side as wide as the list, and with no cheats in the middle.
+    std::vector<std::pair<Id, char32_t>> actions;
+    if (can_download) {
+        actions.push_back({Id::DownloadCheats, Sym::kCloudDownload});
+    }
+    actions.push_back({Id::AddCheat, Sym::kAdd});
     if (cheats_3ds) {
+        actions.push_back({Id::InstallCheatFile, Sym::kFolderOpen});
+        if (RowApplies(Id::CheatsWindow, model.core)) {
+            actions.push_back({Id::CheatsWindow, Sym::kOpenInNew});
+        }
+    }
+    // AzaharVR: Delete, away from the switches and only while there is something to delete. Its page
+    // is the list with a button to delete in place of each switch.
+    const bool deleting = CheatsDeletePage(model, view);
+    const bool with_delete =
+        Dim::kOneColumn && CurrentAppMenu().delete_cheats && CanDeleteCheats(m);
+    if (Dim::kOneColumn && !m.cheats.empty() && !deleting) {
+        constexpr float kGap = 6.0f;
+        if (with_delete) {
+            actions.push_back({Id::DeleteCheats, 0});
+        }
+        const float n = static_cast<float>(actions.size()), room = w.W() - kGap * (n - 1.0f);
+        float texts = 0.0f; // with Delete: by their words, equal ones would cut the longest
+        for (const auto& [id, icon] : actions) {
+            texts += ButtonWidth(kit, LabelFor(id), icon != 0, 0.0f);
+        }
+        float x = w.x0;
+        for (const auto& [id, icon] : actions) {
+            const float bw = with_delete ? ButtonWidth(kit, LabelFor(id), icon != 0, 0.0f) +
+                                               (room - texts) / n
+                                         : room / n;
+            const Rect b{x, c.y0, x + bw, c.y0 + kBarH};
+            const bool can = !downloading || id == Id::AddCheat || id == Id::CheatsWindow;
+            kit.Button(b, ButtonStyle::Tonal, icon, LabelFor(id), StateOf(view, {id}, can));
+            if (can) {
+                AddHit(b, {id}, area);
+            }
+            x += bw + kGap;
+        }
+    }
+    if (cheats_3ds && !Dim::kOneColumn) {
         const std::string file = LabelFor(Id::InstallCheatFile);
         const float fw = ButtonWidth(kit, file, true, kBarSide);
-        const Rect fb{c.x1 - fw, c.y0, c.x1, c.y0 + kBarH};
+        const Rect fb{w.x1 - fw, c.y0, w.x1, c.y0 + kBarH};
         kit.Button(fb, ButtonStyle::Tonal, Sym::kFolderOpen, file,
                    StateOf(view, {Id::InstallCheatFile}, !downloading));
         if (!downloading) {
             AddHit(fb, {Id::InstallCheatFile}, area);
         }
-        const std::string label = LabelFor(Id::CheatsWindow);
-        const float w = ButtonWidth(kit, label, true, 16.0f);
-        const Rect win{fb.x0 - 8.0f - w, c.y0, fb.x0 - 8.0f, c.y0 + kBarH};
-        kit.Button(win, ButtonStyle::Text, Sym::kOpenInNew, label,
-                   StateOf(view, {Id::CheatsWindow}));
-        AddHit(win, {Id::CheatsWindow}, area);
+        if (RowApplies(Id::CheatsWindow, model.core)) {
+            const std::string label = LabelFor(Id::CheatsWindow);
+            const float ww = ButtonWidth(kit, label, true, 16.0f);
+            const Rect win{fb.x0 - 8.0f - ww, c.y0, fb.x0 - 8.0f, c.y0 + kBarH};
+            kit.Button(win, ButtonStyle::Text, Sym::kOpenInNew, label,
+                       StateOf(view, {Id::CheatsWindow}));
+            AddHit(win, {Id::CheatsWindow}, area);
+        }
     }
     if (m.cheats.empty()) {
         // ---- One centred state: No Cheats, Downloading or Download Failed ----
-        const Rect mid{c.x0, c.y0 + kBarH, c.x1, c.y1};
+        const Rect mid{c.x0, c.y0 + (Dim::kOneColumn ? 0.0f : kBarH), c.x1, c.y1};
         const float icon = 48.0f, title_h = 24.0f, small_h = 20.0f, button_h = 48.0f;
         // After a download that found nothing the title says so; a failure says why under it.
         const bool none_found = m.download == DownloadState::Done;
-        const bool with_status = failed && !m.status.empty();
+        const bool own_words = Dim::kOneColumn;
+        const bool with_status = failed && (own_words || !m.status.empty());
+        const bool with_bar = downloading && own_words;
         const bool with_button = !downloading;
-        const float h = icon + 16.0f + title_h + (with_status ? 8.0f + small_h : 0.0f) +
+        const float h = icon + 16.0f + title_h + (with_status || with_bar ? 8.0f + small_h : 0.0f) +
                         (with_button ? 24.0f + button_h : 0.0f);
         float y = mid.Cy() - h * 0.5f;
-        if (downloading) {
+        if (downloading && !with_bar) {
             ProgressRing(kit, mid.Cx(), y + icon * 0.5f, m.spin);
         } else {
-            kit.Icon(mid.Cx(), y + icon * 0.5f, icon, failed ? Sym::kCloudOff : Sym::kCode, false,
+            kit.Icon(mid.Cx(), y + icon * 0.5f, icon,
+                     failed        ? Sym::kCloudOff
+                     : downloading ? Sym::kCloudDownload
+                                   : Sym::kCode,
+                     false,
                      failed ? Tok::kError : Tok::kOnSurfaceVariant);
         }
         y += icon + 16.0f;
@@ -317,10 +452,37 @@ void TabMenu::DrawCheats(Kit& kit, const MenuModel& model, const MenuView& view,
         if (with_status) {
             y += 8.0f;
             kit.TextSized(mid.Cx(), y + 15.0f, kSmall, false, Tok::kOnSurfaceVariant,
-                          kit.Fit(Type::Tooltip, FailureReason(m.status), mid.W()), 1);
+                          kit.FitSized(kSmall,
+                                       own_words ? FailureText(m.failure) : FailureReason(m.status),
+                                       mid.W()),
+                          1);
             y += small_h;
         }
-        if (with_button) {
+        if (with_bar) {
+            y += 8.0f;
+            PercentBar(kit, mid.Cx() - 170.0f, mid.Cx() + 170.0f, y + small_h * 0.5f,
+                       DownloadPercent(m));
+        }
+        if (with_button && Dim::kOneColumn) {
+            constexpr float kGap = 10.0f;
+            const auto text = [&](Id id) {
+                return failed && id == Id::DownloadCheats ? std::string("Try Again") : LabelFor(id);
+            };
+            float all = -kGap;
+            for (const auto& [id, icon] : actions) {
+                all += ButtonWidth(kit, text(id), true) + kGap;
+            }
+            float x = mid.Cx() - all * 0.5f;
+            y += 24.0f;
+            for (const auto& [id, icon] : actions) {
+                const bool first = id == Id::DownloadCheats;
+                const Rect b{x, y, x + ButtonWidth(kit, text(id), true), y + button_h};
+                kit.Button(b, first ? ButtonStyle::Filled : ButtonStyle::Tonal,
+                           first && failed ? Sym::kRefresh : icon, text(id), StateOf(view, {id}));
+                AddHit(b, {id}, area);
+                x = b.x1 + kGap;
+            }
+        } else if (with_button) {
             // AzaharFrame ui2: Add Cheat beside it
             y += 24.0f;
             const std::string label = failed ? "Try Again" : LabelFor(Id::DownloadCheats);
@@ -342,8 +504,8 @@ void TabMenu::DrawCheats(Kit& kit, const MenuModel& model, const MenuView& view,
         layout.max_scroll = 0.0f;
         return;
     }
-    {
-        float x = c.x0;
+    if (!Dim::kOneColumn) {
+        float x = w.x0;
         if (can_download) {
             const std::string label = LabelFor(Id::DownloadCheats);
             const Rect dl{x, c.y0, x + ButtonWidth(kit, label, true, kBarSide), c.y0 + kBarH};
@@ -360,40 +522,66 @@ void TabMenu::DrawCheats(Kit& kit, const MenuModel& model, const MenuView& view,
         kit.Button(ab, ButtonStyle::Tonal, Sym::kAdd, add, StateOf(view, {Id::AddCheat}));
         AddHit(ab, {Id::AddCheat}, area);
     }
-    float top = c.y0 + kBarH + 8.0f;
-    if (downloading || !m.status.empty()) {
+    float top = deleting ? c.y0 : c.y0 + kBarH + Dim::kBarGap;
+    if (deleting) {
+        // The list alone: no download's line either.
+    } else if (downloading || (failed && Dim::kOneColumn) || !m.status.empty()) {
         // ---- The status line: progress while downloading, then what the download did ----
         const float cy = top + kStatusH * 0.5f;
         if (downloading) {
-            ProgressBar(kit, c.x0, c.x1, cy, m.spin);
+            float x0 = c.x0;
+            if (Dim::kOneColumn) { // it says what runs
+                x0 += kit.TextMid(c.x0, cy, Type::Label, Tok::kOnSurfaceVariant,
+                                  "Downloading Cheats") +
+                      16.0f;
+                PercentBar(kit, x0, c.x1, cy, DownloadPercent(m));
+            } else {
+                ProgressBar(kit, x0, c.x1, cy, m.spin);
+            }
         } else {
-            const std::string text =
-                failed ? "Download Failed: " + FailureReason(m.status) : m.status;
+            const std::string text = !failed ? m.status
+                                     : Dim::kOneColumn
+                                         ? FailureText(m.failure) // whole, in red
+                                         : "Download Failed: " + FailureReason(m.status);
             kit.TextSized(c.x0, cy + kit.CapHeightSized(kSmall, false) * 0.5f, kSmall, false,
                           failed ? Tok::kError : Tok::kOnSurfaceVariant,
-                          kit.Fit(Type::Tooltip, text, c.W()));
+                          kit.FitSized(kSmall, text, c.W()));
         }
         top += kStatusH + 4.0f;
     }
 
     // ---- The list: file order, scrolled by the beam or the stick; AzaharFrame scroll: the
     // cheats for another version last, in a section that opens and closes ----
-    const Rect list{area.x0, top, area.x1, area.y1 - 8.0f};
-    const std::vector<CheatRow> rows =
-        CheatRows(m, view.cheats_other_open, view.cheats_toggled_groups);
+    Rect list{area.x0, top, area.x1, area.y1 - 8.0f};
+    std::vector<CheatRow> rows = CheatRows(m, view.cheats_other_open, view.cheats_toggled_groups);
+    if (deleting) {
+        std::erase_if(rows, [&m](const CheatRow& r) {
+            return r.kind == CheatRow::Kind::Cheat &&
+                   !CanDeleteCheat(m.cheats[static_cast<std::size_t>(r.index)]);
+        });
+    }
+    const std::string delete_label = LabelFor(Id::DeleteCheat);
+    /// What a row has at its end: the switch, or Delete.
+    const float end_w = deleting ? ButtonWidth(kit, delete_label, false, 14.0f) : kSwitchW;
     const float content_h = kItemH * static_cast<float>(rows.size());
+    if (Dim::kOneColumn) { // bars: none cut at the bottom either
+        list.y1 = top + std::floor(list.H() / kItemH) * kItemH;
+    }
     // In whole rows, as the Settings tab: at the end the top row shows whole.
     const float max_scroll = std::max(0.0f, std::ceil((content_h - list.H()) / kItemH) * kItemH);
     layout.max_scroll = max_scroll;
     layout.scroll_step = kItemH;
     const float scroll = std::clamp(view.scroll[static_cast<int>(Tab::Mods)], 0.0f, max_scroll);
     kit.Clip(list);
+    // AzaharVR sm3dl: a row's own tooltip (built-in fixes), drawn after the list.
+    std::string tip;
+    Rect tip_row{};
     for (std::size_t n = 0; n < rows.size(); n++) {
         const float y = list.y0 - scroll + kItemH * static_cast<float>(n);
         if (y + kItemH <= list.y0 || y >= list.y1) {
             continue;
         }
-        const Rect row{c.x0 - 12.0f, y, c.x1 + 12.0f, y + kItemH};
+        const Rect row{c.x0 - kRowOut, y, c.x1 + kRowOut, y + kItemH};
         const float cy = row.Cy();
         if (rows[n].kind == CheatRow::Kind::Note) {
             kit.TextSized(c.x0, cy + kit.CapHeightSized(kSmall, false) * 0.5f, kSmall, false,
@@ -401,24 +589,13 @@ void TabMenu::DrawCheats(Kit& kit, const MenuModel& model, const MenuView& view,
             continue;
         }
         if (rows[n].kind == CheatRow::Kind::GroupHeader) {
-            if (n > 0) {
-                kit.Line(c.x0, y, c.x1, y, 1.0f, Tok::kOutlineVariant);
-            }
             const Target t{Id::CheatGroup, rows[n].index};
-            kit.StateLayer(row, 12.0f, Tok::kOnSurface, StateOf(view, t));
+            SectionRow(kit, c, row, CategoryHeader(rows[n].label, rows[n].count, rows[n].on),
+                       rows[n].open, n > 0, StateOf(view, t));
             AddHit(row, t, list);
-            kit.TextMid(
-                c.x0, cy, Type::Label, Tok::kPrimary,
-                kit.Fit(Type::Label, CategoryHeader(rows[n].label, rows[n].count, rows[n].on),
-                        c.W() - 48.0f));
-            const float vx = c.x1 - kSwitchW * 0.5f, d = rows[n].open ? -1.0f : 1.0f;
-            kit.Line(vx - 6.0f, cy - 3.0f * d, vx, cy + 3.0f * d, 2.0f, Tok::kOnSurfaceVariant);
-            kit.Line(vx, cy + 3.0f * d, vx + 6.0f, cy - 3.0f * d, 2.0f, Tok::kOnSurfaceVariant);
             continue;
         }
         if (rows[n].kind == CheatRow::Kind::Header) {
-            // An expandable list section: a divider over it (when rows are above), its title in
-            // the primary colour, and a chevron where the switches are (down: opens).
             int count = 0, on = 0;
             for (const CheatItem& ch : m.cheats) {
                 if (CheatForOtherVersion(ch)) {
@@ -426,34 +603,41 @@ void TabMenu::DrawCheats(Kit& kit, const MenuModel& model, const MenuView& view,
                     on += ch.enabled ? 1 : 0;
                 }
             }
-            if (n > 0 && (rows[n - 1].kind == CheatRow::Kind::Cheat ||
-                          rows[n - 1].kind == CheatRow::Kind::GroupHeader)) {
-                kit.Line(c.x0, y, c.x1, y, 1.0f, Tok::kOutlineVariant);
-            }
+            const bool divider = n > 0 && (rows[n - 1].kind == CheatRow::Kind::Cheat ||
+                                           rows[n - 1].kind == CheatRow::Kind::GroupHeader);
             const Target t{Id::CheatsOtherVersion};
-            kit.StateLayer(row, 12.0f, Tok::kOnSurface, StateOf(view, t));
+            SectionRow(kit, c, row, OtherVersionHeader(count, on), view.cheats_other_open, divider,
+                       StateOf(view, t));
             AddHit(row, t, list);
-            kit.TextMid(c.x0, cy, Type::Label, Tok::kPrimary,
-                        kit.Fit(Type::Label, OtherVersionHeader(count, on), c.W() - 48.0f));
-            const float vx = c.x1 - kSwitchW * 0.5f, d = view.cheats_other_open ? -1.0f : 1.0f;
-            kit.Line(vx - 6.0f, cy - 3.0f * d, vx, cy + 3.0f * d, 2.0f, Tok::kOnSurfaceVariant);
-            kit.Line(vx, cy + 3.0f * d, vx + 6.0f, cy - 3.0f * d, 2.0f, Tok::kOnSurfaceVariant);
             continue;
         }
         const int i = rows[n].index;
         const CheatItem& cheat = m.cheats[static_cast<std::size_t>(i)];
-        const Target t{Id::Cheat, i};
+        const Target t{deleting ? Id::DeleteCheat : Id::Cheat, i};
         const State st = StateOf(view, t);
-        kit.StateLayer(row, 12.0f, Tok::kOnSurface, st);
+        kit.Row(row, 12.0f, st, true);
         AddHit(row, t, list);
-        kit.Switch({c.x1 - kSwitchW, row.y0, c.x1, row.y1}, cheat.enabled, st);
-        float right = c.x1 - kSwitchW - kNameGap; // where the name must end
+        // AzaharVR sm3dl: a fix this copy can't use: its switch disabled, off.
+        if (deleting) {
+            kit.Button({c.x1 - end_w, cy - 17.0f, c.x1, cy + 17.0f}, ButtonStyle::Tonal, 0,
+                       delete_label, st);
+        } else {
+            kit.Switch({c.x1 - kSwitchW, row.y0, c.x1, row.y1},
+                       cheat.enabled && !cheat.unavailable,
+                       cheat.unavailable ? State::Disabled : st);
+        }
+        if (!deleting && !cheat.tooltip.empty() && (st == State::Hover || st == State::Pressed) &&
+            row.y0 >= list.y0 && row.y1 <= list.y1) {
+            tip = cheat.tooltip;
+            tip_row = row;
+        }
+        float right = c.x1 - end_w - kNameGap; // where the name must end
         const std::string version = VersionChip(cheat.version_note);
         if (!version.empty()) {
             // Material's outlined chip in the error colour: made for another version of the game.
             const float cw = kit.TextWidth(Type::Label, version) + kChipPad * 2.0f;
-            const Rect chip{c.x1 - kSwitchW - kTrailGap - cw, cy - kChipH * 0.5f,
-                            c.x1 - kSwitchW - kTrailGap, cy + kChipH * 0.5f};
+            const Rect chip{c.x1 - end_w - kTrailGap - cw, cy - kChipH * 0.5f,
+                            c.x1 - end_w - kTrailGap, cy + kChipH * 0.5f};
             kit.Stroke(chip, 8.0f, 1.0f, Tok::kError);
             kit.TextMid(chip.Cx(), cy, Type::Label, Tok::kError, version, 1);
             right = chip.x0 - kNameGap;
@@ -461,10 +645,32 @@ void TabMenu::DrawCheats(Kit& kit, const MenuModel& model, const MenuView& view,
         // AzaharFrame fixd: the developer's own (made for Azahar for Frame): the Verified chip right
         // after the name, as the Mods and Textures lists' verified entries (it was a badge)
         const float left_x = rows[n].indented ? c.x0 + 16.0f : c.x0;
-        NameWithChip(kit, left_x, right, cy, cheat.name, cheat.source == CheatSource::Developer);
+        // AzaharVR sm3dl: recommended: the Mods list's badge (Recommended over Verified).
+        const NameChip name_chip = static_cast<NameChip>(CheatChip(cheat));
+        NameWithChip(kit, left_x, right, cy, cheat.name, name_chip);
+        if (Dim::kStripH > 0.0f && (deleting || cheat.tooltip.empty()) &&
+            (st == State::Hover || st == State::Pressed) &&
+            kit.TextWidth(Type::Body, cheat.name) > NameRoom(kit, left_x, right, name_chip)) {
+            tip = cheat.name; // cut: the strip has room for all of it
+            tip_row = row;
+        }
     }
     kit.ClearClip();
-    DrawScrollbar(kit, view, list, area.x1, content_h, max_scroll, scroll); // AzaharFrame scroll
+    if (!tip.empty()) {
+        // Over the row (under it at the top of the list), from the names' left edge.
+        const float max_w = std::min(c.W(), 560.0f);
+        const auto lines = kit.TooltipLines(tip, max_w - 20.0f);
+        float widest = 0.0f;
+        for (const auto& l : lines) {
+            widest = std::max(widest, kit.TextWidth(Type::Tooltip, l));
+        }
+        const float h = 20.0f * static_cast<float>(lines.size()) + 10.0f;
+        const bool above = tip_row.y0 - h - 2.0f >= list.y0;
+        kit.TooltipWrapped(c.x0 + (widest + 20.0f) * 0.5f, above ? tip_row.y0 + 2.0f : tip_row.y1 - 2.0f,
+                           tip, above, max_w);
+    }
+    DrawScrollbar(kit, view, list, area.x1, content_h, max_scroll, scroll,
+                  !Dim::kOneColumn); // AzaharFrame scroll
     // AzaharFrame compat: "This May Not Work" before a cheat for another version turns on
     DrawModsDialog(kit, CompatConfirmDialog(model, view), view);
 }

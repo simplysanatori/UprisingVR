@@ -3,11 +3,13 @@
 // Refer to the license.txt file included.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <chrono>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <numbers>
 #include <string>
 #include <thread>
 #include <vector>
@@ -33,8 +35,10 @@
 
 #include "citra_qt/frame_test_env.h"
 #include "citra_qt/frame_mode.h"
+#include "common/frame_app.h"
 #include "common/logging/log.h"
 #include "frame_xr/input/flat_pads.h"
+#include "frame_xr/input/devices.h"  // AzaharVR scframe: Hub().DrivesFrame
 #include "frame_xr/input/gamepads.h" // AzaharFrame qtfit: IsFrameOwnPad
 #include "input_common/main.h"
 
@@ -125,7 +129,9 @@ void ReadTestPad(const std::vector<TestPadEvent>& script, FrameXr::Input::InputF
 // ReadGamepad reads SDL as it reads Steam Input's pad, so a mock run covers input_common's SDL
 // thread and its locks too. Two more controls: "attach 0" takes the pad away and "attach 1"
 // brings it back (as Steam Input re-creates its pad), "vrbutton 1" clicks the status bar's VR
-// button. The pad comes with the first Flat pass; the thread ends after the last event.
+// button. "gx", "gy" and "gz" are the pad's gyro, degrees a second about SDL's axes (up, left and
+// anticlockwise positive), as the event a real one sends: a virtual controller has no sensors.
+// The pad comes with the first Flat pass; the thread ends after the last event.
 bool TestPadThroughSdl() {
     static const bool on = FrameTestEnv("AZAHARFRAME_TEST_FLAT_PAD_SDL") ==
                            QStringLiteral("1");
@@ -218,6 +224,16 @@ void PlaySdlTestPad(const std::vector<TestPadEvent>& script) {
         }
         return -1;
     };
+    std::array<float, 3> gyro{}; // AzaharVR: radians a second
+    const auto turn = [&](std::size_t axis_index, float degrees) {
+        gyro[axis_index] = degrees * std::numbers::pi_v<float> / 180.0f;
+        SDL_Event event{};
+        event.type = SDL_CONTROLLERSENSORUPDATE;
+        event.csensor.which = instance;
+        event.csensor.sensor = SDL_SENSOR_GYRO;
+        std::copy(gyro.begin(), gyro.end(), event.csensor.data);
+        SDL_PushEvent(&event);
+    };
     attach();
     for (const TestPadEvent& e : script) {
         while (std::chrono::steady_clock::now() - g_start <
@@ -234,6 +250,8 @@ void PlaySdlTestPad(const std::vector<TestPadEvent>& script) {
             if (e.value > 0.5f) {
                 ClickVrButton();
             }
+        } else if (e.control == "gx" || e.control == "gy" || e.control == "gz") {
+            turn(static_cast<std::size_t>(e.control[1] - 'x'), e.value);
         } else if (const int b = button(e.control); b >= 0 && joystick) {
             SDL_JoystickSetVirtualButton(joystick, b, e.value > 0.5f ? 1 : 0);
         } else if (const int a = axis(e.control); a >= 0 && joystick) {
@@ -296,6 +314,12 @@ std::string PadName(const FlatPads& pads, int id) {
 
 } // namespace
 
+void StartTestGamepad() {
+    if (const auto* script = TestPadScript(); script && TestPadThroughSdl()) {
+        StartSdlTestPad(*script);
+    }
+}
+
 bool ReadGamepad(FrameXr::Input::InputFrame& frame) {
     if (const auto* script = TestPadScript()) {
         if (!TestPadThroughSdl()) {
@@ -342,9 +366,11 @@ bool ReadGamepad(FrameXr::Input::InputFrame& frame) {
     // game buttons go through its own mapping (FlatFrame, GamepadHub::SetFlatDriver).
     frame.flat_pad = active;
     frame.flat_pad_is_frame = false;
+    // AzaharVR scframe: a Steam Controller (2026) drives the Frame controls, as the Frame's own.
+    const bool drives_frame = FrameXr::Input::Devices::Hub().DrivesFrame(active);
     for (const auto& info : pads.infos) {
         if (info.id == active) {
-            frame.flat_pad_is_frame = FrameXr::Input::IsFrameOwnPad(info);
+            frame.flat_pad_is_frame = FrameXr::Input::IsFrameOwnPad(info) || drives_frame;
         }
     }
     // SDL_GameControllerButton and SDL_GameControllerAxis numbers (input_common/main.h).
@@ -363,6 +389,10 @@ bool ReadGamepad(FrameXr::Input::InputFrame& frame) {
         kButton_DPAD_DOWN = 12,
         kButton_DPAD_LEFT = 13,
         kButton_DPAD_RIGHT = 14,
+        kButton_PADDLE1 = 16, // AzaharVR scframe: the back buttons
+        kButton_PADDLE2 = 17,
+        kButton_PADDLE3 = 18,
+        kButton_PADDLE4 = 19,
     };
     enum Axis : std::size_t {
         kAxis_LEFTX = 0,
@@ -397,6 +427,10 @@ bool ReadGamepad(FrameXr::Input::InputFrame& frame) {
     left.trigger = std::max(0.0f, axis(kAxis_TRIGGERLEFT));
     right.trigger = std::max(0.0f, axis(kAxis_TRIGGERRIGHT));
     left.grip = right.grip = 0.0f;
+    if (drives_frame) { // AzaharVR scframe: its back buttons are the grips (gamepads.h)
+        left.grip = button(kButton_PADDLE2) || button(kButton_PADDLE4) ? 1.0f : 0.0f;
+        right.grip = button(kButton_PADDLE1) || button(kButton_PADDLE3) ? 1.0f : 0.0f;
+    }
     left.active = right.active = false;
     return true;
 }
@@ -411,7 +445,8 @@ static QString LauncherDataDir() {
     }
     QString home = qEnvironmentVariable("AZAHARFRAME_HOME");
     if (home.isEmpty()) {
-        home = QDir::homePath() + QStringLiteral("/.local/share/AzaharFrame");
+        home = QDir::homePath() + QStringLiteral("/.local/share/") +
+               QString::fromUtf8(Common::FrameApp::Get().data_folder);
     }
     return home;
 }
@@ -709,9 +744,10 @@ private:
         if (!window) {
             return;
         }
-        LOG_INFO(Frontend, "xr: window {} (visible {}, exposed {}, active {}, opacity {:.0f})",
+        LOG_INFO(Frontend,
+                 "xr: window {} (visible {}, exposed {}, active {}, minimized {}, opacity {:.0f})",
                  what, window->isVisible(), window->isExposed(), window->isActive(),
-                 window->opacity());
+                 window->windowStates().testFlag(Qt::WindowMinimized), window->opacity());
     }
 
     QPointer<QWindow> window;

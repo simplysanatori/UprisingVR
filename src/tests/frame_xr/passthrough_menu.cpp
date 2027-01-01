@@ -30,7 +30,17 @@ TEST_CASE("Passthrough: Background's choices", "[passthrough]") {
 TEST_CASE("Passthrough: the rows, their words and locks", "[passthrough]") {
     CHECK(LabelFor(Id::Background) == "Background");
     CHECK(ExplainFor(Id::Background) == "What shows behind the screens.");
-    CHECK(LabelFor(Id::KeyColor) == "Key Color");
+    CHECK(HasOptionTips(Id::Background));
+    CHECK(ExplainOption(Id::Background, 0) == "A black space around the screens.");
+    CHECK(ExplainOption(Id::Background, 1) ==
+          "The headset's cameras show your room around the screens.");
+    CHECK(ExplainOption(Id::Background, 2) ==
+          "One flat colour around the screens, for Virtual Desktop or OBS to remove.");
+    // Without passthrough the second segment is Chroma Key, and so is its tip.
+    CHECK(BackgroundOptionTip(false, 1) == ExplainOption(Id::Background, 2));
+    CHECK(BackgroundOptionTip(true, 1) == ExplainOption(Id::Background, 1));
+    CHECK(BackgroundOptionTip(false, 0) == ExplainOption(Id::Background, 0));
+    CHECK(LabelFor(Id::KeyColor) == "Key Colour");
     CHECK(OptionsFor(Id::KeyColor) == std::vector<std::string>{"Green", "Blue", "Magenta"});
     CHECK(ExplainFor(Id::KeyColor) ==
           "The colour Virtual Desktop or OBS removes to show your room.");
@@ -72,7 +82,7 @@ TEST_CASE("Passthrough: the rows, their words and locks", "[passthrough]") {
 
 TEST_CASE("Menu Pauses Game: a global switch in General", "[frame_xr]") {
     CHECK(LabelFor(Id::MenuPausesGame) == "Menu Pauses Game");
-    CHECK(ExplainFor(Id::MenuPausesGame).starts_with("Off: the game keeps running"));
+    CHECK(ExplainFor(Id::MenuPausesGame) == "Pauses the game while this menu is open.");
     CHECK_FALSE(PerGameSetting(Id::MenuPausesGame));
     CHECK(SectionOf(Id::MenuPausesGame) == SettingsSection::General);
 }

@@ -9,6 +9,7 @@
 #include "common/common_types.h"
 #include "common/file_util.h"
 #include "common/logging/log.h"
+#include "common/state_paths.h"
 #include "common/string_util.h"
 #include "core/file_sys/disk_archive.h"
 #include "core/file_sys/errors.h"
@@ -22,6 +23,8 @@ ResultVal<std::size_t> DiskFile::Read(const u64 offset, const std::size_t length
                                       u8* buffer) const {
     if (!mode.read_flag)
         return ResultInvalidOpenFlags;
+    if (gone) // AzaharVR
+        return ResultFileNotFound;
 
     file->Seek(offset, SEEK_SET);
     return file->ReadBytes(buffer, length);
@@ -31,6 +34,8 @@ ResultVal<std::size_t> DiskFile::Write(const u64 offset, const std::size_t lengt
                                        const bool update_timestamp, const u8* buffer) {
     if (!mode.write_flag)
         return ResultInvalidOpenFlags;
+    if (gone) // AzaharVR
+        return ResultFileNotFound;
 
     file->Seek(offset, SEEK_SET);
     std::size_t written = file->WriteBytes(buffer, length);
@@ -44,6 +49,8 @@ u64 DiskFile::GetSize() const {
 }
 
 bool DiskFile::SetSize(const u64 size) const {
+    if (gone) // AzaharVR
+        return false;
     file->Resize(size);
     file->Flush();
     return true;
@@ -51,6 +58,21 @@ bool DiskFile::SetSize(const u64 size) const {
 
 bool DiskFile::Close() {
     return file->Close();
+}
+
+void DiskFile::UseOurFile() {
+    const auto roots = Common::StatePaths::OurRoots();
+    const std::string saved = file->Filename();
+    const std::string ours = Common::StatePaths::SaveHere(saved, roots);
+    if (!Common::StatePaths::IsOurs(ours, roots)) {
+        file->Close();
+    } else if (ours != saved) {
+        *file = FileUtil::IOFile(ours, mode.write_flag ? "r+b" : "rb");
+    }
+    gone = !file->IsOpen();
+    if (gone) {
+        LOG_WARNING(Service_FS, "A file the save state had open isn't here: {}", ours);
+    }
 }
 
 DiskDirectory::DiskDirectory(const std::string& path) {

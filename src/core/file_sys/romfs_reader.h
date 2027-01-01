@@ -33,6 +33,11 @@ public:
     virtual std::size_t ReadFile(std::size_t offset, std::size_t length, u8* buffer) = 0;
     virtual bool AllowsCachedReads() const = 0;
     virtual bool CacheReady(std::size_t file_offset, std::size_t length) = 0;
+    /// AzaharVR: false when a save state brought it back and its file isn't here (an update that's
+    /// installed only where the state was made).
+    virtual bool IsOpen() const {
+        return true;
+    }
 
 private:
     template <class Archive>
@@ -58,6 +63,10 @@ public:
     bool AllowsCachedReads() const override;
 
     bool CacheReady(std::size_t file_offset, std::size_t length) override;
+
+    bool IsOpen() const override { // AzaharVR
+        return file && file->IsOpen();
+    }
 
     /// AzaharFrame romfsload: reads from `other`'s file from now on (UseRunningRomFS).
     void TakeFileFrom(DirectRomFSReader& other);

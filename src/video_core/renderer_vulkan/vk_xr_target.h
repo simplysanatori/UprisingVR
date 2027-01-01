@@ -74,9 +74,17 @@ public:
         return packed;
     }
 
+    /// AzaharVR: the Hud's image is there: it is asked for (Prepare) from then on.
+    bool HasHud() const {
+        return hud_used;
+    }
+
     /// After Scheduler::Flush: the frame drawn since BeginFrame was submitted with
     /// `tick` (the tick of that submission).
     void EndFrame(u64 tick);
+
+    /// AzaharVR: a frame drawn aside is still waiting to be taken (XrHandoff::Waiting).
+    bool Waiting();
 
     vk::RenderPass RenderPass() const {
         return render_pass;
@@ -133,8 +141,10 @@ private:
     bool SpillReady() const;
     /// AzaharFrame doubling: a screen with its own swapchain (not the packed right eye).
     bool Used(std::size_t i) const {
-        return !(packed && i == static_cast<std::size_t>(VideoCore::XrScreen::TopRight));
+        return !(packed && i == static_cast<std::size_t>(VideoCore::XrScreen::TopRight)) &&
+               (hud_used || i != static_cast<std::size_t>(VideoCore::XrScreen::Hud));
     }
+    bool hud_used = false; ///< AzaharVR: from the first frame that asks for the Hud on
 
     const Instance& instance;
     Scheduler& scheduler;

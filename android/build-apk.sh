@@ -4,6 +4,8 @@
 # built with ANDROID_PLATFORM=android-29).
 # AZAHAR_VERSION: the version, as 1.5.0 (default 0.0.0). AZAHAR_UNSIGNED=1: aligned, not signed (CI;
 # the release key is never there). AZAHAR_RELEASE=1: no controller models go in.
+# AZAHAR_ANDROID_APP=uprising: Uprising VR's (libuprising_vr.so, android/uprising), as
+# uprising-vr-VERSION-quest.apk or uprising-vr-VERSION-xr-elite.apk, not signed: -unsigned.apk.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -13,6 +15,24 @@ case "$FLAVOR" in
     quest) MIN_SDK=32; APK_NAME=azahar-vr-quest.apk ;;
     xrelite) MIN_SDK=29; APK_NAME=azahar-vr-xr-elite.apk ;;
     *) echo "error: unknown AZAHAR_ANDROID_FLAVOR: $FLAVOR" >&2; exit 1 ;;
+esac
+APP="${AZAHAR_ANDROID_APP:-azahar}"
+case "$APP" in
+    azahar)
+        PROGRAM=src/citra_qt/libazahar_quest.so
+        MANIFEST_IN="$ANDROID_DIR/AndroidManifest.xml"
+        JAVA=("$ANDROID_DIR/java/org/azaharvr/quest/"*.java)
+        LOGO="$ROOT_DIR/steam-frame/art/logo.png" ;;
+    uprising)
+        PROGRAM=src/uprising_vr/libuprising_vr.so
+        MANIFEST_IN="$ANDROID_DIR/uprising/AndroidManifest.xml"
+        JAVA=("$ANDROID_DIR/java/org/azaharvr/quest/"*.java
+            "$ANDROID_DIR/uprising/java/org/azaharvr/uprising/"*.java)
+        LOGO="$ROOT_DIR/steam-frame/uprising/art/logo.png"
+        ICON="$ROOT_DIR/steam-frame/uprising/art/icon-256.png"
+        APK_NAME="uprising-vr-${AZAHAR_VERSION:-0.0.0}-${APK_NAME#azahar-vr-}"
+        [[ -z "${AZAHAR_UNSIGNED:-}" ]] || APK_NAME="${APK_NAME%.apk}-unsigned.apk" ;;
+    *) echo "error: unknown AZAHAR_ANDROID_APP: $APP" >&2; exit 1 ;;
 esac
 BUILD_DIR="${AZAHAR_QUEST_BUILD_DIR:-/tmp/azahar-$FLAVOR-build}"
 SDK_DIR="${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}"
@@ -35,7 +55,7 @@ STAGE="$BUILD_DIR/apk-stage"
 KEYSTORE="${XDG_CACHE_HOME:-$HOME/.cache}/azahar-quest-debug.keystore"
 
 for req in \
-    "$BUILD_DIR/src/citra_qt/libazahar_quest.so" \
+    "$BUILD_DIR/$PROGRAM" \
     "$OPENXR_DIR/prefab/modules/openxr_loader/libs/android.arm64-v8a/libopenxr_loader.so" \
     "$QT_ANDROID/lib/libQt6Core_arm64-v8a.so" \
     "$QT_ANDROID/plugins/platforms/libplugins_platforms_qoffscreen_arm64-v8a.so" \
@@ -53,12 +73,13 @@ mkdir -p "$STAGE"/{classes,dex,assets/fonts,assets/art,assets/art/controller-mod
 echo "[1/5] Compiling Java activity..."
 javac --release 17 -cp "$ANDROID_JAR" \
     -d "$STAGE/classes" \
-    "$ANDROID_DIR/java/org/azaharvr/quest/"*.java
+    "${JAVA[@]}"
 
+mapfile -t CLASSES < <(find "$STAGE/classes" -name '*.class' | LC_ALL=C sort)
 echo "[2/5] Converting classes & Qt Android JARs to DEX..."
 "$BUILD_TOOLS/d8" --min-api "$MIN_SDK" --lib "$ANDROID_JAR" \
     --output "$STAGE/dex" \
-    "$STAGE/classes/org/azaharvr/quest/"*.class \
+    "${CLASSES[@]}" \
     "$QT_ANDROID/jar/Qt6Android.jar" \
     "$QT_ANDROID/jar/Qt6AndroidNetwork.jar" \
     "$QT_ANDROID/jar/Qt6AndroidNetworkInformationBackend.jar" \
@@ -69,8 +90,8 @@ cp "$ROOT_DIR/dist/pcvr/art/NotoSans-Regular.ttf" "$STAGE/assets/fonts/"
 cp "$ROOT_DIR/dist/pcvr/art/NotoSans-Bold.ttf" "$STAGE/assets/fonts/"
 cp "$ROOT_DIR/dist/pcvr/art/NotoSans-Regular.ttf" "$STAGE/assets/art/"
 cp "$ROOT_DIR/dist/pcvr/art/NotoSans-Bold.ttf" "$STAGE/assets/art/"
-if [[ -f "$ROOT_DIR/steam-frame/art/logo.png" ]]; then
-    cp "$ROOT_DIR/steam-frame/art/logo.png" "$STAGE/assets/art/"
+if [[ -f "$LOGO" ]]; then
+    cp "$LOGO" "$STAGE/assets/art/logo.png"
 fi
 MODELS_CACHE="${AZAHAR_QUEST_MODELS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/azahar-quest-models}"
 if [[ -z "${AZAHAR_RELEASE:-}" && -d "$MODELS_CACHE" ]]; then
@@ -92,8 +113,15 @@ for ofl in "$ROOT_DIR"/dist/pcvr/art/NotoSans-*.txt; do
     if [[ -f "$ofl" ]]; then cp "$ofl" "$STAGE/assets/licenses/"; fi
 done
 
+if [[ "$APP" == uprising ]]; then # what else is linked into it, as steam-frame/uprising/package.sh has it
+    cp "$ROOT_DIR"/src/frame_xr/menu/licenses/{GoogleSansFlex-OFL,MaterialSymbols-LICENSE}.txt \
+        "$ROOT_DIR"/src/uprising_vr/look/licenses/{PlayfairDisplaySC,Montserrat}-OFL.txt \
+        "$ROOT_DIR/steam-frame/uprising/licenses/UprisingHack-LICENSE.txt" "$STAGE/assets/licenses/"
+    cp "$ROOT_DIR/externals/astcenc/LICENSE.txt" "$STAGE/assets/licenses/astcenc-LICENSE.txt"
+fi
+
 LIB_DST="$STAGE/apk/lib/arm64-v8a"
-cp "$BUILD_DIR/src/citra_qt/libazahar_quest.so" "$LIB_DST/"
+cp "$BUILD_DIR/$PROGRAM" "$LIB_DST/"
 cp "$OPENXR_DIR/prefab/modules/openxr_loader/libs/android.arm64-v8a/libopenxr_loader.so" "$LIB_DST/"
 cp "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$LIB_DST/"
 
@@ -124,12 +152,12 @@ done
 # programs from its library folder alone.
 ANDROID_NDK_ROOT="$NDK_DIR" "$ANDROID_DIR/build-7zip.sh" "$LIB_DST/lib7zz.so" "$STAGE/assets/licenses"
 
-# Strip libazahar_quest.so in the APK to keep APK size small (unstripped copy stays in build dir for symbols).
-"$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$LIB_DST/libazahar_quest.so"
+# Strip the program in the APK to keep APK size small (unstripped copy stays in build dir for symbols).
+"$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$LIB_DST/$(basename "$PROGRAM")"
 
 # The XR Elite's manifest: Android 10, the Khronos immersive category, HTC's controllers.
 MANIFEST="$STAGE/AndroidManifest.xml"
-cp "$ANDROID_DIR/AndroidManifest.xml" "$MANIFEST"
+cp "$MANIFEST_IN" "$MANIFEST"
 if [[ "$FLAVOR" == xrelite ]]; then
     sed -i \
         -e 's/android:minSdkVersion="32"/android:minSdkVersion="29"/' \
@@ -147,7 +175,22 @@ if [[ "$FLAVOR" == xrelite ]]; then
     fi
 fi
 
+if [[ "$APP" == uprising ]]; then
+    # The program and the files beside it: nobody's home folder.
+    if grep -rlaF '/home/' "$LIB_DST/$(basename "$PROGRAM")" "$STAGE/assets" "$MANIFEST"; then
+        echo "error: /home/ paths in the files above" >&2
+        exit 1
+    fi
+fi
+
 echo "[4/5] Linking APK resources & packaging..."
+RES=()
+if [[ -n "${ICON:-}" ]]; then
+    mkdir -p "$STAGE/res/mipmap-xxxhdpi"
+    cp "$ICON" "$STAGE/res/mipmap-xxxhdpi/icon.png"
+    "$BUILD_TOOLS/aapt2" compile --dir "$STAGE/res" -o "$STAGE/res.zip"
+    RES=("$STAGE/res.zip")
+fi
 "$BUILD_TOOLS/aapt2" link \
     -o "$STAGE/unaligned.apk" \
     -I "$ANDROID_JAR" \
@@ -157,7 +200,8 @@ echo "[4/5] Linking APK resources & packaging..."
     --target-sdk-version 34 \
     --version-code "$VERSION_CODE" \
     --version-name "$VERSION" \
-    --replace-version
+    --replace-version \
+    "${RES[@]}"
 
 cp "$STAGE/dex/classes.dex" "$STAGE/apk/"
 (cd "$STAGE/apk" && zip -q -r -u "$STAGE/unaligned.apk" classes.dex lib)

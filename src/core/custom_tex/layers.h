@@ -160,6 +160,8 @@ std::string StatePath(const std::string& load_dir, u64 title_id);
 /// AzaharFrame texrow: packs in the title's texture-packs folder are saved by folder name (moving
 /// the user folder keeps the list); absolute paths (other places, older lists) are read too.
 std::optional<State> ReadSaved(const std::string& load_dir, u64 title_id);
+/// The same of a list wherever it is (another app's).
+std::optional<State> ReadSavedAt(const std::string& file);
 bool WriteSaved(const std::string& load_dir, u64 title_id, const State& state);
 /// The canonical folder load/textures/<TID> resolves to, "" when there is none.
 std::string Linked(const Paths& paths, u64 title_id);

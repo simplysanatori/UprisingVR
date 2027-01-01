@@ -3,18 +3,20 @@
 // Refer to the license.txt file included.
 
 #include <algorithm> // AzaharFrame kiugrid, kiumark
-#include <cctype>
-#include <cstdlib>
 #include <atomic>
 #include <bit>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <mutex> // AzaharFrame kiuhs3a
 #include <numbers>
 #include <string>
 #include "common/frame_emu_poll.h"
 #include "common/frame_test_switches.h"
+#include "common/frame_way.h" // AzaharVR
+#include "common/guest_refresh.h" // AzaharVR
 #include "common/logging/log.h"
 #include "common/settings.h" // AzaharFrame kiutoggles: Third Person
 #include "core/core.h"
@@ -24,28 +26,33 @@
 #include "core/memory.h"
 #include "frame_xr/auto_shape.h" // AzaharFrame kiufix2
 #include "frame_xr/frame_xr.h"
+#include "frame_xr/input/kiu_dodge.h"
 #include "frame_xr/input/kiu_hooks.h"
 #include "frame_xr/input/kiu_model.h" // AzaharFrame kiu133
-#include "frame_xr/input/kiu_room.h" // AzaharFrame kiuvr
-#include "frame_xr/kiu_camera_tap.h" // AzaharFrame kiucam
+#include "frame_xr/input/kiu_room.h"  // AzaharFrame kiuvr
+#include "frame_xr/kiu_camera_tap.h"  // AzaharFrame kiucam
+#include "frame_xr/kiu_cutscene.h"    // AzaharFrame kiu140
+#include "frame_xr/kiu_effects.h"     // AzaharVR
 #include "frame_xr/kiu_first_person.h"
 #include "frame_xr/kiu_hooks.h"
+#include "frame_xr/kiu_hud2.h"        // AzaharFrame kiuhud2
 #include "frame_xr/kiu_pit_opacity.h" // AzaharFrame kiu133
-#include "frame_xr/kiu_turn.h" // AzaharFrame kiufov
-#include "frame_xr/menu/angels_aim_tab.h" // AzaharFrame kiu60: its toasts
-#include "frame_xr/kiu_scan.h"
-#include "frame_xr/test_switches.h"
-#include "frame_xr/kiu_cutscene.h" // AzaharFrame kiu140
-#include "frame_xr/kiu_ui.h" // AzaharFrame kiu1s
-#include "frame_xr/kiu_hud2.h" // AzaharFrame kiuhud2
 #include "frame_xr/kiu_powers_live.h" // AzaharFrame kiupowers
-#include "frame_xr/kiu_talk.h" // AzaharFrame kiutalk
-#include "video_core/kiu_hud.h" // AzaharFrame kiu1s
-#include "video_core/kiu_powers.h" // AzaharFrame kiupowers
-#include "video_core/kiu_clear.h" // AzaharFrame kiuhs3
-#include "video_core/kiu_sky.h"   // AzaharVR
-#include "video_core/kiu_sheets.h" // AzaharFrame kiu140
+#include "frame_xr/kiu_scan.h"
+#include "frame_xr/kiu_scene.h"           // AzaharVR
+#include "frame_xr/kiu_talk.h"            // AzaharFrame kiutalk
+#include "frame_xr/kiu_turn.h"            // AzaharFrame kiufov
+#include "frame_xr/kiu_ui.h"              // AzaharFrame kiu1s
+#include "frame_xr/menu/angels_aim_tab.h" // AzaharFrame kiu60: its toasts
+#include "frame_xr/test_switches.h"
+#include "video_core/kiu_clear.h"          // AzaharFrame kiuhs3
+#include "video_core/kiu_hud.h"            // AzaharFrame kiu1s
+#include "video_core/kiu_powers.h"         // AzaharFrame kiupowers
+#include "video_core/kiu_screen_texture.h" // AzaharVR
+#include "video_core/kiu_sheets.h"         // AzaharFrame kiu140
+#include "video_core/kiu_sky.h"            // AzaharVR
 #include "video_core/kiu_view_tap.h"
+#include "video_core/vr_gaze.h"        // AzaharFrame kiutip
 #include "video_core/vr_view_matrix.h" // AzaharVR: NarrowShapeFor
 
 // AzaharFrame kiuhook (kiu_hooks.h)
@@ -78,6 +85,9 @@ constexpr const char* kSwitchGroupKeep = "AZAHARFRAME_KIU_GROUP_KEEP";
 constexpr const char* kSwitchNoFollow = "AZAHARFRAME_KIU_NO_FOLLOW";
 constexpr const char* kSwitchNoPlayerShadow = "AZAHARFRAME_KIU_NO_PLAYER_SHADOW"; // kiuperf
 constexpr const char* kSwitchFp2d = "AZAHARFRAME_KIU_FP_2D"; // AzaharFrame kiu2d
+constexpr const char* kSwitchWholePass = "AZAHARFRAME_KIU_WHOLE_PASS"; // AzaharVR
+constexpr const char* kSwitchScreenTexture = "AZAHARFRAME_KIU_SCREEN_TEXTURE"; // AzaharVR
+constexpr const char* kSwitchWideFactor = "AZAHARFRAME_KIU_WIDE_FACTOR"; // AzaharVR
 constexpr const char* kSwitchClear = "AZAHARFRAME_KIU_CLEAR"; // AzaharFrame kiuhs3
 constexpr const char* kSwitchReticleSize = "AZAHARFRAME_KIU_RETICLE_SIZE"; // AzaharFrame kiu131
 constexpr const char* kSwitchReticleTexture = "AZAHARFRAME_KIU_RETICLE_TEX";
@@ -85,6 +95,14 @@ constexpr const char* kSwitchSheets = "AZAHARFRAME_KIU_SHEETS"; // AzaharFrame k
 constexpr const char* kSwitchSheetsOut = "AZAHARFRAME_KIU_SHEETS_OUT"; // AzaharFrame kiu140
 constexpr const char* kSwitchSheetsSky = "AZAHARFRAME_KIU_SHEETS_SKY"; // AzaharFrame kiu140
 constexpr const char* kSwitchTrace = "AZAHARFRAME_KIU_HOOK_TRACE";
+// What 60 FPS needs besides the loader's words, on with it; =0 takes one out (live).
+constexpr const char* kSwitch60Fades = "AZAHARFRAME_KIU_60FPS_FADES";
+constexpr const char* kSwitch60Items = "AZAHARFRAME_KIU_60FPS_ITEMS";
+// The dodge button (kiu_dodge.h; vr_kiu_dodge): =1 puts its stubs in without the setting, =0 keeps
+// them out; _PRESS: each new value is a press.
+constexpr const char* kSwitchDodge = "AZAHARFRAME_KIU_DODGE";
+constexpr const char* kSwitchDodgePress = "AZAHARFRAME_KIU_DODGE_PRESS";
+constexpr const char* kSwitchAirHits = "AZAHARFRAME_KIU_AIR_HITS"; // =0: Pit's flash in the air
 // AzaharFrame kiu1s: the single screen's, all off by default (KIU_HOOKS.md, "Single screen").
 constexpr const char* kSwitchPage = "AZAHARFRAME_KIU_PAGE";
 constexpr const char* kSwitchHudExact = "AZAHARFRAME_KIU_HUD_EXACT";
@@ -97,8 +115,13 @@ constexpr const char* kSwitchHud2Trace = "AZAHARFRAME_KIU_HUD2_TRACE";
 // AzaharFrame kiuhud: test aids (video_core/kiu_view_tap.h).
 constexpr const char* kSwitchHudCensus = "AZAHARFRAME_KIU_HUD_CENSUS";
 constexpr const char* kSwitchHudCost = "AZAHARFRAME_KIU_HUD_COST";
+// AzaharFrame kiutip
+constexpr const char* kSwitchLoadingTip = "AZAHARFRAME_KIU_LOADING_TIP"; ///< 0: the tip as it was
+constexpr const char* kSwitchWordsTrace = "AZAHARFRAME_KIU_WORDS_TRACE";
 // AzaharFrame kiuvr (kiu_first_person.h)
 constexpr const char* kSwitchFpTrace = "AZAHARFRAME_KIU_FP_TRACE";
+/// AzaharVR: the battle's picture this wide over high (1.7778), by the game camera's shape alone.
+constexpr const char* kSwitchShape = "AZAHARFRAME_KIU_SHAPE";
 constexpr const char* kSwitchFpProbe = "AZAHARFRAME_KIU_FP_PROBE";
 /// The eye above the player's position in an air battle (he lies flat there), his own axes.
 constexpr KH::Vec3 kEyeOffsetAir{0.0f, 3.0f, 0.0f};
@@ -107,6 +130,7 @@ constexpr float kDegToRad = std::numbers::pi_v<float> / 180.0f;
 /// With no switch on, how often the player is looked for (to show him again after a save state
 /// that was made while he was hidden).
 constexpr uint32_t kIdleLookVBlanks = 60;
+constexpr int kBattleVBlanks = 90; ///< AzaharVR: a battle is over this long after its player went
 
 int64_t NowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -195,6 +219,7 @@ struct State {
     const Kernel::Process* process = nullptr;
     uint64_t title = 0;
     uint32_t run = 0; ///< Kiu::FirstPerson::RunCount() when this state began
+    uint32_t loads = 0; ///< AzaharVR: Common::FrameWay::LoadsSeen() then
     bool checked = false;
     bool code_ok = false;
     /// AzaharFrame kiuusa: the build whose code matched (code_ok), else the European one's.
@@ -217,6 +242,9 @@ struct State {
     /// (KiuModel::FindModel; 0: not found), and the VBlanks until the next look when it was not.
     uint32_t model_actor = 0;
     std::string draw_log_seen; ///< AzaharFrame kiu133: AZAHARFRAME_KIU_DRAW_LOG's last value
+    Input::KiuDodge::Request dodge; ///< the dodge button's flags for the stubs
+    std::string dodge_press_seen;   ///< AZAHARFRAME_KIU_DODGE_PRESS's last value
+    uint32_t dodge_test_presses = 0;
     int64_t draw_log_until = 0;
     uint32_t model_off = 0;
     int model_retry = 0;
@@ -234,13 +262,27 @@ struct State {
     Ui::SteadyMenu ui_menu;
     Ui::SteadyMenu ui_weapon_menu; ///< the same, read whatever the switches say (the weapon)
     int menu_up = Ui::kNoMenu; ///< as said to the view
+    Ui::AsksOutside ui_asks;   ///< AzaharVR
+    Ui::AsksOutside shape_asks; ///< the same outside first person
+    bool ui_box = false;        ///< ui_asks, and no menu is up
+    Ui::Steady ui_stands;      ///< AzaharVR: a pause, or a box over a battle
     int powers_code = -1; ///< AzaharFrame kiupowers: as ui_code
+    int parts_code = -1;  ///< AzaharVR: the powers', for one screen
+    bool film_was = false; ///< AzaharVR: the How to Play film was on, on one screen
+    Ui::Steady parts;     ///< and whether the bottom screen has nothing but its parts
     int talk_code = -1;   ///< AzaharFrame kiutalk: as ui_code
     int hud2_code = -1;   ///< AzaharFrame kiuhud2: as ui_code
     std::string hud2_said; ///< its trace's last line
     uint32_t hud2_since = 0; ///< VBlanks since it was said
     std::vector<Hud2::Run> hud2_runs;
     Hud2::Tracker hud2_tracker;
+    int effects_code = -1; ///< AzaharVR: as ui_code
+    int ailments_code = -1;
+    Kiu::Effects::Tracker effects_tracker;
+    std::vector<Kiu::Effects::Entry> effects;
+    VideoCore::KiuEffects::List effects_shown; ///< the last that could be read
+    std::string effects_said;
+    int effects_missed = 0; ///< VBlanks since the list could be read
     bool hud2_told = false;
     bool powers_told = false;
     Kiu::EventWatch event_watch;
@@ -251,11 +293,57 @@ struct State {
     /// the game's own shape once known.
     uint32_t wide_asked_bits = 0;
     float game_aspect = 0.0f;
+    // AzaharVR: a battle's picture wider than the game's own, outside first person (WidePicture).
+    Kiu::EventWatch shape_event; ///< the game's own cutscene
+    bool shape_in = false;       ///< the battle camera has it
+    Ui::Steady shape_page, shape_film;
+    Ui::SteadyMenu shape_menu;
+    Ui::Steady shape_pause, shape_pause_away;
+    Ui::Steady below_unknown; // UnknownBelow
+    bool practice = false;    // the Practice Range or Try It!, with their arrow
+    Hud2::PauseShows pause_shows{};
+    int pause_other = 0;      // for so many VBlanks the pause has had a page that isn't known
+    int panel_bare = 0; ///< for so many VBlanks Angel's Aim's panel has had no parts laid out
+    bool room_there = false;  // a room's battle, from its stage's coming up on
+    bool shape_own_film = false;
+    int shape_menu_up = Ui::kNoMenu;
+    // AzaharVR: a menu on one screen (MenuOnOneScreen).
+    Kiu::Scene::Watch menu_scene;
+    int menu_laid = Ui::kNoMenu;
+    float menu_wide = 0.0f;
+    int menu_held = 0; ///< VBlanks since there was one
+    int menu_again = 0;
+    bool menu_dialog = false; ///< the game's 2D box was up as it was laid out
+    int menu_alone = 0;       ///< VBlanks since then without any
+    int menu_waits = 0; ///< VBlanks that Angel's Aim's has not been laid out (PageInAngelsAim)
+    int battle_vblanks = 0;
+    // AzaharVR: a room's battle (ReadRoom).
+    VideoCore::KiuHud2::Together room_now = VideoCore::KiuHud2::Together::None;
+    KH::InRoom in_room;
+    KH::RoomBattle room_battle; ///< FrameWay::Picture::room
+    Ui::Steady room_goes;    ///< to a stage or a menu
+    Ui::Steady room_page;    ///< the arena's Options
+    bool match_ui = false;   ///< the match's own HUD was on view at the last VBlank
+    bool room_loads = false; ///< its stage loads: the game says so only as that begins
 };
 
 State& TheState() {
     static State state;
     return state;
+}
+
+/// AzaharVR: how many times as wide as the game's own the battle's picture is to be (1: as it is):
+/// the way's (common/frame_way.h), the switch wins. Not in first person, whose camera has the
+/// headset's shape.
+float ShapeFactor(bool first_person) {
+    if (first_person) {
+        return 1.0f;
+    }
+    float shape = Common::FrameWay::Shape();
+    if (const auto text = Switch(kSwitchShape)) {
+        shape = KH::ParseFloats(text->c_str(), &shape, 1) == 1 ? shape : 0.0f;
+    }
+    return shape > 0.0f ? shape / AutoShape::kAspect3ds : 1.0f;
 }
 
 void Note(State& s, const std::string& note) {
@@ -277,9 +365,10 @@ std::string Text(const KH::Quat& q) {
     return fmt::format("({:.4f}, {:.4f}, {:.4f}, {:.4f})", q.x, q.y, q.z, q.w);
 }
 
-/// In Flat no XR thread reads the switches file again: this hook does, once a second.
+/// In Flat the XR thread doesn't read the switches file again (it only does in a session, also
+/// where the runtime is up): this hook does, once a second.
 void PollSwitchesInFlat(State& s, int64_t host_now) {
-    if (FrameXr::IsStarted() || host_now - s.poll_ns < 1'000'000'000) {
+    if (FrameXr::VrShowing() || host_now - s.poll_ns < 1'000'000'000) {
         return;
     }
     s.poll_ns = host_now;
@@ -542,14 +631,98 @@ void UiQuiet(State& s) {
     s.ui_menu = {};
     s.menu_up = Ui::kNoMenu;
     Kiu::FirstPerson::SetBattleUi(false, false);
+    Kiu::FirstPerson::SetButtonsPanel(Kiu::FirstPerson::ButtonsPanel::None);     // AzaharVR
+    Kiu::FirstPerson::SetPlaysOther(false);
+    VideoCore::KiuHud::g_moment.loading.store(false, std::memory_order_relaxed); // AzaharFrame kiutip
     Kiu::FirstPerson::SetPortraits(Kiu::FirstPerson::PortraitState::Off);
     Kiu::FirstPerson::SetMenu(Ui::kNoMenu, false);
+    s.ui_asks = {}; // AzaharVR
+    s.ui_box = false;
+    s.ui_stands = {};
+    Kiu::FirstPerson::SetAsks(false);
     VideoCore::KiuHud::g_batch.Set({});
     VideoCore::KiuHud2::g_live.SetPieces({}); // AzaharFrame kiuhud2
+    VideoCore::KiuEffects::g_live.Set({});    // AzaharVR
+}
+
+/// AzaharFrame kiutip: Midstage Loading, for the draws of this VBlank on (kiu_hud.h Moment).
+void TipState(State& s, const KH::GameMemory& mem, const Ui::State& now, bool battle) {
+    auto& moment = VideoCore::KiuHud::g_moment;
+    const bool loading =
+        s.ui_code != 0 && Ui::MidstageLoading(mem) && !SwitchIs(kSwitchLoadingTip, "0");
+    if (loading != moment.loading.exchange(loading, std::memory_order_relaxed)) {
+        LOG_INFO(Frontend, "xr: Kid Icarus hooks: Midstage Loading {} (battle UI {}, menu {}, wide camera {})",
+                 loading ? "on: its tip at the subtitles' place" : "off", now.known, now.menu, battle);
+    }
+    auto& words = VideoCore::KiuHud::g_words_trace;
+    words.on.store(SwitchIs(kSwitchWordsTrace, "1"), std::memory_order_relaxed);
+    if (words.on.load(std::memory_order_relaxed)) {
+        const float half = VideoCore::Gaze::g_half_tan_y.load(std::memory_order_relaxed);
+        const float pitch = std::atan(VideoCore::Gaze::g_middle_tan_y.load(std::memory_order_relaxed));
+        const auto deg = [&](float up) { return (std::atan(up * half) + pitch) / kDegToRad; };
+        std::string line;
+        for (const auto& w : words.Take()) {
+            line += fmt::format(" | {} {:08X} {:.1f}..{:.1f} mid {:.1f} across {:.2f} a {:.2f}", w.kind,
+                                w.picture, deg(w.low), deg(w.high), 0.5f * (deg(w.low) + deg(w.high)),
+                                w.across, w.alpha);
+        }
+        if (!line.empty()) {
+            LOG_INFO(Frontend, "words: battle {} known {} shown {} page {} menu {} talk {} below {} loading {} cut {} place {}{}",
+                     battle, now.known, now.shown, now.page, now.menu, now.talk, now.talk_below, loading,
+                     s.cutscene, VideoCore::KiuHud::g_live.on.load(std::memory_order_relaxed), line);
+        }
+    }
+}
+
+/// AzaharVR: a battle's picture, and it isn't known what the bottom screen has (Hud2::KnowsBelow).
+bool UnknownBelow(State& s, const KH::GameMemory& mem, const Ui::State& ui, bool battle) {
+    uint32_t stage = Hud2::kNoStage;
+    Hud2::Fields f;
+    bool unknown = false;
+    s.practice = false;
+    if (battle && ui.known && ui.shown) {
+        f = Hud2::ReadFields(mem, ui.context);
+        mem.Read32(Hud2::kStage, stage);
+        unknown = !Hud2::KnowsBelow(stage, s.room_there, ui, f);
+        s.practice = !unknown && Hud2::IsPractice(stage, f);
+    }
+    const bool was = s.below_unknown.On(), now = s.below_unknown.Update(unknown);
+    if (now != was) {
+        LOG_INFO(
+            Frontend,
+            "xr: Kid Icarus hooks: the bottom screen {} (stage {:X}, room {}, flags {:X} and {:X})",
+            now ? "is needed: not a chapter's" : "is known again", stage, s.room_there,
+            ui.raw_flags, f.flags);
+    }
+    return now;
+}
+
+/// AzaharVR: what the pause has below (Hud2::PauseHere). Its plates slide in and out, so Other not
+/// at once.
+Hud2::PauseShows PauseNow(State& s, const KH::GameMemory& mem, bool paused, bool away) {
+    using Shows = Hud2::PauseShows;
+    constexpr int kSlides = 20;
+    std::vector<Hud2::Run> runs;
+    if (!paused || away || !s.ui.paused) {
+        s.pause_other = 0;
+        s.pause_shows = Shows::Own;
+    } else if (Hud2::BottomRuns(mem, s.ui.context, runs) && !runs.empty()) {
+        const Shows now = Hud2::PauseHere(runs);
+        s.pause_other = now == Shows::Other ? std::min(s.pause_other + 1, kSlides) : 0;
+        if (now != Shows::Other || s.pause_other == kSlides) {
+            s.pause_shows = now;
+        }
+    }
+    return s.pause_shows;
+}
+
+/// AzaharVR: no menu and nothing of a battle's under a box of the game's: Scene::kBox.
+bool BoxAlone(const Ui::State& now, int menu) {
+    return menu == Ui::kNoMenu && !(now.known && now.shown) && !now.paused;
 }
 
 /// AzaharFrame kiu1s: what the game's battle UI shows (kiu_ui.h), for the switches that ask.
-void ReadUi(State& s, const KH::GameMemory& mem, bool battle) {
+void ReadUi(State& s, KH::GameMemory& mem, bool battle) {
     const auto menus_text = Switch(kSwitchMenuScreens);
     const auto which_menus =
         Kiu::FirstPerson::MenuScreensFor(menus_text ? menus_text->c_str() : nullptr);
@@ -591,10 +764,13 @@ void ReadUi(State& s, const KH::GameMemory& mem, bool battle) {
             s.ui_code != 0 ? Ui::Menu(mem, usa ? Ui::kMenuUsaRev1 : Ui::kMenuEur) : Ui::kNoMenu;
         const int steady = s.ui_weapon_menu.Update(raw);
         Kiu::CameraTap::SetGameUi( // AzaharFrame kiucam
-            s.ui_code != 0 && battle &&
-                Ui::Read(mem, usa ? Ui::kMenuUsaRev1 : Ui::kMenuEur).paused,
+            s.ui_code != 0 && battle && Ui::Read(mem, usa ? Ui::kMenuUsaRev1 : Ui::kMenuEur).paused,
             steady != Ui::kNoMenu);
-        const bool hidden = Kiu::FirstPerson::WeaponHiddenFor(steady, battle);
+        const auto up = Kiu::FirstPerson::ButtonsPanelNow(); // AzaharVR
+        const bool hidden = Kiu::FirstPerson::WeaponHiddenFor(steady, battle) ||
+                            Kiu::FirstPerson::Asks() ||
+                            (up != Kiu::FirstPerson::ButtonsPanel::None &&
+                             up != Kiu::FirstPerson::ButtonsPanel::Below);
         if (hidden != Kiu::FirstPerson::WeaponHidden()) {
             LOG_INFO(Frontend, "xr: Kid Icarus hooks: the weapon in the hand {}",
                      hidden ? "hidden (a menu of the game)" : "shown again");
@@ -612,12 +788,28 @@ void ReadUi(State& s, const KH::GameMemory& mem, bool battle) {
     const bool is_paused = s.ui_pause.Update(now.paused);
     Kiu::FirstPerson::SetBattleUi(page && is_page, pause && is_paused && battle,
                                   !battle && now.menu == Ui::kMenuHub);
+    // AzaharVR: buttons on the bottom screen alone, and a box to answer: only with ways.
+    const bool ways = Common::FrameWay::HasWays();
+    const bool box = ways && Ui::DialogsDraw(mem, Ui::kDialogsAsk);
+    // In a room, and while another plays a cutscene, the wide camera is out; the pause is the same.
+    const bool other_battle = ways && !battle && s.ui_weapon_menu.Now() == Ui::kNoMenu &&
+                              (KH::PlaysAnother(mem) || s.in_room.there);
+    const auto panel =
+        ways
+            ? Kiu::FirstPerson::ButtonsPanelFor(
+                  Kiu::FirstPerson::BottomScreenNow().mode == Kiu::FirstPerson::BottomScreen::Wrist,
+                  battle || other_battle, s.ui_weapon_menu.Now(),
+                  s.ui_stands.Update(now.paused || box), now.pause_away && !box,
+                  UnknownBelow(s, mem, now, battle) || s.practice)
+            : Kiu::FirstPerson::ButtonsPanel::None;
+    Kiu::FirstPerson::SetButtonsPanel(panel);
+    Kiu::FirstPerson::SetPlaysOther(other_battle);
+    TipState(s, mem, now, battle);
     const bool pictures = s.ui_pictures.Update(now.pictures);
     // The pause and menu panels' layer is there whenever the view is (LayerFor).
     Kiu::FirstPerson::SetPortraits(Kiu::FirstPerson::LayerFor(
-        Kiu::FirstPerson::PortraitsFor(portraits, battle, pictures,
-                                       now.paused || s.ui_pause.On()),
-        pause || menu_panel));
+        Kiu::FirstPerson::PortraitsFor(portraits, battle, pictures, now.paused || s.ui_pause.On()),
+        pause || menu_panel || ways));
     if (!menu_screens) {
         s.ui_menu = {}; // switched off with a menu up: nothing kept for the next time
     }
@@ -629,6 +821,20 @@ void ReadUi(State& s, const KH::GameMemory& mem, bool battle) {
         s.menu_up = menu;
     }
     Kiu::FirstPerson::SetMenu(menu, menu_panel);
+    // AzaharVR: a box to answer with no menu up, as before the title, and How to Play's films,
+    // flat pictures with their Quit below: only with ways.
+    const bool film =
+        ways && !battle && now.known && now.shown && Hud2::OnFilm(mem, now.context);
+    if (film) { // it covers nothing there: held
+        Hud2::FilmQuit(mem, now.context, true);
+    }
+    s.ui_box = s.ui_asks.Update(box, battle) && BoxAlone(now, menu) && !other_battle;
+    const bool asks = s.ui_asks.On() || film;
+    if (asks != Kiu::FirstPerson::Asks()) {
+        LOG_INFO(Frontend, "xr: Kid Icarus hooks: {} {}",
+                 film ? "a film of How to Play" : "a box of the game's", asks ? "up" : "gone");
+    }
+    Kiu::FirstPerson::SetAsks(asks, film, s.ui_box);
     VideoCore::KiuHud::Batch batch;
     if (exact && battle) {
         batch = {now.vertex_base, now.index_offset, now.quads};
@@ -654,15 +860,70 @@ void ReadUi(State& s, const KH::GameMemory& mem, bool battle) {
     s.ui = now;
 }
 
+/// AzaharVR: what is at work on Pit and how long it still is (kiu_effects.h), for a program that
+/// asks. `hud`: the battle's own pieces are there (no pause, page or film).
+void ReadEffects(State& s, const KH::GameMemory& mem, bool hud) {
+    auto& live = VideoCore::KiuEffects::g_live;
+    if (!hud || !live.wanted.load(std::memory_order_relaxed)) {
+        live.Set({});
+        s.effects_shown = {};
+        s.effects_tracker.Gap();
+        return;
+    }
+    if (s.effects_code < 0) {
+        s.effects_code =
+            Kiu::Effects::CodeMatches(mem, s.build == &Input::KiuTurn::kBuildUsaRev1) ? 1 : 0;
+        LOG_INFO(Frontend, "xr: Kid Icarus hooks: what is at work: {}",
+                 s.effects_code != 0 ? "its code matches" : "off: the game's code differs");
+        s.ailments_code =
+            Kiu::Effects::AilmentCodeMatches(mem, s.build == &Input::KiuTurn::kBuildUsaRev1) ? 1 : 0;
+        LOG_INFO(Frontend, "xr: Kid Icarus hooks: what enemies did to Pit: {}",
+                 s.ailments_code != 0 ? "its code matches" : "off: the game's code differs");
+    }
+    if (s.effects_code == 0 && s.ailments_code == 0) {
+        return;
+    }
+    s.effects.clear();
+    if (s.effects_code != 0 && !Kiu::Effects::Read(mem, s.effects)) {
+        // The game is at it: a VBlank later. Set again: with one screen UiQuiet clears it each VBlank.
+        if (++s.effects_missed > 30) {
+            s.effects_shown = {};
+        }
+        live.Set(s.effects_shown);
+        return;
+    }
+    s.effects_missed = 0;
+    if (s.ailments_code != 0) {
+        Kiu::Effects::ReadAilments(mem, s.effects);
+    }
+    const auto list = s.effects_tracker.Update(s.effects);
+    s.effects_shown = list;
+    live.Set(list);
+    std::string line; // as one comes or goes
+    for (std::size_t i = 0; i < list.count; ++i) {
+        line += fmt::format(" {}{}", list.at[i].ailment ? "a" : "", list.at[i].icon);
+    }
+    if (line != s.effects_said) {
+        LOG_INFO(Frontend, "xr: Kid Icarus hooks: at work:{}{}", line.empty() ? " nothing" : line,
+                 list.count != 0 ? fmt::format(" ({:.2f} of {:.2f} s)", list.at[list.count - 1].left,
+                                               list.at[list.count - 1].whole)
+                                 : "");
+        s.effects_said = line;
+    }
+}
+
 /// AzaharFrame kiuhud2: the bottom screen's HUD (kiu_hud2.h): its trace, a line when what the
 /// fields and the bottom pass's runs say changes (log only).
-void ReadHud2(State& s, const KH::GameMemory& mem, bool battle) {
-    const Hud2::Asked asked = Hud2::AskedNow();
+void ReadHud2(State& s, const KH::GameMemory& mem, bool battle, bool words_on_top = false) {
+    Hud2::Asked asked = Hud2::AskedNow();
+    asked.words_on_top = words_on_top; // AzaharVR: one screen
     const bool trace = SwitchIs(kSwitchHud2Trace, "1");
     if (!asked.on && !trace) {
         if (std::exchange(s.hud2_told, false)) {
             VideoCore::KiuHud2::g_live.SetPieces({});
             VideoCore::KiuHud2::g_live.SetBatch({});
+            VideoCore::KiuEffects::g_live.Set({}); // AzaharVR
+            s.effects_tracker.Gap();
             s.hud2_tracker = {};
         }
         s.hud2_said.clear();
@@ -683,6 +944,7 @@ void ReadHud2(State& s, const KH::GameMemory& mem, bool battle) {
     }
     const Hud2::Pieces pieces = s.hud2_tracker.Update(asked, battle, s.ui, f, s.hud2_runs, runs);
     VideoCore::KiuHud2::g_live.SetPieces(pieces);
+    ReadEffects(s, mem, asked.on && Hud2::InTheFight(battle, s.ui, f));
     // The rasterizer keeps the pieces' own draws (renderer_vulkan/vk_kiu_hud2.h) of these quads.
     VideoCore::KiuHud2::g_live.SetBatch(asked.on && s.ui.known && s.ui.shown
                                             ? VideoCore::KiuHud::Batch{s.ui.vertex_base,
@@ -772,6 +1034,238 @@ void ReadPowers(State& s, const KH::GameMemory& mem, bool playing) {
     s.powers_told = true;
 }
 
+/// AzaharVR: what the battle UI shows, for a picture wider than the game's own: its 2D batch (the
+/// HUD's draws told exactly, video_core/kiu_hud.h g_wide). True: a page or a menu has the top
+/// screen, laid out for the game's own shape. After CutsceneOff, which clears the batch.
+bool WideUi(State& s, const KH::GameMemory& mem, bool in_room) {
+    const bool usa = s.build == &Input::KiuTurn::kBuildUsaRev1;
+    if (s.ui_code < 0) {
+        s.ui_code = Ui::CodeMatches(mem, usa) ? 1 : 0;
+    }
+    Ui::State now =
+        s.ui_code != 0 ? Ui::Read(mem, usa ? Ui::kMenuUsaRev1 : Ui::kMenuEur) : Ui::State{};
+    // Together's practice arena: the page is the match's rules along the top of its battle.
+    const bool rules = now.page && in_room &&
+                       Hud2::RoomOf(true, now, Hud2::ReadFields(mem, now.context)) ==
+                           VideoCore::KiuHud2::Together::Arena;
+    now.page &= !rules;
+    VideoCore::KiuHud::g_wide.rules.store(rules, std::memory_order_relaxed);
+    s.ui = now;
+    VideoCore::KiuHud::g_batch.Set({now.vertex_base, now.index_offset, now.quads});
+    const auto census = Switch(kSwitchHudCensus);
+    VideoCore::Immersive::g_hud_census.store(
+        census ? static_cast<uint32_t>(std::strtoul(census->c_str(), nullptr, 10)) & 0xFFFFu : 0u,
+        std::memory_order_relaxed);
+    const bool page = s.shape_page.Update(now.page);
+    s.shape_menu_up = s.shape_menu.Update(now.menu);
+    return page || s.shape_menu_up != Ui::kNoMenu;
+}
+
+/// AzaharVR: one screen in a battle (common/frame_way.h one_screen): what the bottom screen's parts
+/// are, read as for Angel's Aim, and their draws' batch. True: there is nothing else on it, so it
+/// need not be shown. After WideUi, which reads the battle UI.
+/// `battle`: one whose bottom screen is known.
+bool ReadParts(State& s, KH::GameMemory& mem, bool battle, bool words_on_top, bool& film) {
+    namespace One = VideoCore::KiuOneScreen;
+    film = !battle && s.ui.known && s.ui.shown && Hud2::OnFilm(mem, s.ui.context);
+    auto& live = VideoCore::KiuHud2::g_live;
+    const bool wake = live.quit_wake.exchange(false, std::memory_order_relaxed) || !s.film_was;
+    live.quit.store(film ? Hud2::FilmQuit(mem, s.ui.context, wake) : 0.0f,
+                    std::memory_order_relaxed);
+    s.film_was = film;
+    const bool there = battle || film;
+    One::g_on.store(there, std::memory_order_relaxed);
+    const bool usa = s.build == &Input::KiuTurn::kBuildUsaRev1;
+    ReadHud2(s, mem, battle, words_on_top);
+    Kiu::Talk::Publish(mem, there ? s.ui : Ui::State{}, s.talk_code, usa,
+                       SwitchIs(kSwitchUiTrace, "1"));
+    if (s.parts_code < 0) {
+        s.parts_code = Kiu::Powers::CodeMatches(mem, usa) ? 1 : 0;
+        LOG_INFO(Frontend, "xr: Kid Icarus hooks: one screen: {}",
+                 s.parts_code != 0 ? "the powers' code matches" : "off: the game's code differs");
+    }
+    const Hud2::Fields f = there && s.hud2_code > 0 && s.ui.known && s.ui.shown
+                               ? Hud2::ReadFields(mem, s.ui.context)
+                               : Hud2::Fields{};
+    live.back.store(battle && s.practice, std::memory_order_relaxed);
+    VideoCore::KiuHud::Batch powers;
+    if (battle && s.parts_code > 0 && f.known && f.powers_here && !s.ui.paused && !s.ui.page &&
+        Settings::values.vr_kiu_bottom_hud_items.GetValue()) {
+        powers = {s.ui.vertex_base, s.ui.index_offset, s.ui.quads};
+    }
+    VideoCore::KiuPowers::g_live.gold.store(true, std::memory_order_relaxed);
+    VideoCore::KiuPowers::g_live.Set(powers);
+    s.powers_told = true; // PowersOff clears it
+    const bool talk =
+        !Kiu::Talk::CutoutWanted() || (VideoCore::KiuTalk::g_live.GetExpected().known &&
+                                       !One::g_talk_differs.load(std::memory_order_relaxed));
+    const bool results = !there && Hud2::OnlyResults(s.ui, words_on_top);
+    return s.parts.Update(results ||
+                          (there && s.parts_code > 0 &&
+                           Hud2::OnlyPieces(s.ui, f, words_on_top, s.room_now) && talk)) &&
+           (there || results);
+}
+
+/// AzaharVR: a room's battle: which of its bottom screens is up, and whether the arena's Options
+/// are. Before the pages are laid out, whose parts aren't read as the battle's are.
+void ReadRoom(State& s, const KH::GameMemory& mem, bool in_room) {
+    const Hud2::Fields f =
+        in_room && s.ui.known && s.ui.shown ? Hud2::ReadFields(mem, s.ui.context) : Hud2::Fields{};
+    s.room_now = Hud2::RoomOf(in_room, s.ui, f);
+    const bool arena = s.room_now == VideoCore::KiuHud2::Together::Arena;
+    if (!arena) {
+        s.room_page = {};
+    } else if (std::vector<Hud2::Run> runs; Hud2::BottomRuns(mem, s.ui.context, runs)) {
+        s.room_page.Update(Hud2::OptionsButton(runs));
+    }
+    VideoCore::KiuHud2::g_live.room.store(
+        Common::FrameWay::OneScreen() ? s.room_now : VideoCore::KiuHud2::Together::None,
+        std::memory_order_relaxed);
+}
+
+void NoMenuOnOneScreen(State& s) {
+    // Also one from before a save state was loaded: `s` begins anew then.
+    if (s.menu_laid != Ui::kNoMenu || VideoCore::KiuMenu::g_live.On()) {
+        s.menu_laid = Ui::kNoMenu;
+        s.menu_scene.Clear();
+        VideoCore::KiuMenu::g_live.Set(nullptr);
+    }
+}
+/// AzaharVR: a menu's parts on one screen, laid out by the program that has it so
+/// (kiu_scene.h g_lay). How wide the picture is with them; 0: the menu is as the game shows it.
+/// `panel`: they float in Angel's Aim's view (KiuMenu::Table::panel). `page`: his menus out of the
+/// view (PageInAngelsAim).
+float MenuOnOneScreen(State& s, const KH::GameMemory& mem, int menu, bool battle, float wide,
+                      bool panel = false, bool page = false) {
+    auto& live = VideoCore::KiuMenu::g_live;
+    const Kiu::Scene::Lay lay = Kiu::Scene::g_lay.load(std::memory_order_acquire);
+    if (!lay || (!Common::FrameWay::OneScreen() && !panel && !page)) {
+        NoMenuOnOneScreen(s);
+        return 0.0f;
+    }
+    if (menu == Common::FrameWay::kNoPage) {
+        // Between a menu and the next, or a battle: its screens dark, as wide as before.
+        constexpr int kHold = 90;
+        if (battle || !live.On() || ++s.menu_held > kHold) {
+            NoMenuOnOneScreen(s);
+        }
+    } else {
+        const bool dialog = Ui::DialogsDraw(mem, Ui::kDialogsAsk);
+        if ((menu == Common::FrameWay::kPause || menu == Kiu::Scene::kRoomPause) && dialog) {
+            menu = Kiu::Scene::kPauseAsk;
+        }
+        // A menu that goes has its number for a while after its models: it stays laid out.
+        constexpr int kGoing = 20;
+        const int again = Kiu::Scene::g_lay_again.load(std::memory_order_relaxed);
+        if (s.menu_scene.Update(mem) || menu != s.menu_laid || wide != s.menu_wide ||
+            s.menu_held != 0 || again != s.menu_again || (live.On() && live.Panel() != panel) ||
+            dialog != s.menu_dialog) {
+            s.menu_again = again;
+            s.menu_dialog = dialog;
+            s.menu_alone = 0;
+            auto table = lay(menu, s.menu_scene.Now(), wide, panel, dialog, false);
+            if (table || !live.On() || menu != s.menu_laid || ++s.menu_held > kGoing) {
+                live.Set(std::move(table));
+                s.menu_held = 0;
+            }
+            s.menu_laid = menu;
+            s.menu_wide = wide;
+        } else if (live.lost.load(std::memory_order_relaxed)) {
+            live.Set(nullptr);
+        } else if (!live.On() && ++s.menu_alone == kGoing) { // something in it isn't known
+            live.Set(lay(menu, s.menu_scene.Now(), wide, panel, dialog, true));
+        }
+    }
+    const bool pause = menu == Common::FrameWay::kPause || menu == Kiu::Scene::kPracticePause;
+    live.page.store(menu, std::memory_order_relaxed);
+    live.outlined.store(!live.On() ? 0u
+                        : pause    ? Kiu::Scene::PauseRow(mem)
+                        : menu == Kiu::Scene::kRoomPause
+                            ? Kiu::Scene::PauseRow(mem, Kiu::Scene::kRoomPauseList)
+                            : Kiu::Scene::Outlined(mem, menu),
+                        std::memory_order_relaxed);
+    const auto table = live.Get();
+    return table ? table->wide : 0.0f;
+}
+
+/// AzaharVR: Angel's Aim, after ReadUi. A menu out of his view is one screen, as on the big screen
+/// (common/frame_way.h page_shape). It comes and goes with SetMenu, so at the VBlank that has the
+/// view leave or come back. The goddess's room, a pause (`pause`, a page of Kiu::Scene's) and the
+/// practice's way out float in the view, laid out as on one screen.
+void PageInAngelsAim(State& s, const KH::GameMemory& mem, int pause,
+                     Common::FrameWay::Picture& picture) {
+    using Common::FrameWay::kNoPage;
+    using Panel = Kiu::FirstPerson::ButtonsPanel;
+    const float shape = Common::FrameWay::g_now.page_shape.load(std::memory_order_relaxed);
+    const bool page =
+        shape > 0.0f && (s.ui_box || s.menu_up != Ui::kNoMenu) && s.menu_up != Ui::kMenuHub;
+    const int number = s.ui_box ? Kiu::Scene::kBox : s.menu_up;
+    const Panel buttons = Kiu::FirstPerson::ButtonsPanelNow();
+    const int floats = page                    ? kNoPage
+                       : buttons == Panel::Hub ? Ui::kMenuHub
+                       : buttons == Panel::Below && s.practice ? Kiu::Scene::kPracticeOut
+                       : (buttons != Panel::Pause && buttons != Panel::Away) ||
+                               pause == Kiu::Scene::kUnknownPause || s.below_unknown.On()
+                           ? kNoPage
+                       : pause == kNoPage ? Common::FrameWay::kPause // a question alone
+                                          : pause;
+    const bool panel = floats != kNoPage;
+    const float wide = MenuOnOneScreen(s, mem, page ? number : floats, picture.battle,
+                                       page    ? std::max(shape / AutoShape::kAspect3ds, 1.0f)
+                                       : panel ? Kiu::FirstPerson::kFloatWide
+                                               : 1.0f,
+                                       panel, page);
+    // The panel's parts are known a moment after it: the game's whole screen isn't shown before.
+    constexpr int kPanelComes = 30;
+    const bool bare = !VideoCore::KiuMenu::g_live.On();
+    s.panel_bare = panel && bare ? s.panel_bare + 1 : 0;
+    Kiu::FirstPerson::SetPanelComes(Common::FrameWay::HasWays() && bare &&
+                                    (panel || buttons == Panel::None) &&
+                                    s.panel_bare < kPanelComes);
+    if (!page) {
+        s.menu_waits = 0;
+        return;
+    }
+    // So are a menu's; one nobody has a place for has both screens.
+    constexpr int kComes = 60;
+    s.menu_waits = wide > 0.0f ? 0 : std::min(s.menu_waits + 1, kComes);
+    picture.battle = picture.play = false;
+    picture.page = number;
+    picture.film = s.menu_up == Ui::kMenuTitle;
+    picture.below = s.menu_waits == kComes;
+    picture.parts = wide > 0.0f;
+    picture.wide = picture.parts ? wide : 1.0f;
+}
+
+/// AzaharVR: the same for How to Play's film, which has the parts of a battle.
+bool FilmInAngelsAim(const State& s, const KH::GameMemory& mem, bool battle,
+                     Common::FrameWay::Picture& picture) {
+    picture.film |= Common::FrameWay::g_now.page_shape.load(std::memory_order_relaxed) > 0.0f &&
+                    !battle && s.menu_up == Ui::kNoMenu && s.ui.known && s.ui.shown &&
+                    Hud2::OnFilm(mem, s.ui.context);
+    return picture.film && picture.page == Common::FrameWay::kNoPage;
+}
+
+/// AzaharVR: whether the world on view is drawn by a camera of its own (a film), not the battle's
+/// with the shape `aspect` (0: the battle's has the game's own). Told by the shapes drawn since the
+/// last VBlank; with none drawn, as before.
+bool WideFilm(State& s, float aspect) {
+    auto& drawn = VideoCore::Immersive::g_drawn_shape;
+    const uint32_t match = drawn.match.exchange(0, std::memory_order_relaxed);
+    const uint32_t other = drawn.other.exchange(0, std::memory_order_relaxed);
+    if (!(aspect > 0.0f)) {
+        drawn.reg.store(0, std::memory_order_relaxed);
+        s.shape_film = {};
+        return false;
+    }
+    const bool asked = drawn.reg.load(std::memory_order_relaxed) != 0 &&
+                       drawn.want.load(std::memory_order_relaxed) == aspect;
+    drawn.want.store(aspect, std::memory_order_relaxed);
+    drawn.reg.store(Kiu::FirstPerson::kViewRegister, std::memory_order_relaxed);
+    // The counts are of the shape asked for until now: a new one starts them again.
+    return asked && match + other != 0 ? s.shape_film.Update(match == 0) : s.shape_film.On();
+}
+
 /// AzaharFrame kiu140: no game of this kind, or nothing asked for: no cutscene and nothing counted.
 void CutsceneOff(State& s) {
     UiOff(s); // AzaharFrame kiu1s
@@ -783,6 +1277,7 @@ void CutsceneOff(State& s) {
     s.cutscene = false;
     Kiu::FirstPerson::SetCutscene(false);
     Kiu::FirstPerson::SetBattle(false);
+    Kiu::FirstPerson::SetOnlySeen(false); // AzaharVR
     VideoCore::Immersive::g_drawn_angle.reg.store(0, std::memory_order_relaxed);
     VideoCore::Immersive::g_narrow_shape.store(0.0f, std::memory_order_relaxed); // AzaharVR
 }
@@ -810,12 +1305,12 @@ void SixtyFps(State& s, uint64_t title, GuestMemory& mem) {
     }
     const K60::Run run = K60::g_run.load(std::memory_order_relaxed);
     if (!s.sixty_off && run != K60::Run::Leave) {
+        const auto read = [&](uint32_t a) {
+            uint32_t v = 0;
+            return mem.Read32(a, v) ? std::optional<uint32_t>(v) : std::nullopt;
+        };
         const K60::Turned turned = K60::TurnTo(
-            *build, run == K60::Run::At60,
-            [&](uint32_t a) {
-                uint32_t v = 0;
-                return mem.Read32(a, v) ? std::optional<uint32_t>(v) : std::nullopt;
-            },
+            *build, run == K60::Run::At60, read,
             [&](uint32_t a, uint32_t v) { mem.WriteCode(a, v); },
             [&](uint32_t a, uint32_t v) { mem.WriteData(a, v); });
         if (turned == K60::Turned::Yes) {
@@ -824,13 +1319,76 @@ void SixtyFps(State& s, uint64_t title, GuestMemory& mem) {
         } else if (turned == K60::Turned::Differs) {
             s.sixty_off = true; // the loader's line says where, or a mod did it
         }
+        if (run == K60::Run::At60 && !s.sixty_off) {
+            const bool lip = !SwitchIs(K60::kSwitchLip, "0");
+            if (K60::LipTo(*build, lip, read,
+                           [&](uint32_t a, uint32_t v) { mem.WriteCode(a, v); })) {
+                LOG_INFO(Frontend, "xr: Kid Icarus 60 FPS: the lip's word {}",
+                         lip ? "put in" : "taken out (the switch)");
+            }
+        }
     }
     g_sixty_off.store(s.sixty_off, std::memory_order_relaxed);
     NoteSixtyFps();
 }
 
+/// Whether the game's code, as it is now, steps one 60th of a second an update.
+bool StepsAt60(uint64_t title, const GuestMemory& mem) {
+    namespace K60 = FileSys::Kiu60;
+    const K60::Build* build = K60::BuildFor(title);
+    uint32_t length = 0;
+    return build && mem.Read32(build->words[K60::kLength].address, length) && length == K60::kOne;
+}
+
+/// AzaharVR: the C-Stick mod's code, looked for in the game's data (kiu_scan.h).
+bool CStickModInMemory(Memory::MemorySystem& memory, const Kernel::Process& process) {
+    const auto& data = process.codeset->DataSegment();
+    if (data.size == 0 || data.size > 64u * 1024u * 1024u ||
+        !memory.IsValidVirtualAddress(process, data.addr) ||
+        !memory.IsValidVirtualAddress(process, data.addr + data.size - 1)) {
+        return false;
+    }
+    std::vector<uint8_t> bytes(data.size);
+    memory.ReadBlock(process, data.addr, bytes.data(), bytes.size());
+    return Kiu::ScanForMod(bytes.data(), bytes.size(), data.addr).found;
+}
+
+/// AzaharVR: the game's reticle in the middle of the picture, its aim object there.
+void ReticleToTheMiddle(KH::GameMemory& mem, const Input::KiuTurn::Build& build) {
+    namespace KT = Input::KiuTurn;
+    uint32_t root = 0, next = 0, vtable = 0;
+    if (!mem.Read32(KT::kAimRoot, root) || root == 0 ||
+        !mem.Read32(root + KT::kAimRootNext, next) || next < KT::kAimBack ||
+        !mem.Read32(next - KT::kAimBack, vtable) ||
+        (vtable != build.aim_vtable_land && vtable != build.aim_vtable_air)) {
+        return;
+    }
+    mem.WriteData(next - KT::kAimBack + Kiu::kReticleX, std::bit_cast<uint32_t>(200.0f));
+    mem.WriteData(next - KT::kAimBack + Kiu::kReticleY, std::bit_cast<uint32_t>(120.0f));
+}
+
 void Hook(int64_t ticks) {
     State& s = TheState();
+    Common::FrameWay::RunVBlank(); // AzaharVR
+    if (!Common::GuestRefresh::Sixtieth()) {
+        return; // the game goes faster than the console: everything below counts VBlanks as time
+    }
+    // AzaharVR: how much wider than the game's own the picture on view is, said at every way out.
+    struct OnView : Common::FrameWay::Picture {
+        ~OnView() {
+            VideoCore::KiuHud::g_wide.factor.store(battle ? wide : 1.0f, std::memory_order_relaxed);
+            if (!(battle ? Common::FrameWay::OneScreen() : stage)) {
+                VideoCore::KiuOneScreen::g_on.store(false, std::memory_order_relaxed);
+            }
+            VideoCore::KiuHud2::g_live.film.store(stage && parts, std::memory_order_relaxed);
+            if (!battle) {
+                VideoCore::KiuHud2::g_live.room.store(VideoCore::KiuHud2::Together::None,
+                                                      std::memory_order_relaxed);
+            }
+            Common::FrameWay::Publish(*this);
+        }
+        bool stage = false; ///< the How to Play film's, on one screen
+    } picture;
     const int64_t host_now = NowNs();
     PollSwitchesInFlat(s, host_now);
     Core::System& system = Core::System::GetInstance();
@@ -838,7 +1396,10 @@ void Hook(int64_t ticks) {
         s.process = nullptr;
         CutsceneOff(s); // AzaharFrame kiu140
         PowersStrip(false); // AzaharFrame kiupowers
+        NoMenuOnOneScreen(s);                                                           // AzaharVR
         VideoCore::Immersive::g_soft_draw_turn.store(false, std::memory_order_relaxed); // kiu2d
+        VideoCore::KiuScreenTexture::g_on.store(false, std::memory_order_relaxed); // AzaharVR
+        VideoCore::Immersive::g_wide_draws_whole.store(false, std::memory_order_relaxed);
         VideoCore::KiuClear::g_on.store(false, std::memory_order_relaxed); // kiuhs3
         VideoCore::KiuSky::g_on.store(false, std::memory_order_relaxed); // AzaharVR
         VideoCore::Immersive::g_reticle_texture.store(0, std::memory_order_relaxed); // kiu131
@@ -857,9 +1418,12 @@ void Hook(int64_t ticks) {
         s.process = nullptr;
         CutsceneOff(s); // AzaharFrame kiu140
         PowersStrip(false); // AzaharFrame kiupowers
+        NoMenuOnOneScreen(s);                    // AzaharVR
         Kiu::FirstPerson::SetGameCode(0, false); // AzaharFrame kiumode
         Kiu::FirstPerson::SupplyRegisters(false);
         VideoCore::Immersive::g_soft_draw_turn.store(false, std::memory_order_relaxed); // kiu2d
+        VideoCore::KiuScreenTexture::g_on.store(false, std::memory_order_relaxed); // AzaharVR
+        VideoCore::Immersive::g_wide_draws_whole.store(false, std::memory_order_relaxed);
         VideoCore::KiuClear::g_on.store(false, std::memory_order_relaxed); // kiuhs3
         VideoCore::Immersive::g_reticle_texture.store(0, std::memory_order_relaxed); // kiu131
         VideoCore::KiuSheets::g_mode.store(VideoCore::KiuSheets::Mode::Off,
@@ -867,9 +1431,11 @@ void Hook(int64_t ticks) {
         return;
     }
     const uint64_t title = process->codeset->program_id;
-    if (process.get() != s.process || title != s.title || s.run != Kiu::FirstPerson::RunCount()) {
+    if (process.get() != s.process || title != s.title || s.run != Kiu::FirstPerson::RunCount() ||
+        s.loads != Common::FrameWay::LoadsSeen()) {
         const int64_t poll_ns = s.poll_ns;
         s = State{};
+        s.loads = Common::FrameWay::LoadsSeen(); // AzaharVR
         s.poll_ns = poll_ns;
         s.process = process.get();
         s.title = title;
@@ -884,6 +1450,9 @@ void Hook(int64_t ticks) {
     const bool mapped = Input::KiuTurn::IsMappedTitle(title);
     if (mapped && !s.checked) {
         s.checked = true;
+        if (Common::FrameWay::HasWays()) { // AzaharVR: by the memory, a state brings its own code
+            Kiu::FirstPerson::SetCStickModInMemory(CStickModInMemory(memory, *process));
+        }
         const Input::KiuTurn::Build* build = Input::KiuTurn::MatchBuild(title, mem);
         s.code_ok = build != nullptr;
         s.build = build ? build : &Input::KiuTurn::kBuildEur;
@@ -943,12 +1512,24 @@ void Hook(int64_t ticks) {
     const auto shadow_text = Switch(kSwitchNoPlayerShadow);
     const bool want_player_shadow =
         KH::GroupWanted(first_person, shadow_text ? shadow_text->c_str() : nullptr);
+    const bool at60 = StepsAt60(title, mem);
+    const bool want_script_fade = at60 && !SwitchIs(kSwitch60Fades, "0");
+    const bool want_item_time = at60 && !SwitchIs(kSwitch60Items, "0");
+    const bool want_dodge = SwitchIs(kSwitchDodge, "1") ||
+                            (!SwitchIs(kSwitchDodge, "0") &&
+                             (((first_person || Common::FrameWay::OnScreen()) &&
+                               Settings::values.vr_kiu_dodge.GetValue() != Input::KiuDodge::kOff) ||
+                              Input::KiuDodge::g_shared.own_key.load(std::memory_order_relaxed)));
+    const bool want_no_flash = first_person && !SwitchIs(kSwitchAirHits, "0");
+    const float shape_factor = ShapeFactor(first_person); // AzaharVR
+    const bool one_screen = !first_person && Common::FrameWay::OneScreen();
     const auto trace_text = Switch(kSwitchTrace);
     const int trace = trace_text ? std::atoi(trace_text->c_str()) : 0;
     const bool any = want_nocull || want_keep || want_eye || want_hide || want_shot ||
                      want_keep_timed || want_enemy_keep || want_group_keep || want_no_follow ||
                      trace > 0 || fp_trace > 0 || want_aim_hold || want_aim_box || fp_wanted ||
-                     want_player_shadow;
+                     want_player_shadow || want_script_fade || want_item_time || want_dodge ||
+                     KH::ShapeFactorOk(shape_factor) || Common::FrameWay::HasWays();
     if (fp_trace <= 0) {
         VideoCore::Immersive::g_world_view_tap.wanted.store(false, std::memory_order_relaxed);
     }
@@ -960,6 +1541,16 @@ void Hook(int64_t ticks) {
     VideoCore::Immersive::g_soft_draw_turn.store(
         KH::GroupWanted(first_person, fp2d_text ? fp2d_text->c_str() : nullptr),
         std::memory_order_relaxed);
+    // AzaharVR: but not a pass over the whole picture; AZAHARFRAME_KIU_WHOLE_PASS=0 turns those too.
+    VideoCore::Immersive::g_whole_pass_stays.store(!SwitchIs(kSwitchWholePass, "0"),
+                                                   std::memory_order_relaxed);
+    // AzaharVR: a texture laid over the game's screen covers all of the view, in any immersive view
+    // (video_core/kiu_screen_texture.h); AZAHARFRAME_KIU_SCREEN_TEXTURE=0: the game's frame only.
+    VideoCore::KiuScreenTexture::g_on.store(!SwitchIs(kSwitchScreenTexture, "0"),
+                                            std::memory_order_relaxed);
+    // AzaharVR: the battle's camera at 1x from its first picture (video_core/kiu_view_tap.h).
+    VideoCore::Immersive::g_wide_draws_whole.store(
+        first_person && !SwitchIs(kSwitchWideFactor, "0"), std::memory_order_relaxed);
     // AzaharFrame kiuhs3: what nothing draws in the picture (video_core/kiu_clear.h);
     // AZAHARFRAME_KIU_CLEAR=0 leaves what was there, for an A/B.
     const auto clear_text = Switch(kSwitchClear);
@@ -1001,8 +1592,8 @@ void Hook(int64_t ticks) {
         const uint32_t tex = KH::ReticleTextureFor(tex_text ? tex_text->c_str() : nullptr,
                                                    s.build->reticle_texture);
         VideoCore::Immersive::g_reticle_scale.store(scale, std::memory_order_relaxed);
-        VideoCore::Immersive::g_reticle_texture.store(first_person ? tex : 0u,
-                                                      std::memory_order_relaxed);
+        VideoCore::Immersive::g_reticle_texture.store(
+            first_person || KH::ShapeFactorOk(shape_factor) ? tex : 0u, std::memory_order_relaxed);
         if (first_person && (scale != s.reticle_scale_logged || tex != s.reticle_tex_logged)) {
             s.reticle_scale_logged = scale;
             s.reticle_tex_logged = tex;
@@ -1112,7 +1703,32 @@ void Hook(int64_t ticks) {
                             angels_aim ? "; Angel's Aim: first person" : ""));
     }
 
-    const KH::Player p = KH::FindPlayer(mem, *s.build);
+    const bool ways = Common::FrameWay::HasWays();
+    const KH::Player p = KH::FindPlayer(mem, *s.build, ways && first_person);
+    // AzaharVR: the chapters that aren't Pit's are one screen too, and in first person as any
+    // other; whom it can't stand in it sees from the game's own camera.
+    const bool another = ways && KH::PlaysAnother(mem);
+    // So is a room's battle (Together); its players are nobody's to stand in either.
+    KH::InRoom in_room = ways ? KH::PlaysInRoom(mem, p, *s.build, s.in_room.there) : KH::InRoom{};
+    // The game says it for one VBlank in the midst of a match too.
+    if (!s.room_goes.Update(in_room.loads) && in_room.loads) {
+        in_room = s.in_room;
+    }
+    s.in_room = in_room;
+    picture.room = s.room_battle.Update(in_room, s.shape_menu_up != Ui::kNoMenu);
+    s.room_there = picture.room;
+    if (first_person) { // it has nothing of its own there: the app's to know
+        in_room = {};
+    }
+    if (in_room.comes && s.match_ui) {
+        in_room.there = true;
+    } else if (in_room.loads) {
+        s.battle_vblanks = 0; // no part of a battle comes next: the tip isn't in its shape
+    }
+    const bool somebody = p.actor != 0 || another || in_room.there;
+    if (p.Ok() && Common::FrameWay::g_now.middle.exchange(false, std::memory_order_relaxed)) {
+        ReticleToTheMiddle(mem, *s.build); // AzaharVR
+    }
     KH::EyeRequest eye;
     // AzaharFrame kiu140: the game's own cutscene object (kiu_cutscene.h): its own camera, then.
     // With Cutscenes In View the eye stays with him, behind and above (Third Person's place).
@@ -1120,13 +1736,25 @@ void Hook(int64_t ticks) {
         s.event_watch.Update(first_person && KH::CutsceneObject(mem) != 0);
     const bool cutscenes_on_screen = Kiu::FirstPerson::CutscenesOnScreen();
     eye.on = want_eye && !(event_cutscene && cutscenes_on_screen);
+    bool in_front = false; // AzaharVR: the eye is off his middle, but still his
     if (first_person && !p.land) {
         eye.offset = kEyeOffsetAir; // AzaharFrame kiuvr
+        // AzaharVR: along the view, not his body, which turns to every shot.
+        KH::Vec3 eye_at, look_at;
+        if (p.ahead_air > 0.0f && KH::ReadVec3(mem, KH::kSceneEye, eye_at) &&
+            KH::ReadVec3(mem, KH::kSceneLookAt, look_at)) {
+            eye.offset = {0.0f, 10.0f, p.ahead_air};
+            eye.own_axes = in_front = true;
+            eye.axes = KH::LevelYawAxes(look_at - eye_at);
+        }
+    } else {
+        eye.offset.y = p.eye_land; // AzaharVR
     }
     if (const auto text = Switch(kSwitchEyeOffset)) {
         float v[3] = {};
         if (KH::ParseFloats(text->c_str(), v, 3) == 3) {
             eye.offset = {v[0], v[1], v[2]};
+            eye.own_axes = in_front = false; // AzaharVR
             // AzaharFrame kiufov: in first person an eye moved off the player's middle (behind
             // him) is laid out along the game camera's level view, not his body, which turns
             // to every shot: the eye would swing around his head.
@@ -1156,6 +1784,8 @@ void Hook(int64_t ticks) {
             eye.extra = KH::Rotate(KH::LevelYawAxes(look_at - eye_at),
                                    Kiu::FirstPerson::ShoulderOffset(
                                        back, up, side, Kiu::FirstPerson::UnitsPerMetre()));
+            // AzaharVR: from there the guns' flashes are all over the view again.
+            eye.on = eye.on && p.ahead_air <= 0.0f;
         }
     }
     KH::ShotRequest shot;
@@ -1178,14 +1808,21 @@ void Hook(int64_t ticks) {
             shot = ShotFromHand(fp_now, KH::Fill(p, eye, {}, 0));
         }
     }
-    KH::Mailbox mailbox = KH::Fill(p, eye, shot, ++s.serial, keep_seconds);
+    // With the game's pool of characters filling up nobody flies his path again: 0 seconds, so
+    // everyone leaves at his path's end as in the game (a full pool stops the game for good).
+    KH::Mailbox mailbox =
+        KH::Fill(p, eye, shot, ++s.serial, KH::RoomForKeep(mem) ? keep_seconds : 0.0f);
+    const bool eye_moved = game_camera || // AzaharFrame kiu133: there to see him
+                           (eye.own_axes && !in_front) || eye.extra.x != 0.0f ||
+                           eye.extra.y != 0.0f || eye.extra.z != 0.0f;
+    mailbox.no_flash = p.Ok() && KH::HideShotFlash(first_person, p.land, eye_moved);
     // AzaharFrame kiuwide: in first person, in a battle (the player's actor known), the scene
     // camera gets the angle and shape that make the game's own frame what fills the view
     // (Kiu::FirstPerson::WideTarget, AZAHARFRAME_KIU_FP_WIDE); otherwise a shape the app gave it
     // goes back to the game's own (the angle comes back with the game's next frame by itself).
     {
         KH::WideRequest wide;
-        if (first_person && p.actor != 0 && !(event_cutscene && cutscenes_on_screen)) {
+        if (first_person && (p.actor != 0 || another) && !(event_cutscene && cutscenes_on_screen)) {
             wide.on = Kiu::FirstPerson::WideTarget(wide.fov_y, wide.aspect);
         }
         uint32_t node_aspect = 0;
@@ -1197,42 +1834,178 @@ void Hook(int64_t ticks) {
                 s.game_aspect = game;
             }
         }
-        if (!wide.on && have_aspect) {
+        // AzaharVR: only the shape (KH::FillShape), in a battle and not in the game's own
+        // cutscenes.
+        const bool shape_event =
+            s.shape_event.Update((KH::ShapeFactorOk(shape_factor) || Common::FrameWay::HasWays()) &&
+                                 KH::CutsceneObject(mem) != 0);
+        const bool shape_page = (KH::ShapeFactorOk(shape_factor) || Common::FrameWay::HasWays()) &&
+                                !first_person && WideUi(s, mem, in_room.there);
+        s.match_ui =
+            in_room.comes && Hud2::RoomOf(true, s.ui, Hud2::ReadFields(mem, s.ui.context)) ==
+                                 VideoCore::KiuHud2::Together::Match;
+        picture.play = somebody && !shape_event && !shape_page && !first_person &&
+                       (!in_room.there || in_room.plays);
+        const bool shape = !wide.on && have_aspect && somebody && !shape_event && !shape_page &&
+                           KH::FillShape(mailbox, shape_factor,
+                                         KH::WideGameAspect(node_aspect, rec, s.wide_asked_bits));
+        if (shape != s.shape_in) {
+            s.shape_in = shape;
+            LOG_INFO(Frontend, "xr: Kid Icarus hooks: the scene camera's shape: {} (it was {:.4f})",
+                     shape ? fmt::format("{:.4f} for the game's {:.4f}", mailbox.wide_aspect,
+                                         mailbox.wide_game_aspect)
+                           : std::string{"the game's"},
+                     std::bit_cast<float>(node_aspect));
+        } else if (shape && KH::WideAspectIsOurs(node_aspect, rec, s.wide_asked_bits)) {
+            if (std::bit_cast<uint32_t>(mailbox.wide_aspect) != s.wide_asked_bits) {
+                LOG_INFO(Frontend, "xr: Kid Icarus hooks: the scene camera's shape: {:.4f}",
+                         mailbox.wide_aspect);
+            }
+        } else if (shape) {
+            LOG_INFO(Frontend,
+                     "xr: Kid Icarus hooks: the game set the scene camera up again "
+                     "({:.4f}): {:.4f}",
+                     std::bit_cast<float>(node_aspect), mailbox.wide_aspect);
+        }
+        if (!wide.on && !shape && have_aspect) {
             if (const auto back = KH::WideRestore(node_aspect, rec, s.wide_asked_bits)) {
-                uint32_t flags = 0;
-                if (mem.WriteData(KH::kSceneAspect, *back) &&
-                    mem.Read32(KH::kSceneNode + KH::kNodeFlags, flags)) {
-                    mem.WriteData(KH::kSceneNode + KH::kNodeFlags, flags & ~KH::kNodeDirty);
-                }
+                KH::WriteShape(mem, *back);
                 LOG_INFO(Frontend,
                          "xr: Kid Icarus hooks: the scene camera's shape is the game's again "
                          "({:.4f})",
                          std::bit_cast<float>(*back));
             }
         }
-        KH::FillWide(mailbox, wide, s.game_aspect);
+        if (!shape) {
+            KH::FillWide(mailbox, wide, s.game_aspect);
+        }
         if (mailbox.wide_node != 0) {
             s.wide_asked_bits = std::bit_cast<uint32_t>(mailbox.wide_aspect);
         }
         Kiu::FirstPerson::PublishGameAspect(s.game_aspect);
     }
-    const uint32_t wanted = (want_nocull ? KH::Bit(KH::Group::NoCull) : 0u) |
-                            (want_keep ? KH::Bit(KH::Group::BulletKeep) : 0u) |
-                            (want_eye ? KH::Bit(KH::Group::Eye) : 0u) |
-                            (want_shot ? KH::Bit(KH::Group::Shot) : 0u) |
-                            (want_enemy_keep ? KH::Bit(KH::Group::EnemyKeep) : 0u) |
-                            (want_keep_timed ? KH::Bit(KH::Group::EnemyKeepTimed) : 0u) |
-                            (want_group_keep ? KH::Bit(KH::Group::GroupKeep) : 0u) |
-                            (want_no_follow ? KH::Bit(KH::Group::NoFollow) : 0u) |
-                            (want_aim_hold ? KH::Bit(KH::Group::AimHold) : 0u) |
-                            (want_aim_box ? KH::Bit(KH::Group::AimBox) : 0u) |
-                            (want_player_shadow ? KH::Bit(KH::Group::PlayerShadow) : 0u) |
-                            (first_person && Kiu::FirstPerson::TalkTopWanted()
-                                 ? KH::Bit(KH::Group::TalkTop)
-                                 : 0u) | // AzaharFrame kiu1s
-                            (mailbox.wide_node != 0 ? KH::Bit(KH::Group::WideCamera) : 0u);
+    // A dash or a dodge asked for by the button (kiu_dodge.h).
+    {
+        const std::string press = Switch(kSwitchDodgePress).value_or(std::string{});
+        if (press != s.dodge_press_seen) {
+            s.dodge_press_seen = press;
+            s.dodge_test_presses += press.empty() ? 0 : 1;
+        }
+        const KH::Pad pad = want_dodge ? KH::FindPad(mem) : KH::Pad{};
+        const auto& shared = Input::KiuDodge::g_shared;
+        // AzaharVR: who isn't Pit dodges too, by his aim object (its owner has his actor).
+        const bool other = !p.Ok() && (another || in_room.plays) && p.owner != 0 &&
+                           mem.Read32(p.owner + KH::kOwnerActor, mailbox.player);
+        mailbox.dodge = s.dodge.Update(
+            {.presses = shared.presses.load(std::memory_order_relaxed) + s.dodge_test_presses,
+             .ok = want_dodge && (p.Ok() || other) && !event_cutscene,
+             .land = p.land,
+             .fire = pad.fire,
+             .history = pad.history});
+        mailbox.dodge_pad = pad.addr;
+        mailbox.dodge_x = shared.way_x.load(std::memory_order_relaxed);
+        mailbox.dodge_y = shared.way_y.load(std::memory_order_relaxed);
+    }
+    const uint32_t wanted =
+        (want_nocull ? KH::Bit(KH::Group::NoCull) : 0u) |
+        (want_keep ? KH::Bit(KH::Group::BulletKeep) : 0u) |
+        (want_eye ? KH::Bit(KH::Group::Eye) : 0u) | (want_shot ? KH::Bit(KH::Group::Shot) : 0u) |
+        (want_enemy_keep ? KH::Bit(KH::Group::EnemyKeep) : 0u) |
+        (want_keep_timed ? KH::Bit(KH::Group::EnemyKeepTimed) : 0u) |
+        (want_group_keep ? KH::Bit(KH::Group::GroupKeep) : 0u) |
+        (want_no_follow ? KH::Bit(KH::Group::NoFollow) : 0u) |
+        (want_aim_hold ? KH::Bit(KH::Group::AimHold) : 0u) |
+        (want_aim_box ? KH::Bit(KH::Group::AimBox) : 0u) |
+        (want_player_shadow ? KH::Bit(KH::Group::PlayerShadow) : 0u) |
+        ((first_person && Kiu::FirstPerson::TalkTopWanted()) || one_screen // AzaharVR
+             ? KH::Bit(KH::Group::TalkTop)
+             : 0u) | // AzaharFrame kiu1s
+        (want_script_fade ? KH::Bit(KH::Group::ScriptFade) : 0u) |
+        (want_item_time ? KH::Bit(KH::Group::ItemTime) : 0u) |
+        (want_dodge ? KH::Bit(KH::Group::Dodge) : 0u) |
+        (want_no_flash ? KH::Bit(KH::Group::ShotFlash) : 0u) |
+        (mailbox.wide_node != 0 && !mailbox.wide_record ? KH::Bit(KH::Group::WideCamera) : 0u);
     const KH::SyncResult r = KH::Sync(mem, wanted, mailbox, code);
     LogChanges(s, r);
+    if (mailbox.wide_record && r.mailbox_written) { // never without its record
+        const uint32_t bits = std::bit_cast<uint32_t>(mailbox.wide_aspect);
+        uint32_t now = bits;
+        if (mem.Read32(KH::kSceneAspect, now) && now != bits) {
+            KH::WriteShape(mem, bits);
+        }
+        AutoShape::HoldWhileWide();
+    }
+    int view_pause = Common::FrameWay::kNoPage; // AzaharVR: the page of Angel's Aim's pause
+    {
+        const bool in = mailbox.wide_record && r.mailbox_written;
+        const bool film = WideFilm(s, in ? mailbox.wide_aspect : 0.0f);
+        if (film != s.shape_own_film) {
+            s.shape_own_film = film;
+            LOG_INFO(Frontend, "xr: Kid Icarus hooks: a camera of the game's own shape {}",
+                     film ? "draws the world: the picture is the game's" : "is over");
+        }
+        picture.wide = in && !film ? shape_factor : 1.0f;
+        // Between a battle's parts the player is gone for a while.
+        const bool there = somebody && !s.shape_page.On();
+        s.battle_vblanks = there ? kBattleVBlanks : std::max(s.battle_vblanks - 1, 0);
+        picture.battle =
+            s.battle_vblanks != 0 && !s.shape_page.On() && s.shape_menu_up == Ui::kNoMenu;
+        const bool paused = s.shape_pause.Update(s.ui.paused);
+        const bool away = s.shape_pause_away.Update(s.ui.pause_away);
+        bool loading = s.ui_code > 0 && Ui::MidstageLoading(mem);
+        s.room_loads = !somebody && s.shape_menu_up == Ui::kNoMenu &&
+                       (s.room_loads || (loading && in_room.loads));
+        loading |= s.room_loads;
+        ReadRoom(s, mem, in_room.there);
+        using Shows = Hud2::PauseShows;
+        const Shows shows = PauseNow(s, mem, paused && picture.battle, away);
+        picture.below =
+            Common::FrameWay::OneScreen() && !first_person &&
+            (UnknownBelow(s, mem, s.ui, picture.battle) || shows == Shows::Other) &&
+            shows != Shows::Adjust;
+        const bool over = s.room_now == VideoCore::KiuHud2::Together::Over;
+        const int pause =
+            shows == Shows::Adjust ? (in_room.there ? Kiu::Scene::kRoomAdjust : Kiu::Scene::kAdjust)
+            : shows == Shows::More   ? Kiu::Scene::kPauseMore
+            : shows == Shows::Volume ? Kiu::Scene::kPauseVolume
+            : shows == Shows::Config
+                ? (in_room.there ? Kiu::Scene::kRoomConfig : Kiu::Scene::kPauseConfig)
+            : shows == Shows::Buttons
+                ? (in_room.there ? Kiu::Scene::kRoomButtons : Kiu::Scene::kPauseButtons)
+            : s.room_page.On() ? Kiu::Scene::kRoomPause
+            : !paused          ? Common::FrameWay::kNoPage
+            : s.room_now != VideoCore::KiuHud2::Together::None ? Kiu::Scene::kRoomPause
+            : away       ? Common::FrameWay::kPauseAway
+            : s.practice ? Kiu::Scene::kPracticePause
+                         : Common::FrameWay::kPause;
+        const bool box = s.shape_asks.Update(
+            Common::FrameWay::HasWays() && Ui::DialogsDraw(mem, Ui::kDialogsAsk),
+            first_person || picture.battle || in_room.there || !BoxAlone(s.ui, s.shape_menu_up));
+        picture.page = first_person      ? Common::FrameWay::kNoPage
+                       : loading         ? Common::FrameWay::kLoading
+                       : over            ? Kiu::Scene::kRoomOver // the winners' film goes on
+                       : box             ? Kiu::Scene::kBox
+                       : !picture.battle ? s.shape_menu_up
+                       : paused && picture.below ? Kiu::Scene::kUnknownPause
+                                                 : pause;
+        view_pause = shows == Shows::Other ? Kiu::Scene::kUnknownPause : pause;
+        picture.film =
+            Common::FrameWay::HasWays() &&
+            (picture.page == Ui::kMenuTitle ||
+             (!picture.battle && s.ui.known && s.ui.shown && Hud2::OnFilm(mem, s.ui.context)));
+        if (const float menu_wide =
+                first_person // PageInAngelsAim
+                    ? 0.0f
+                    : MenuOnOneScreen(s, mem, picture.page, picture.battle,
+                                      KH::ShapeFactorOk(shape_factor) && (picture.battle || !over)
+                                          ? std::max(shape_factor, 1.0f)
+                                          : 1.0f);
+            menu_wide > 0.0f) {
+            // A pause over a narrow battle lies in its middle, as wide as it.
+            picture.wide = picture.battle && picture.wide < 1.0f ? picture.wide : menu_wide;
+            picture.parts = true;
+        }
+    }
     if ((r.in_mask & KH::Bit(KH::Group::WideCamera)) != 0) {
         AutoShape::HoldWhileWide(); // AzaharFrame kiufix2: Screen Shape Automatic does not measure
     }
@@ -1262,13 +2035,27 @@ void Hook(int64_t ticks) {
         const bool own_camera = s.cutscene_watch.Update(counted, match, other, event_cutscene);
         cutscene = own_camera || event_cutscene;
         Kiu::FirstPerson::SetBattle(wide_in);
+        Kiu::FirstPerson::SetOnlySeen(first_person && another && p.actor == 0); // AzaharVR
         if (first_person) { // AzaharFrame kiu1s
             ReadUi(s, mem, wide_in);
-            Kiu::Talk::Publish(mem, wide_in ? s.ui : Ui::State{}, s.talk_code, // AzaharFrame kiutalk
-                               s.build == &Input::KiuTurn::kBuildUsaRev1,
-                               SwitchIs(kSwitchUiTrace, "1"));
-            ReadPowers(s, mem, wide_in && !cutscene); // AzaharFrame kiupowers
-            ReadHud2(s, mem, wide_in);                 // AzaharFrame kiuhud2
+            PageInAngelsAim(s, mem, view_pause, picture);    // AzaharVR
+            if (FilmInAngelsAim(s, mem, wide_in, picture)) { // AzaharVR
+                const bool words_on_top =
+                    r.state[static_cast<std::size_t>(KH::Group::TalkTop)] == KH::GroupState::In;
+                picture.parts = ReadParts(s, mem, false, words_on_top, picture.stage);
+            } else {
+                Kiu::Talk::Publish(mem, wide_in ? s.ui : Ui::State{},
+                                   s.talk_code, // AzaharFrame kiutalk
+                                   s.build == &Input::KiuTurn::kBuildUsaRev1,
+                                   SwitchIs(kSwitchUiTrace, "1"));
+                ReadPowers(s, mem, wide_in && !cutscene); // AzaharFrame kiupowers
+                ReadHud2(s, mem, wide_in);                // AzaharFrame kiuhud2
+            }
+        } else if (one_screen && !VideoCore::KiuMenu::g_live.On()) { // AzaharVR
+            picture.parts = ReadParts(s, mem, picture.battle && !picture.below,
+                                      r.state[static_cast<std::size_t>(KH::Group::TalkTop)] ==
+                                          KH::GroupState::In,
+                                      picture.stage);
         }
         if (cutscene != s.cutscene) {
             LOG_INFO(Frontend,
@@ -1317,9 +2104,6 @@ void Hook(int64_t ticks) {
     const auto hide_by_text = Switch(kSwitchHideBy);
     const KH::HideBy hide_by = KH::HideByFrom(hide_by_text ? hide_by_text->c_str() : nullptr);
     if (p.actor != 0) {
-        const bool eye_moved = game_camera || // AzaharFrame kiu133: there to see him
-                               eye.own_axes || eye.extra.x != 0.0f || eye.extra.y != 0.0f ||
-                               eye.extra.z != 0.0f;
         const bool by_mode = hide_by == KH::HideBy::Scale &&
                              KH::HideInFirstPerson(first_person, p.land, shots_6dof, eye_moved);
         const bool hide =

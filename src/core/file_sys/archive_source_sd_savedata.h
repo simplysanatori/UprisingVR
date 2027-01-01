@@ -8,6 +8,7 @@
 #include <string>
 #include <boost/serialization/export.hpp>
 #include <boost/serialization/string.hpp>
+#include "common/state_paths.h"
 #include "core/file_sys/archive_backend.h"
 #include "core/file_sys/artic_cache.h"
 #include "core/hle/result.h"
@@ -52,6 +53,9 @@ private:
     void serialize(Archive& ar, const unsigned int) {
         ar& boost::serialization::base_object<ArticCacheProvider>(*this);
         ar & mount_point;
+        if (Archive::is_loading::value) { // AzaharVR: ours (common/state_paths.h)
+            mount_point = Common::StatePaths::SaveHere(mount_point, Common::StatePaths::OurRoots());
+        }
     }
     friend class boost::serialization::access;
 };

@@ -4,6 +4,11 @@
 
 #pragma once
 
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "common/async_handle.h"
 #include "common/hash.h"
 #include "common/thread_worker.h"
 #include "video_core/pica/regs_pipeline.h"
@@ -13,35 +18,6 @@
 
 #define LAYOUT_HASH static_cast<u64>(sizeof(T)), static_cast<u64>(alignof(T))
 #define FIELD_HASH(x) static_cast<u64>(offsetof(T, x)), static_cast<u64>(sizeof(x))
-
-namespace Common {
-
-struct AsyncHandle {
-public:
-    AsyncHandle(bool is_done_ = false) : is_done{is_done_} {}
-
-    [[nodiscard]] bool IsDone() noexcept {
-        return is_done.load(std::memory_order::relaxed);
-    }
-
-    void WaitDone() noexcept {
-        std::unique_lock lock{mutex};
-        condvar.wait(lock, [this] { return is_done.load(std::memory_order::relaxed); });
-    }
-
-    void MarkDone(bool done = true) noexcept {
-        std::scoped_lock lock{mutex};
-        is_done = done;
-        condvar.notify_all();
-    }
-
-private:
-    std::condition_variable condvar;
-    std::mutex mutex;
-    std::atomic_bool is_done{false};
-};
-
-} // namespace Common
 
 namespace Vulkan {
 
@@ -217,6 +193,7 @@ static_assert(std::is_trivial_v<VertexLayout>);
 struct AttachmentInfo {
     VideoCore::PixelFormat color;
     VideoCore::PixelFormat depth;
+    u8 sample_count;
 
     static consteval u64 StructHash() {
         constexpr u64 STRUCT_VERSION = 0;
@@ -228,7 +205,7 @@ struct AttachmentInfo {
                                    LAYOUT_HASH,
 
                                    // fields
-                                   FIELD_HASH(color), FIELD_HASH(depth));
+                                   FIELD_HASH(color), FIELD_HASH(depth), FIELD_HASH(sample_count));
     }
 };
 static_assert(std::is_trivial_v<AttachmentInfo>);
@@ -274,6 +251,9 @@ struct DynamicPipelineInfo {
 
     Common::Rectangle<u32> scissor;
     Common::Rectangle<s32> viewport;
+    /// Viewport depth bounds; carry the PICA depth range when the shader does not write depth.
+    float depth_min = 0.f;
+    float depth_max = 1.f;
 
     bool operator==(const DynamicPipelineInfo& other) const noexcept {
         return std::memcmp(this, &other, sizeof(DynamicPipelineInfo)) == 0;
@@ -312,6 +292,25 @@ struct Shader : public Common::AsyncHandle {
     vk::ShaderModule module;
     vk::Device device;
     std::string program;
+    u32 reads = ~0u; ///< AzaharVR: of a fragment shader that's done, for kOutputsReadId
+};
+
+/// AzaharVR: how long pipelines took that were stored but not built at the start.
+class BuildTimes {
+public:
+    void Add(float ms, bool waited);
+    /// A draw was left out because its pipeline wasn't there yet.
+    void LeftOut() {
+        ++left_out;
+    }
+    /// "12, median 0.3 ms, longest 2.1 ms, 3 waited for, 1 draws left out"; "" when there were none.
+    std::string Text();
+
+private:
+    std::mutex mutex;
+    std::vector<float> times;
+    u32 waited_for = 0;
+    std::atomic<u32> left_out{0};
 };
 
 class GraphicsPipeline : public Common::AsyncHandle {
@@ -319,12 +318,29 @@ public:
     explicit GraphicsPipeline(const Instance& instance, RenderManager& renderpass_cache,
                               const PipelineInfo& info, vk::PipelineCache pipeline_cache,
                               vk::PipelineLayout layout, std::array<Shader*, 3> stages,
-                              Common::ThreadWorker* worker);
+                              Common::ThreadWorker* worker, BuildTimes* times = nullptr);
     ~GraphicsPipeline();
 
     bool TryBuild(bool wait_built);
 
-    bool Build(bool fail_on_compile_required = false);
+    /// AzaharVR: after a TryBuild that said no, for one the driver's cache should have: waits a
+    /// moment for the worker, once. Without cache control the driver can't say that it's quick, and
+    /// the first draw would be left out for a tenth of a millisecond's work.
+    bool DoneSoon();
+    /// AzaharVR: for the count, when it was stored
+    void DrawLeftOut() {
+        if (times) {
+            times->LeftOut();
+        }
+    }
+
+    /// AzaharVR: what Build builds. Both parts are only for the driver's cache, and only with
+    /// Instance::IsPipelineLibraryUsed.
+    enum class Part { Whole, Vertices, Fragments };
+    bool Build(bool fail_on_compile_required = false, Part part = Part::Whole);
+    /// AzaharVR: pipelines of these shaders have the same vertex part when this is the same. The
+    /// fragment shader has to be done.
+    [[nodiscard]] static u64 VertexPart(const std::array<Shader*, 3>& stages);
 
     [[nodiscard]] vk::Pipeline Handle() const noexcept {
         return *pipeline;
@@ -338,11 +354,17 @@ public:
 private:
     vk::Result CreatePipeline(vk::PipelineCache cache,
                               const vk::GraphicsPipelineCreateInfo& create_info);
+    /// AzaharVR: the same pipeline from two parts with a shader each.
+    vk::Result CreateFromParts(vk::PipelineCache cache,
+                               const vk::GraphicsPipelineCreateInfo& create_info, Part only);
 
     const Instance& instance;
     RenderManager& renderpass_cache;
     Common::ThreadWorker* worker;
 
+    /// AzaharVR: what `pipeline` was put together from (CreateFromParts). Needed as long as it is:
+    /// Turnip's draws read state that's in their memory.
+    std::array<vk::UniquePipeline, 2> parts;
     vk::UniquePipeline pipeline;
     vk::PipelineLayout pipeline_layout;
     vk::PipelineCache pipeline_cache;
@@ -350,6 +372,9 @@ private:
     PipelineInfo info;
     std::array<Shader*, 3> stages;
     bool is_pending{};
+    std::atomic_bool waited{false}; ///< AzaharVR: a draw stood for it
+    bool waited_soon = false;       ///< AzaharVR: DoneSoon
+    BuildTimes* times;
     std::atomic_bool failed{false};
 };
 

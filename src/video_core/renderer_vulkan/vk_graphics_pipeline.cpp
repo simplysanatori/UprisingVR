@@ -2,17 +2,29 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <thread>
+#include <unordered_set>
 #include <boost/container/static_vector.hpp>
+#include <fmt/format.h>
 
 #include "common/alignment.h"
 #include "common/hash.h"
 #include "common/microprofile.h"
 #include "common/stall_telemetry.h" // AzaharFrame stall
+#include "video_core/draw_savings.h"
 #include "video_core/renderer_vulkan/pica_to_vk.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_prepare.h"
 #include "video_core/renderer_vulkan/vk_render_manager.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/shader/generator/shader_gen.h"
 
 namespace Vulkan {
 
@@ -76,13 +88,52 @@ Shader::~Shader() {
 GraphicsPipeline::GraphicsPipeline(const Instance& instance_, RenderManager& renderpass_cache_,
                                    const PipelineInfo& info_, vk::PipelineCache pipeline_cache_,
                                    vk::PipelineLayout layout_, std::array<Shader*, 3> stages_,
-                                   Common::ThreadWorker* worker_)
+                                   Common::ThreadWorker* worker_, BuildTimes* times_)
     : instance{instance_}, renderpass_cache{renderpass_cache_}, worker{worker_},
-      pipeline_layout{layout_}, pipeline_cache{pipeline_cache_}, info{info_}, stages{stages_} {}
+      pipeline_layout{layout_}, pipeline_cache{pipeline_cache_}, info{info_}, stages{stages_},
+      times{times_} {}
 
 GraphicsPipeline::~GraphicsPipeline() = default;
 
+void BuildTimes::Add(float ms, bool waited) {
+    std::scoped_lock lock{mutex};
+    times.push_back(ms);
+    waited_for += waited;
+}
+
+std::string BuildTimes::Text() {
+    std::scoped_lock lock{mutex};
+    if (times.empty()) {
+        return {};
+    }
+    std::ranges::sort(times);
+    return fmt::format("{}, median {:.2f} ms, longest {:.2f} ms, {} waited for, {} draws left out",
+                       times.size(), times[times.size() / 2], times.back(), waited_for,
+                       left_out.load());
+}
+
+bool GraphicsPipeline::DoneSoon() {
+    // As long as it takes is no stall yet; a slow one is drawn once it's there.
+    constexpr auto kSoon = std::chrono::milliseconds(5);
+    if (!times || g_built_at_start != 0 || !is_pending || waited_soon) {
+        return false;
+    }
+    waited_soon = true;
+    waited = true;
+    const auto end = std::chrono::steady_clock::now() + kSoon;
+    while (!IsDone()) {
+        if (std::chrono::steady_clock::now() >= end) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
 bool GraphicsPipeline::TryBuild(bool wait_built) {
+    if (wait_built) { // AzaharVR
+        waited = true;
+    }
     // The pipeline is currently being compiled. We can either wait for it
     // or skip the draw.
     if (is_pending) {
@@ -103,15 +154,20 @@ bool GraphicsPipeline::TryBuild(bool wait_built) {
 
     // Fallback to (a)synchronous compilation
     Common::NoteShaderBuildQueued(); // AzaharFrame stall
-    worker->QueueWork([this] {
+    SetWork([this] {
         Build();
         Common::NoteShaderBuildDone();
     });
     is_pending = true;
+    // AzaharVR: a draw that waits builds it itself (PipelineCache::BindPipeline): behind the
+    // builds of the draws that don't wait, it stood for all of theirs
+    if (!wait_built) {
+        worker->QueueWork([this] { RunWork(); });
+    }
     return wait_built;
 }
 
-bool GraphicsPipeline::Build(bool fail_on_compile_required) {
+bool GraphicsPipeline::Build(bool fail_on_compile_required, Part part) {
     MICROPROFILE_SCOPE(Vulkan_Pipeline);
 
     const u32 stride_alignment = instance.GetMinVertexStrideAlignment();
@@ -168,8 +224,11 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
     };
 
     const vk::PipelineMultisampleStateCreateInfo multisampling = {
-        .rasterizationSamples = vk::SampleCountFlagBits::e1,
-        .sampleShadingEnable = false,
+        .rasterizationSamples = vk::SampleCountFlagBits(info.state.attachments.sample_count),
+        // AzaharVR foveation: sample shading holds the shading rate at 1x1, so it is only on where
+        // it does something.
+        .sampleShadingEnable = info.state.attachments.sample_count > 1,
+        .minSampleShading = 1.0f,
     };
 
     const auto& blending = info.state.blending;
@@ -193,8 +252,20 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
         alpha_op = vk::BlendOp::eAdd;
     }
 
+    // The PICA blends whenever logic operations are off, and games draw opaque geometry with
+    // "source times one plus destination times zero". Passed on as blending it makes the GPU
+    // fetch the destination of every fragment for nothing, and a driver gives up on what it
+    // does for opaque geometry: Turnip stops updating its coarse depth buffer for the rest of
+    // the render pass at the first draw that blends and writes depth, which is the first draw
+    // of every scene. Copying the source is no blending, so it is not asked for (Azahar RF).
+    const bool blend_copies_source =
+        color_op == vk::BlendOp::eAdd && alpha_op == vk::BlendOp::eAdd &&
+        src_color_factor == vk::BlendFactor::eOne && dst_color_factor == vk::BlendFactor::eZero &&
+        src_alpha_factor == vk::BlendFactor::eOne && dst_alpha_factor == vk::BlendFactor::eZero &&
+        VideoCore::DrawSavings::g_skip_copy_blend.load(std::memory_order_relaxed);
+
     const vk::PipelineColorBlendAttachmentState colorblend_attachment = {
-        .blendEnable = blending.blend_enable,
+        .blendEnable = blending.blend_enable && !blend_copies_source,
         .srcColorBlendFactor = src_color_factor,
         .dstColorBlendFactor = dst_color_factor,
         .colorBlendOp = color_op,
@@ -280,12 +351,29 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
             continue;
         }
 
-        shader->WaitDone();
+        shader->FinishNow(); // AzaharVR: here, if no shader worker has begun it
         shader_stages[shader_count++] = vk::PipelineShaderStageCreateInfo{
             .stage = MakeShaderStage(i),
             .module = shader->Handle(),
             .pName = "main",
         };
+    }
+
+    // AzaharVR: the vertex shader is compiled without the fragment shader, and writes only what
+    // that reads, as the driver would see to with both of them.
+    const u32 outputs_read = stages[1] ? stages[1]->reads : ~0u; // in MakeShaderStage's order
+    const vk::SpecializationMapEntry outputs_entry{
+        .constantID = Pica::Shader::Generator::kOutputsReadId, .size = sizeof(outputs_read)};
+    const vk::SpecializationInfo outputs_info{.mapEntryCount = 1,
+                                              .pMapEntries = &outputs_entry,
+                                              .dataSize = sizeof(outputs_read),
+                                              .pData = &outputs_read};
+    if (instance.IsPipelineLibraryUsed()) {
+        for (u32 i = 0; i < shader_count; ++i) {
+            if (shader_stages[i].stage == vk::ShaderStageFlagBits::eVertex) {
+                shader_stages[i].pSpecializationInfo = &outputs_info;
+            }
+        }
     }
 
     // AzaharVR foveation: with the switch on, every pipeline takes the rate of a shading rate
@@ -310,7 +398,8 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
         .layout = pipeline_layout,
         .renderPass = renderpass_cache.GetDrawRenderpass(info.state.attachments.color, // AzaharVR
                                                          info.state.attachments.depth,
-                                                         info.density),
+                                                         info.density,
+                                                         info.state.attachments.sample_count),
     };
 
     if (instance.IsFragmentShadingRateSupported()) { // AzaharVR foveation
@@ -324,7 +413,18 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
     // Driver-refused pipelines used to throw out of worker threads or abort via UNREACHABLE_MSG
     // on Adreno/mobile drivers (adapted from PokeDaisy). Retry once without pipeline_cache, then
     // mark failed so draws are skipped safely.
-    vk::Result result = CreatePipeline(pipeline_cache, pipeline_info);
+    const auto start = std::chrono::steady_clock::now(); // AzaharVR
+    const auto create = [&](vk::PipelineCache cache) {
+        return instance.IsPipelineLibraryUsed() ? CreateFromParts(cache, pipeline_info, part)
+                                                : CreatePipeline(cache, pipeline_info);
+    };
+    vk::Result result = create(pipeline_cache);
+    if (times && result != vk::Result::eErrorPipelineCompileRequiredEXT) {
+        times->Add(
+            std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start)
+                .count(),
+            waited);
+    }
     if (result == vk::Result::eErrorPipelineCompileRequiredEXT) {
         return false;
     }
@@ -332,7 +432,7 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
         return false;
     }
     if (result != vk::Result::eSuccess && pipeline_cache) {
-        result = CreatePipeline(vk::PipelineCache{}, pipeline_info);
+        result = create(vk::PipelineCache{});
     }
     if (result != vk::Result::eSuccess) {
         LOG_ERROR(Render_Vulkan, "Graphics pipeline creation failed ({}): skipping draws",
@@ -358,6 +458,110 @@ vk::Result GraphicsPipeline::CreatePipeline(vk::PipelineCache cache,
     } catch (const std::exception& err) {
         LOG_ERROR(Render_Vulkan, "createGraphicsPipeline: {}", err.what());
         return vk::Result::eErrorUnknown;
+    }
+}
+
+namespace {
+
+/// The vertex parts that are being compiled. Threads that need the same one wait for the first: the
+/// driver would compile it for each of them, and a game's take most of the time.
+class VertexPartTurn {
+public:
+    explicit VertexPartTurn(u64 part_) : part{part_} {
+        std::unique_lock lock{mutex};
+        done.wait(lock, [this] { return !compiling.contains(part); });
+        compiling.insert(part);
+    }
+    ~VertexPartTurn() {
+        {
+            std::scoped_lock lock{mutex};
+            compiling.erase(part);
+        }
+        done.notify_all();
+    }
+
+private:
+    static inline std::mutex mutex;
+    static inline std::condition_variable done;
+    static inline std::unordered_set<u64> compiling;
+    const u64 part;
+};
+
+} // namespace
+
+u64 GraphicsPipeline::VertexPart(const std::array<Shader*, 3>& stages) {
+    return Common::HashCombine(reinterpret_cast<std::uintptr_t>(stages[0]),
+                               reinterpret_cast<std::uintptr_t>(stages[2]),
+                               stages[1] ? stages[1]->reads : ~0u);
+}
+
+vk::Result GraphicsPipeline::CreateFromParts(vk::PipelineCache cache,
+                                             const vk::GraphicsPipelineCreateInfo& create_info,
+                                             Part only) {
+    using Bits = vk::GraphicsPipelineLibraryFlagBitsEXT;
+    const std::span stages_all{create_info.pStages, create_info.stageCount};
+    // MAX_SHADER_STAGES' order: the fragment shader is in the middle.
+    boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MAX_SHADER_STAGES> vertices,
+        fragments;
+    for (const auto& stage : stages_all) {
+        (stage.stage == vk::ShaderStageFlagBits::eFragment ? fragments : vertices).push_back(stage);
+    }
+
+    const vk::Device device = instance.GetDevice();
+    // Only the state a part is made from: Turnip goes by the state's bits too when it looks for a
+    // compiled shader, so the preparing and the game have to ask for the same.
+    const auto make = [&](vk::UniquePipeline& into, vk::GraphicsPipelineLibraryFlagsEXT bits,
+                          const auto& stages_of) {
+        const vk::GraphicsPipelineLibraryCreateInfoEXT library{
+            .pNext = create_info.pNext,
+            .flags = bits,
+        };
+        vk::GraphicsPipelineCreateInfo info = create_info;
+        info.pNext = &library;
+        info.flags |= vk::PipelineCreateFlagBits::eLibraryKHR;
+        info.stageCount = static_cast<u32>(stages_of.size());
+        info.pStages = stages_of.data();
+        auto made = device.createGraphicsPipelineUnique(cache, info);
+        into = std::move(made.value);
+        return made.result;
+    };
+    try {
+        if (only != Part::Vertices) {
+            if (const auto result = make(parts[1], Bits::eFragmentShader, fragments);
+                result != vk::Result::eSuccess || only == Part::Fragments) {
+                return result;
+            }
+        }
+        {
+            // Not for one that only asks what's there.
+            std::optional<VertexPartTurn> turn;
+            if (!(create_info.flags &
+                  vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT)) {
+                turn.emplace(VertexPart(stages));
+            }
+            if (const auto result = make(parts[0], Bits::ePreRasterizationShaders, vertices);
+                result != vk::Result::eSuccess || only == Part::Vertices) {
+                return result;
+            }
+        }
+        const std::array handles{*parts[0], *parts[1]};
+        const vk::PipelineLibraryCreateInfoKHR from{
+            .pNext = create_info.pNext,
+            .libraryCount = static_cast<u32>(handles.size()),
+            .pLibraries = handles.data(),
+        };
+        const vk::GraphicsPipelineLibraryCreateInfoEXT rest{
+            .pNext = &from,
+            .flags = Bits::eVertexInputInterface | Bits::eFragmentOutputInterface,
+        };
+        vk::GraphicsPipelineCreateInfo info = create_info;
+        info.pNext = &rest;
+        info.stageCount = 0;
+        info.pStages = nullptr;
+        return CreatePipeline(cache, info);
+    } catch (const vk::SystemError& err) {
+        LOG_ERROR(Render_Vulkan, "createGraphicsPipeline, a part: {}", err.what());
+        return static_cast<vk::Result>(err.code().value());
     }
 }
 

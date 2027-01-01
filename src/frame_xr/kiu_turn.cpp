@@ -11,6 +11,7 @@
 #include <string>
 #include "common/frame_emu_poll.h"
 #include "common/frame_test_switches.h"
+#include "common/frame_way.h" // AzaharVR
 #include "common/logging/log.h"
 #include "common/settings.h" // AzaharFrame kiutoggles: Turning
 #include "core/core.h"
@@ -54,7 +55,8 @@ bool SwitchIs(const char* name, const char* value) {
 /// Right Stick mode: its own switch, or the first person switch (AzaharFrame kiuvr), which
 /// turns it on with the rest.
 bool ModeOn() {
-    return SwitchIs(kSwitchOn, "1") || Kiu::FirstPerson::On();
+    return SwitchIs(kSwitchOn, "1") || Kiu::FirstPerson::On() ||
+           (Common::FrameWay::TurnsByItself() && !Kiu::FirstPerson::CStickModLoaded()); // AzaharVR
 }
 
 std::mutex g_mutex;
@@ -251,7 +253,7 @@ void Hook(int64_t ticks, bool vblank) {
         Idle(s);
         return;
     }
-    const KT::Camera c = KT::FindCamera(reader, *s.build);
+    const KT::Camera c = KT::FindCamera(reader, *s.build, Common::FrameWay::HasWays());
     const int64_t host_now = NowNs();
     const double game_s = TicksToS(ticks);
     if (!vblank) {

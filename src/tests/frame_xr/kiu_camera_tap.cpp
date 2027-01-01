@@ -41,6 +41,13 @@ TEST_CASE("Kid Icarus camera tap: in a battle only, else Swap Screens", "[frame_
     other = scene;
     other.first_person = false;
     CHECK_FALSE(Nothing(other));
+    // AzaharVR: nor in a battle with no eye to stand in (the chariot); its pause is as anywhere.
+    Now chariot = battle;
+    chariot.only_seen = true;
+    CHECK_FALSE(Switches(chariot));
+    CHECK(Nothing(chariot));
+    chariot.paused = true;
+    CHECK_FALSE(Nothing(chariot));
     // The PC schemes' tap: R3 where it switches or swaps back, else Select.
     CHECK(IsR3(battle));
     CHECK_FALSE(IsR3({}));

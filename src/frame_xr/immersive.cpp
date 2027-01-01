@@ -20,6 +20,7 @@
 #include <utility>
 
 #include <fmt/format.h>
+#include "common/frame_way.h" // AzaharVR
 #include "common/layer_depth.h"
 #include "common/test_hooks.h"
 #include "common/atomic_file.h"
@@ -33,6 +34,8 @@
 #include "frame_xr/immersive.h"
 #include "frame_xr/immersive_layout.h"
 #include "frame_xr/immersive_names.h" // AzaharFrame kiu
+#include "frame_xr/sm3dl_hooks.h"     // AzaharVR sm3dl
+#include "frame_xr/cull_turn.h"       // AzaharVR dq8
 #include "frame_xr/ipd_smoother.h" // AzaharFrame ipd
 #include "frame_xr/kiu_first_person.h" // AzaharFrame kiuvr
 #include "frame_xr/kiu_powers_live.h" // AzaharFrame kiupowers
@@ -43,6 +46,7 @@
 #include "frame_xr/test_switches.h" // AzaharFrame integ9
 #include "frame_xr/vis/wrist_screen.h" // AzaharFrame kiu1s: the off hand
 #include "video_core/kiu_hud.h" // AzaharFrame kiu140
+#include "video_core/kiu_menu.h" // AzaharVR
 #include "video_core/vr_gaze.h" // AzaharVR foveation
 #include "video_core/kiu_hud_fade.h" // AzaharFrame kiuhs3a
 #include "video_core/kiu_view_tap.h" // AzaharFrame kiu140
@@ -365,7 +369,15 @@ struct State {
     bool menu_place = false; ///< AzaharFrame kiu1s: the menu panel goes where the head is now
     bool pause_place = false; ///< AzaharFrame kiu1s: the pause panel too
     bool pause_seen = false;  ///< AzaharFrame kiu1s: the pause panel was asked for last frame
+    bool pause_plays = false; ///< AzaharVR: it was the one while he plays (ButtonsPanel::Below)
     XrPosef pause_head{{0, 0, 0, 1}, {0, 0, 0}}; ///< where it is: the head then, upright
+    /// AzaharVR: Angel's Aim with ways: where all the game's pages are in the room, its hub and a
+    /// pause in the view too: the head's place and heading as the first of them came up. It stays
+    /// through every change of page; a battle in between, or a recentre, and it's taken again.
+    XrPosef ui_head{{0, 0, 0, 1}, {0, 0, 0}};
+    bool ui_placed = false;
+    bool ui_battle = false; ///< a battle's pause was the first: a menu after it is placed anew
+    XrTime menu_time = 0;        ///< AzaharVR: the last frame with a menu out of the view
     bool bottom_toggled = false; ///< the bottom screen's visibility flipped (the bumper chord)
     bool focus_bottom = false;   ///< the bottom screen is in focus (SetBottomFocused)
     bool menu_open = false;      ///< the in-game menu shows (immersive modes 2 and 3 pause)
@@ -374,6 +386,7 @@ struct State {
     /// AzaharFrame kiuwrist: the wrist screen (SetWristScreen) and the display frame it is for;
     /// `display_time`: this frame's (OnFrame).
     bool wrist_layout = false; ///< AzaharVR: SetWristLayout
+    bool wrist_hand = false;   ///< AzaharVR: its hand is there, or was a moment ago
     bool wrist_shown = false;
     XrPosef wrist_pose{{0, 0, 0, 1}, {0, 0, 0}};
     XrExtent2Df wrist_size{0.0f, 0.0f};
@@ -846,6 +859,16 @@ u32 ModeInUse() {
         return 0;
     }
     return Settings::ImmersiveRenderMode();
+}
+
+/// AzaharVR: common/frame_way.h PageOnOneScreen, by what GameMenu goes by: so the bottom screen
+/// isn't there for a frame between the two.
+bool MenuOnOneScreen() {
+    return KiuFirstPerson() &&
+           Common::FrameWay::g_now.page_shape.load(std::memory_order_relaxed) > 0.0f &&
+           (Kiu::FirstPerson::MenuUp() >= 0 || Kiu::FirstPerson::LessonFilm() ||
+            Kiu::FirstPerson::BoxAlone()) &&
+           !Common::FrameWay::OnView().below;
 }
 
 L::ScreenDecision Decision() {
@@ -1451,6 +1474,18 @@ void OnFrame(const FrameInfo& info) {
         if (shape == AutoShape::kAutomatic) { // AzaharFrame fixes7: eased, every frame
             g_top_aspect = AutoShape::Aspect();
         }
+        // AzaharVR: the big screen has the picture's own shape: wide in a battle, the game's in a
+        // menu or a film (common/frame_way.h).
+        static bool by_way = false;
+        const bool big_screen = Common::FrameWay::g_now.way.load(std::memory_order_relaxed) ==
+                                    Common::FrameWay::Way::BigScreen ||
+                                MenuOnOneScreen();
+        if (big_screen) {
+            g_top_aspect = kAspect3ds * Common::FrameWay::OnView().wide;
+        } else if (by_way) {
+            g_top_aspect = AspectFor(shape);
+        }
+        by_way = big_screen;
     }
     g.mode = mode;
     g.live = info.screens_live && visible;
@@ -1505,6 +1540,12 @@ void OnFrame(const FrameInfo& info) {
         if (was_engaged) {
             LOG_INFO(Frontend, "xr: immersive: view re-centred");
         }
+    }
+    // AzaharVR: the goddess's room faces as its panel and the menus before it do, wherever the
+    // player looked as it came back.
+    if (g.ui_placed && g.engaged && KiuFirstPerson() &&
+        Kiu::FirstPerson::ButtonsPanelNow() == Kiu::FirstPerson::ButtonsPanel::Hub) {
+        g.ref = g.ui_head;
     }
     // AzaharFrame heldquad: the poses kept are about this mode and rest pose only.
     g.poses.Keep(mode, ToIn(g.ref));
@@ -1692,6 +1733,9 @@ void OnFrame(const FrameInfo& info) {
                                           eye_shift, options, g.offset);
         }
         g.fill = {true, screen_fov, cam.aspect, eye_shift}; // AzaharFrame fovaxis: Fill View
+        // AzaharVR sm3dl: the margin drawn, for Super Mario 3D Land's Wider Culling (it counts as
+        // 1 when this stops for 120 VBlanks: Flat, or a mode that draws none).
+        Sm3dl::PublishDrawFactor(g.engaged ? std::max(g.solved.factor, g.solved.factor_y) : 1.0f);
         if (info.screens_live) {
             LogScaleSplit(menu_weight);
         }
@@ -1730,16 +1774,24 @@ void OnFrame(const FrameInfo& info) {
         wanted.link_gap = Kiu::Powers::HudGapNow(); // AzaharFrame kiupowers
         wanted.subtitle_size = static_cast<int>(v.vr_kiu_subtitle_size.GetValue());
         wanted.subtitle_height = static_cast<float>(v.vr_kiu_subtitle_height.GetValue());
+        wanted.subtitle_across = // AzaharVR
+            VideoCore::KiuHud::g_subtitle_across.load(std::memory_order_relaxed);
         const float tan_x = g.solved.tan_half_y * g.solved.aspect, tan_y = g.solved.tan_half_y;
         const bool battle = Kiu::FirstPerson::Battle(), page = Kiu::FirstPerson::BattlePage();
+        const VideoCore::KiuHud::Place in_battle =
+            VideoCore::KiuHud::PlaceFor(wanted, tan_x, tan_y, g.solved.pitch_rad);
+        // AzaharFrame kiutip: WithWords: a page's tip is where the battle's words are.
         if (battle && page) { // AzaharFrame kiu1s: the results as they start
-            hud_place = VideoCore::KiuHud::PagePlaceInBattle(tan_x, tan_y);
+            hud_place = VideoCore::KiuHud::WithWords(
+                VideoCore::KiuHud::PagePlaceInBattle(tan_x, tan_y), in_battle);
         } else if (Kiu::FirstPerson::MenuPage()) { // AzaharFrame kiuhud: the hub: in its room
             hud_place = VideoCore::KiuHud::PageInView(wanted, tan_x, tan_y);
+            hud_place.words = false;
         } else if (!battle) { // a page, over the game's own frame
-            hud_place = VideoCore::KiuHud::PagePlace(g.solved.factor, g.solved.factor_y);
+            hud_place = VideoCore::KiuHud::WithWords(
+                VideoCore::KiuHud::PagePlace(g.solved.factor, g.solved.factor_y), in_battle);
         } else {
-            hud_place = VideoCore::KiuHud::PlaceFor(wanted, tan_x, tan_y, g.solved.pitch_rad);
+            hud_place = in_battle;
         }
         static bool logged = false;
         if (!logged) {
@@ -1896,6 +1948,15 @@ void OnFrame(const FrameInfo& info) {
         }
     }
     VideoCore::Immersive::Publish(data);
+    { // AzaharVR dq8: what the picture is drawn with, for a game's own culling (cull_turn.h):
+      // the margins, and the turn mode 3 gives the game's view.
+        const s32 matrix_mode = data.mode > 9 ? data.mode % 10 : data.mode;
+        FrameXr::CullTurn::Publish(g.engaged ? data.factor : 1.0f, g.engaged ? data.factor_y : 1.0f,
+                                   g.engaged && matrix_mode == 3 && g.view.valid ? &data.inv_view
+                                                                                  : nullptr);
+        Sm3dl::PublishTurn(g.engaged && matrix_mode == 3 && g.view.valid ? &data.inv_view
+                                                                          : nullptr); // AzaharVR sm3dl
+    }
     KiuFirstPersonFrame(mode); // AzaharFrame kiuvr
 
     // AzaharFrame doubling: the per-second picture age line (Full modes, engaged).
@@ -2263,6 +2324,14 @@ void Uninstall() {
     VideoCore::Immersive::g_measure_camera = false; // AzaharFrame depth
 }
 
+void LeftVr() {
+    VideoCore::Immersive::Publish({});
+    VideoCore::KiuHud::g_live.Set({});
+    VideoCore::KiuHudFade::g_opacity.store(1.0f, std::memory_order_relaxed);
+    VideoCore::Immersive::g_text_as_drawn.store(false, std::memory_order_relaxed);
+    VideoCore::Immersive::g_measure_camera.store(false, std::memory_order_relaxed);
+}
+
 float TopAspect() {
     return g_top_aspect.load();
 }
@@ -2360,6 +2429,10 @@ ScreenLayers Screens(XrSpace local_space, XrSpace view_space, const ScreenPlacem
     out.bottom_curve = placement.bottom_curve;
     const Common::AltCore::Capabilities core_caps = GetCoreCapabilities();
     out.show_bottom = BottomShown() && core_caps.screens.has_bottom;
+    if ((Common::FrameWay::OnView().parts || MenuOnOneScreen()) &&
+        !g.focus_bottom) { // AzaharVR: one screen in a battle, and Angel's Aim's menus
+        out.show_bottom = false;
+    }
     out.full_mode = g.live && IsViewMode(g.mode); // AzaharFrame flash2
     if (core_caps.screens.rotation_deg != 0 && !g.engaged) {
         // DS Book Mode: rotate each screen quad around its local +Z axis (clockwise degrees).
@@ -2371,15 +2444,46 @@ ScreenLayers Screens(XrSpace local_space, XrSpace view_space, const ScreenPlacem
     }
     // AzaharFrame kiu1s: the pause panel is asked for (only in the view: outside it, a pause
     // that ends and another that starts are not taken for one).
+    // AzaharVR: and the panel of the game's buttons that are on the bottom screen alone.
+    using Panel = Kiu::FirstPerson::ButtonsPanel;
+    const Panel buttons = Kiu::FirstPerson::ButtonsPanelNow();
     const bool pause_asked = g.engaged && IsViewMode(g.mode) && KiuFirstPerson() && g.view.valid &&
-                             Kiu::FirstPerson::PausePanel();
-    if (pause_asked && (!g.pause_seen || (g.pause_place && g.view.time >= g.recentre_time))) {
+                             (Kiu::FirstPerson::PausePanel() || buttons != Panel::None);
+    const bool plays = buttons == Panel::Below; // that panel is for a hand meanwhile, not a page
+    if (pause_asked && (!g.pause_seen || (plays && !g.pause_plays) ||
+                        (g.pause_place && g.view.time >= g.recentre_time))) {
         const std::array<float, 4> q = Kiu::FirstPerson::NoRoll(
             g.view.head.orientation.x, g.view.head.orientation.y, g.view.head.orientation.z,
             g.view.head.orientation.w);
         g.pause_head = {{q[0], q[1], q[2], q[3]}, g.view.head.position};
+        if (Common::FrameWay::HasWays()) { // AzaharVR: level
+            g.pause_head.orientation = YawOnly(g.view.head.orientation);
+        }
         g.pause_place = false;
     }
+    if (Common::FrameWay::HasWays() && KiuFirstPerson()) { // AzaharVR: State::ui_head
+        const bool up = (pause_asked && !plays) || GameMenu();
+        const bool battle = Kiu::FirstPerson::Battle() || Kiu::FirstPerson::PlaysOther();
+        if (g.ui_battle && !battle && (GameMenu() || buttons == Panel::Hub)) {
+            g.ui_placed = false;
+        }
+        if (up && g.view.valid && !g.ui_placed && g.view.time >= g.recentre_time) {
+            g.ui_head = {YawOnly(g.view.head.orientation), g.view.head.position};
+            g.ui_placed = true;
+            g.ui_battle = battle;
+            LOG_INFO(Frontend, "xr: Angel's Aim: the pages' place in the room, {:.0f} deg to the left",
+                     2.0f * std::atan2(g.ui_head.orientation.y, g.ui_head.orientation.w) /
+                         L::kDegToRad);
+        } else if (!up && battle) {
+            g.ui_placed = false;
+        }
+        if (!plays) {
+            g.pause_head = g.ui_head;
+        }
+    } else {
+        g.ui_placed = false;
+    }
+    g.pause_plays = plays;
     if (pause_asked != g.pause_seen) {
         g.pause_seen = pause_asked;
         LOG_INFO(Frontend, "xr: Angel's Aim: the pause panel {}", pause_asked ? "up" : "away");
@@ -2402,6 +2506,7 @@ ScreenLayers Screens(XrSpace local_space, XrSpace view_space, const ScreenPlacem
     const auto place_wrist = [&](const Kiu::FirstPerson::BottomNow& bottom) {
         out.show_bottom = true;
         out.bottom_on_wrist = true;
+        out.bottom_locked = false;   // AzaharVR
         out.bottom_pointable = true; // AzaharFrame kiupanel: over the talk panel
         out.bottom_pose = g.wrist_pose;
         out.bottom_size = g.wrist_size;
@@ -2473,6 +2578,7 @@ ScreenLayers Screens(XrSpace local_space, XrSpace view_space, const ScreenPlacem
         for (int eye = 0; eye < 2; eye++) {
             const Input::Posef in_view =
                 L::FullQuadInView(g.solved, g.mode, eye, g.half_ipd, g.quad_half);
+            out.lock_pose[eye] = ToXr(in_view); // AzaharVR
             if (anchored) {
                 out.top_space = local_space;
                 const L::HeldScreen h = L::HeldFullQuad(
@@ -2489,6 +2595,8 @@ ScreenLayers Screens(XrSpace local_space, XrSpace view_space, const ScreenPlacem
             }
         }
         NoteSlip(anchored, anchor_head, out.top_pose);
+        out.lock_size = {g.solved.width(), g.solved.height()}; // AzaharVR
+        out.hud_locked = KiuFirstPerson() && Kiu::FirstPerson::HudLocked();
         out.top_pointable = false;
         out.show_bottom = false;
         // AzaharFrame kiuview: Kid Icarus first person's talk (portraits and words) is on the
@@ -2507,17 +2615,29 @@ ScreenLayers Screens(XrSpace local_space, XrSpace view_space, const ScreenPlacem
         // stays where the head was as the game paused (upright: NoRoll), so it is still to read
         // and to point at; a re-centre brings it in front again.
         const bool pause = pause_asked;
-        const bool pause_panel = Kiu::FirstPerson::PausePanelShown(pause, wrist_up);
+        // AzaharVR: with its parts laid out it is wide and has no background.
+        const bool floats = VideoCore::KiuMenu::g_live.Panel();
+        const bool pause_panel =
+            Kiu::FirstPerson::PausePanelShown(pause, wrist_up) && !Kiu::FirstPerson::PanelComes();
         if (pause_panel) {
             const Kiu::FirstPerson::PanelInView p = Kiu::FirstPerson::PersistentInView(
-                0.0f, Kiu::FirstPerson::kPauseDownDeg, Kiu::FirstPerson::kPauseWidthDeg,
-                320.0f / 240.0f);
+                floats && plays ? Kiu::FirstPerson::kOutRightDeg : 0.0f,
+                !floats ? Kiu::FirstPerson::PanelDownDeg(buttons)
+                : plays ? Kiu::FirstPerson::kOutDownDeg
+                        : 0.0f,
+                !floats ? Kiu::FirstPerson::kPauseWidthDeg
+                : plays ? Kiu::FirstPerson::kOutWidthDeg
+                        : Kiu::FirstPerson::kFloatWidthDeg,
+                floats ? Kiu::FirstPerson::kFloatShape : 320.0f / 240.0f,
+                floats ? Kiu::FirstPerson::kFloatDistanceM : Kiu::FirstPerson::kTalkDistanceM);
             out.bottom_pose = Compose(g.pause_head, XrPosef{{p.qx, p.qy, p.qz, p.qw},
                                                             {p.x, p.y, p.z}});
             out.bottom_size = {p.width, p.height};
             out.show_bottom = true;
             out.bottom_pointable = true;
             out.pause_panel = true;
+            out.bottom_out = floats && plays;
+            out.bottom_see_through = Common::FrameWay::HasWays();
             out.bottom_persistent = false; // the grips do not move it
             out.bottom_alpha = 1.0f;
             bottom_as_drawn = true;
@@ -2544,19 +2664,55 @@ ScreenLayers Screens(XrSpace local_space, XrSpace view_space, const ScreenPlacem
             const auto& v = Settings::values;
             const bool linked =
                 v.vr_kiu_portraits_linked.GetValue() && Kiu::FirstPerson::HudInView();
+            const float said = // AzaharVR: linked, with the subtitles aside too
+                linked ? VideoCore::KiuHud::g_subtitle_across.load(std::memory_order_relaxed)
+                       : 0.0f;
             const Kiu::FirstPerson::PanelInView p =
                 linked ? Kiu::FirstPerson::PortraitPlace(
-                             right, static_cast<float>(v.vr_kiu_subtitle_height.GetValue()))
+                             right, static_cast<float>(v.vr_kiu_subtitle_height.GetValue()), said)
                        : Kiu::FirstPerson::PortraitPlace(
                              right, Kiu::FirstPerson::kPortraitWordsDeg,
                              static_cast<float>(v.vr_kiu_portraits_across.GetValue()),
                              static_cast<float>(v.vr_kiu_portraits_height.GetValue()));
             const float size = portraits_up ? 1.0f : Kiu::FirstPerson::kPortraitShrunk;
+            // AzaharFrame kiutalkplace: Portrait Side: Both Sides (the characters alone only).
+            const bool cutout = Kiu::Talk::CutoutWanted();
+            const bool both = cutout && Kiu::FirstPerson::PortraitsBoth();
+            Kiu::FirstPerson::BothSides sides;
+            if (both) {
+                sides = Kiu::FirstPerson::PortraitsBothPlace(
+                    Kiu::FirstPerson::PortraitAsideDeg(
+                        right, linked ? 0.0f
+                                      : static_cast<float>(v.vr_kiu_portraits_across.GetValue())),
+                    linked ? static_cast<float>(v.vr_kiu_subtitle_height.GetValue())
+                           : Kiu::FirstPerson::kPortraitWordsDeg,
+                    linked ? 0.0f : static_cast<float>(v.vr_kiu_portraits_height.GetValue()),
+                    g.solved.pitch_rad, g.solved.tan_half_y * g.solved.aspect,
+                    g.solved.tan_half_y, said);
+            }
+            out.bottom_talk_cell = 0.0f;
             if (Kiu::FirstPerson::WordsPlane()) { // AzaharFrame kiuhs3a: where the words are
-                const Kiu::FirstPerson::InPlane at = Kiu::FirstPerson::ToPlane(
-                    p, g.solved.pitch_rad, g.solved.tan_half_y * g.solved.aspect,
-                    g.solved.tan_half_y);
+                const Kiu::FirstPerson::InPlane at =
+                    both ? sides.plane
+                         : Kiu::FirstPerson::ToPlane(p, g.solved.pitch_rad,
+                                                     g.solved.tan_half_y * g.solved.aspect,
+                                                     g.solved.tan_half_y);
+                out.bottom_talk_cell = both ? sides.cell : 0.0f;
                 for (int eye = 0; eye < 2; eye++) {
+                    if (out.hud_locked) { // AzaharVR: with the head, not with the picture
+                        const float half_x = 0.5f * out.lock_size.width;
+                        const float half_y = 0.5f * out.lock_size.height;
+                        out.bottom_lock_pose[eye] =
+                            Compose(out.lock_pose[eye],
+                                    XrPosef{{0, 0, 0, 1}, {at.u * half_x, at.v * half_y, 0.0f}});
+                        out.bottom_lock_size[eye] = {2.0f * at.half_u * half_x * size,
+                                                     2.0f * at.half_v * half_y * size};
+                        (eye ? out.bottom_pose_right : out.bottom_pose) =
+                            Compose(g.view.head, out.bottom_lock_pose[eye]);
+                        (eye ? out.bottom_size_right : out.bottom_size) = out.bottom_lock_size[eye];
+                        out.bottom_locked = true;
+                        continue;
+                    }
                     const XrPosef screen = out.top_space == view_space
                                                ? Compose(g.view.head, out.top_pose[eye])
                                                : out.top_pose[eye];
@@ -2569,12 +2725,16 @@ ScreenLayers Screens(XrSpace local_space, XrSpace view_space, const ScreenPlacem
                 }
                 in_plane = true;
             } else {
+                const Kiu::FirstPerson::PanelInView& at = both ? sides.panel : p;
                 out.bottom_pose =
-                    Compose(g.view.head, XrPosef{{p.qx, p.qy, p.qz, p.qw}, {p.x, p.y, p.z}});
-                out.bottom_size = {p.width * size, p.height * size};
+                    Compose(g.view.head, XrPosef{{at.qx, at.qy, at.qz, at.qw}, {at.x, at.y, at.z}});
+                out.bottom_size = {at.width * size, at.height * size};
+                out.bottom_talk_cell =
+                    both ? Kiu::FirstPerson::PanelCell(sides, p.width) : 0.0f;
             }
+            out.bottom_talk_right = right;
             out.bottom_cut = cut;
-            out.bottom_talk = Kiu::Talk::CutoutWanted(); // AzaharFrame kiutalk
+            out.bottom_talk = cutout; // AzaharFrame kiutalk
             out.show_bottom = true;
             out.bottom_pointable = false;
             out.bottom_alpha = Kiu::FirstPerson::PortraitAlpha(); // its own opacity
@@ -2598,7 +2758,8 @@ ScreenLayers Screens(XrSpace local_space, XrSpace view_space, const ScreenPlacem
         // menu's layers, for looking only.
         const Kiu::FirstPerson::BottomNow bottom = Kiu::FirstPerson::BottomScreenNow();
         L::PlacePreviewState s;
-        s.wanted = g.place_preview && !Kiu::FirstPerson::MenuPanel(); // kiu1s: its own place
+        s.wanted = g.place_preview && !Kiu::FirstPerson::MenuPanel() && // kiu1s: its own place
+                   !MenuOnOneScreen(); // AzaharVR: nothing is on it there
         s.menu_open = g.menu_open;
         s.first_person = true;
         s.view_valid = g.view.valid;
@@ -2627,6 +2788,32 @@ ScreenLayers Screens(XrSpace local_space, XrSpace view_space, const ScreenPlacem
                      out.bottom_size.width, out.bottom_size.height, out.bottom_pose.position.x,
                      out.bottom_pose.position.y, out.bottom_pose.position.z, out.bottom_alpha);
         }
+    }
+    // AzaharVR: a menu of the game's in Angel's Aim with the Bottom Screen on the wrist: there, as
+    // in a battle. Below the other one only while there is no hand to have it.
+    if (Common::FrameWay::HasWays() && !g.engaged && !g.focus_bottom && GameMenu()) {
+        const Kiu::FirstPerson::BottomNow bottom = Kiu::FirstPerson::BottomScreenNow();
+        if (bottom.mode == Kiu::FirstPerson::BottomScreen::Wrist && wrist_up) {
+            place_wrist(bottom);
+        } else if (bottom.mode == Kiu::FirstPerson::BottomScreen::Wrist && g.wrist_hand) {
+            out.show_bottom = false;
+        }
+    }
+    if (Common::FrameWay::HasWays() && !g.engaged && GameMenu() && g.ui_placed) { // AzaharVR
+        // One screen is straight ahead, where the room's panel is; two are placed as ever.
+        const bool below = out.show_bottom && !out.bottom_on_wrist && !out.bottom_preview;
+        if (!below) {
+            out.top_pose[0] =
+                out.top_pose[1] = {{0, 0, 0, 1}, {0, 0, -Kiu::FirstPerson::kFloatDistanceM}};
+        }
+        out.top_from = g.ui_head.position;
+        for (XrPosef& pose : out.top_pose) {
+            pose = Compose(g.ui_head, pose);
+        }
+        if (below) {
+            out.bottom_pose = Compose(g.ui_head, out.bottom_pose);
+        }
+        out.screens_fixed = true;
     }
     if (wrist_layout && !(g.engaged && IsViewMode(g.mode))) { // AzaharVR: on the wrist or not shown
         if (wrist_up && (out.show_bottom || g.engaged)) {
@@ -2675,11 +2862,22 @@ ScreenLayers Screens(XrSpace local_space, XrSpace view_space, const ScreenPlacem
         out.bottom_pointable = true;
         out.bottom_alpha = 1.0f;
     }
+    // AzaharVR: the first pictures of the goddess's room after a menu are drawn with the game's own
+    // camera, much too large in the view: it is dark for as long.
+    if (Common::FrameWay::HasWays() && KiuFirstPerson()) {
+        constexpr XrTime kOwnCameraNs = 60'000'000;
+        if (GameMenu()) {
+            g.menu_time = g.display_time;
+        } else if (g.engaged && IsViewMode(g.mode) && g.display_time - g.menu_time < kOwnCameraNs) {
+            out.show_top = out.show_bottom = false;
+        }
+    }
     const float top_distance = out.top_space == view_space || (g.engaged && IsViewMode(g.mode))
                                    ? g.solved.distance
                                    : DistanceTo(out.top_pose[0]);
     // (the portraits in the screen's plane are over it, aside or not)
-    out.bottom_first = !in_plane && DistanceTo(out.bottom_pose) > top_distance;
+    // AzaharVR: nor is the pause panel ever behind it, at a small World Scale.
+    out.bottom_first = !in_plane && !out.pause_panel && DistanceTo(out.bottom_pose) > top_distance;
     if (g.engaged || out.bottom_preview || out.screens_fixed) {
         out.bottom_curve = 0.0f; // not at the second slot's own place
     }
@@ -2711,7 +2909,9 @@ void SetWristLayout(bool on) { // AzaharVR
     g.wrist_layout = on;
 }
 
-void SetWristScreen(bool shown, const XrPosef& pose, XrExtent2Df size, XrTime display_time) {
+void SetWristScreen(bool shown, const XrPosef& pose, XrExtent2Df size, XrTime display_time,
+                    bool hand) {
+    g.wrist_hand = hand;
     g.wrist_shown = shown;
     g.wrist_pose = pose;
     g.wrist_size = size;
@@ -2719,7 +2919,7 @@ void SetWristScreen(bool shown, const XrPosef& pose, XrExtent2Df size, XrTime di
 }
 
 bool GameMenu() { // AzaharFrame kiu1s
-    return KiuFirstPerson() && Kiu::FirstPerson::MenuUp() >= 0;
+    return KiuFirstPerson() && (Kiu::FirstPerson::MenuUp() >= 0 || Kiu::FirstPerson::Asks());
 }
 
 void SetMenuOpen(bool open) {
@@ -2998,6 +3198,7 @@ void OnRecentred(XrTime change_time) {
     // located at or after the change.
     g.rest.Recentre(change_time);
     g.menu_place = g.pause_place = true; // AzaharFrame kiu1s
+    g.ui_placed = false;                 // AzaharVR
 }
 
 bool OnResetPanels(bool stick_hold) {
@@ -3008,6 +3209,7 @@ bool OnResetPanels(bool stick_hold) {
     // Position also puts the Immersive Offset back to the middle: everything to the defaults.
     g.rest.Recentre(0);
     g.menu_place = g.pause_place = true; // AzaharFrame kiu1s
+    g.ui_placed = false;                 // AzaharVR
     g.poses.Clear(); // AzaharFrame heldquad
     // AzaharFrame aa6dof2: Angel's Aim draws the screen at true size whatever its placement and
     // offset are, so Reset Position only re-centres there; the game's saved placement and

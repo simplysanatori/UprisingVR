@@ -10,11 +10,13 @@
 #include <cmath>
 #include <cstdio>
 
+#include "common/frame_app.h" // AzaharVR appnames
 #include "common/frame_product.h"
 #include "common/cover_strings.h"
 #include "common/layer_depth.h"
 #include "frame_xr/immersive_names.h" // AzaharFrame kiu
 #include "frame_xr/input/controller_names.h" // AzaharVR pchelp
+#include "frame_xr/menu/app_menu.h"
 #include "frame_xr/menu/ds_drawing.h"
 #include "frame_xr/menu/md3_fonts.h"
 #include "frame_xr/immersive_layout.h" // AzaharFrame natural: World Scale's stops
@@ -27,19 +29,29 @@ namespace Sym = ::FrameXr::Menu::Icon;
 namespace {
 
 // Layout (dp). The rail on the left, the pane (the tab's content) to its right.
-constexpr float kRailW = 104.0f;
-constexpr float kRailItemH = 72.0f; // AzaharFrame ui3: 80 until the seventh tab (Homebrew)
-constexpr float kPaneMargin = 12.0f;
-constexpr float kPaneRadius = 24.0f;
-constexpr float kPad = 24.0f;      ///< inside the pane
-constexpr float kControlH = 48.0f; ///< segmented buttons, menu buttons, the rows' buttons
-constexpr float kLabelGap = 24.0f; ///< between a row's label and its control
-constexpr float kStatRowH = 44.0f;
+// AzaharVR: its sizes are the look's (look.h).
+using Dim::kControlH;
+using Dim::kControlW;
+using Dim::kHeadingH;
+using Dim::kLabelGap;
+using Dim::kOneColumn;
+using Dim::kPad;
+using Dim::kPadY;
+using Dim::kPaneMargin;
+using Dim::kPaneRadius;
+using Dim::kRailItemH;
+using Dim::kRailItemSmallH;
+using Dim::kRailW;
+using Dim::kRowOut;
+using Dim::kStatRowH;
+using Dim::kStripH;
+using Dim::kSwitchW;
+constexpr float kRowCloseH = 60.0f; ///< the closest rows stand (DrawRows), 12 dp between controls
 constexpr int kSlots = 10;
 
 /// Which of the DS's screens Layer Depth is for, in the order of ds_depth_on.
 constexpr const char* kDepthOnLabel = "Depth On";
-const std::vector<std::string> kDepthOnChoices{"Both Screens", "Top Screen", "Bottom Screen"};
+const std::vector<std::string> kDepthOnChoices{"Both Screens", "DS Top Screen", "DS Bottom Screen"}; // owner 2026-12-08
 const std::vector<std::string> kDepthOnSlotChoices{"Both Screens", "Primary Screen",
                                                    "Secondary Screen"};
 /// Whether they are the DS's screens or the slots, in the order of ds_depth_by_slot.
@@ -64,7 +76,6 @@ constexpr std::array<TabInfo, static_cast<int>(Tab::Count)> kTabs{{
 constexpr std::array<Tab, static_cast<int>(Tab::Count)> kRailOrder{
     Tab::Main, Tab::Games,    Tab::Position, Tab::Controls,
     Tab::Mods, Tab::Homebrew, Tab::Stats,    Tab::Settings};
-constexpr float kRailItemSmallH = 64.0f; ///< AzaharVR: with more tabs than fit at kRailItemH
 
 } // namespace
 
@@ -101,6 +112,9 @@ std::string Format(const char* f, double v) {
 }
 
 std::string SliderText(Id id, float value) {
+    if (const AppRow* own = AppRowOf(id)) { // AzaharVR: a program's
+        return own->text ? own->text(value) : Format("%.0f", value);
+    }
     if (id == Id::GameFov || id == Id::ScreenGap) {
         return Format("%.0f\u00b0", value);
     }
@@ -134,6 +148,9 @@ std::string SliderText(Id id, float value) {
         id == Id::TurnSpeedVertical) { // AzaharFrame fixa
         // AzaharFrame reticle: tenths of 1x, "2.0x" (AzaharFrame kiugyro: the gyro's too)
         return Format("%.1fx", value / 10.0f);
+    }
+    if (id == Id::KiuMarkerSize && value < 17.5f) { // AzaharVR: Markers' Off
+        return "Off";
     }
     if (id == Id::TurnZone || id == Id::RecoilCharged || id == Id::RecoilRapid ||
         id == Id::WeaponScale || id == Id::ProjectileSize || id == Id::ProjectileSpeed ||
@@ -189,11 +206,10 @@ std::string SliderText(Id id, float value) {
     if (id == Id::LayerDepth && value < 0.5f) {
         return "Off";
     }
-    if (id == Id::Ds3dDepth || id == Id::ShaderStrength || id == Id::CrtCurvature) {
+    if (id == Id::Ds3dDepth || id == Id::ShaderStrength || id == Id::CrtCurvature ||
+        id == Id::SuperResolutionSharpness || id == Id::EyeConvergenceSpeed ||
+        id == Id::FrameGenFlow || id == Id::GazeDimAmount) {
         return Format("%.0f%%", value);
-    }
-    if (id == Id::KiuMarkerSize && value < 17.5f) { // AzaharVR: Markers' Off
-        return "Off";
     }
     if (id == Id::AutosaveEvery) { // AzaharFrame autosave: the stop's minutes
         const int i = std::clamp(static_cast<int>(std::lround(value)), 0,
@@ -230,6 +246,33 @@ Row RowFor(Id id, const MenuModel& m) {
         r.kind = RowKind::Switch;
         r.on = on;
     };
+    if (const AppRow* own = AppRowOf(id)) { // AzaharVR: a program's
+        const int value = AppRowValue(m, id);
+        switch (own->kind) {
+        case AppRow::Kind::Switch:
+            on_off(value != 0);
+            break;
+        case AppRow::Kind::Choice:
+            segmented(std::clamp(value, 0, static_cast<int>(own->options.size()) - 1));
+            break;
+        case AppRow::Kind::Menu:
+            segmented(
+                std::clamp(value, 0, std::max(static_cast<int>(OptionsFor(id).size()) - 1, 0)));
+            r.kind = RowKind::MenuButton;
+            break;
+        case AppRow::Kind::Slider:
+            slider(value);
+            break;
+        case AppRow::Kind::Button: // drawn at the row's end, with its label (DrawRowItems)
+            r.kind = RowKind::Button;
+            r.on = value != 0;
+            break;
+        case AppRow::Kind::Header:
+            r.kind = RowKind::Header;
+            break;
+        }
+        return r;
+    }
     switch (id) {
     case Id::GyroAim:
         segmented(AimingIndexOf(m.gyro_aim));
@@ -389,6 +432,9 @@ Row RowFor(Id id, const MenuModel& m) {
     case Id::KiuStickClick: // AzaharFrame kiucam
         segmented(std::clamp(m.kiu_stick_click, 0, 1));
         break;
+    case Id::KiuDodge:
+        segmented(std::clamp(m.kiu_dodge, 0, 2));
+        break;
     case Id::Kiu60Fps: // AzaharFrame kiu60
         segmented(std::clamp(m.kiu_60fps, 0, 1));
         break;
@@ -407,14 +453,41 @@ Row RowFor(Id id, const MenuModel& m) {
     case Id::Pd3dsCompanionLocation:
         segmented(std::clamp(m.pd3ds_companion_location, 0, 1));
         break;
+    case Id::PdCompanionFlat:
+        segmented(std::clamp(m.pd_companion_flat, 0, 1));
+        break;
     case Id::FoveatedRendering: // AzaharVR foveation
         segmented(std::clamp(m.foveated_rendering, 0, 3));
+        break;
+    case Id::SuperResolution:
+        segmented(std::clamp(m.super_resolution, 0, 3));
+        break;
+    case Id::SuperResolutionSharpness:
+        slider(m.super_resolution_sharpness);
+        break;
+    case Id::MetaSuperResolution:
+        segmented(std::clamp(m.meta_super_resolution, 0, 2));
+        break;
+    case Id::FrameGen:
+        segmented(std::clamp(m.frame_gen, 0, 5));
+        break;
+    case Id::FrameGenFlow:
+        slider(m.frame_gen_flow);
         break;
     case Id::FoveationInnerRadius:
         slider(m.foveation_inner_radius);
         break;
     case Id::FoveationMiddleRadius:
         slider(m.foveation_middle_radius);
+        break;
+    case Id::CameraPullback:
+        slider(m.camera_pullback);
+        break;
+    case Id::HudSpacingX:
+        slider(m.hud_spacing_x);
+        break;
+    case Id::HudSpacingY:
+        slider(m.hud_spacing_y);
         break;
     case Id::FoveationMiddleRate:
         segmented(std::clamp(m.foveation_middle_rate, 0, 4));
@@ -442,6 +515,12 @@ Row RowFor(Id id, const MenuModel& m) {
         break;
     case Id::KiuTalkPortraitsOpacity:
         slider(m.kiu_talk_portraits_opacity);
+        break;
+    case Id::KiuBattleScreens: // AzaharVR
+        segmented(std::clamp(m.kiu_battle_screens, 0, 1));
+        break;
+    case Id::KiuPortraitsBoth:
+        segmented(std::clamp(m.kiu_portraits_both, 0, 1));
         break;
     case Id::KiuPortraitsLinked:
         segmented(std::clamp(m.kiu_portraits_linked, 0, 1));
@@ -508,7 +587,10 @@ Row ConvergenceRow(MakeRow& row, int value) {
 } // namespace
 
 std::vector<Row> AllRowsFor(Tab tab, const MenuModel& m, SettingsSection section) {
-    const auto lock = [&m](Id id) { return m.locked[static_cast<std::size_t>(id)]; };
+    const auto lock = [&m, why_not = CurrentAppMenu().why_not](Id id) {
+        const Lock own = m.locked[static_cast<std::size_t>(id)];
+        return own == Lock::None && why_not && !why_not(id, m).empty() ? Lock::AppSays : own;
+    };
     const auto row = [&](Id id, RowKind kind, int selected = 0, bool on = false) {
         Row r{id, kind, lock(id)};
         r.selected = selected;
@@ -565,9 +647,20 @@ std::vector<Row> AllRowsFor(Tab tab, const MenuModel& m, SettingsSection section
             rows.push_back(ss);
         }
         rows.push_back(row(Id::HideBottomScreen, RowKind::Switch, 0, m.hide_bottom_screen));
+        if (m.gaze_available) {
+            rows.push_back(row(Id::GazeDimSecondary, RowKind::Switch, 0, m.gaze_dim_secondary));
+            if (m.gaze_dim_secondary) { // drops down under it while it is on
+                Row dim = row(Id::GazeDimAmount, RowKind::Slider);
+                const SliderRange dr = SliderFor(Id::GazeDimAmount);
+                const float dv = std::clamp(static_cast<float>(m.gaze_dim_amount), dr.min, dr.max);
+                dim.t = (dv - dr.min) / (dr.max - dr.min);
+                dim.value = SliderText(Id::GazeDimAmount, dv);
+                rows.push_back(dim);
+            }
+        }
         rows.push_back(row(Id::FreeScreenPosition, RowKind::Switch, 0, m.free_screen_position));
         rows.push_back(row(Id::MoveScreens, RowKind::Segmented, m.move_screens)); // AzaharFrame menu
-        rows.push_back(row(Id::ScreenShape, RowKind::MenuButton, m.screen_shape));
+        rows.push_back(row(Id::ScreenShape, RowKind::MenuButton, ShapeIndexOf(m.screen_shape)));
         Row curve = row(Id::ScreenCurve, RowKind::Slider);
         const SliderRange cr = SliderFor(Id::ScreenCurve);
         const float curve_at = std::clamp(static_cast<float>(m.screen_curve), cr.min, cr.max);
@@ -586,6 +679,30 @@ std::vector<Row> AllRowsFor(Tab tab, const MenuModel& m, SettingsSection section
                 r.lock = Lock::FullOnly;
             }
             return r;
+        };
+        // AzaharFrame projdef: how the Primary screen is drawn in the Full modes, never locked;
+        // while Motion Clarity is on here it takes the panel in the Full modes, and the row says
+        // so there (elsewhere the screen is a panel anyway, Motion Clarity or not).
+        const auto add_panel = [&] {
+            Row panel = row(Id::ScreenAsPanel, RowKind::Switch, 0, m.screen_as_panel);
+            if (m.motion_clarity_immersive && m.immersive_mode >= 2) {
+                panel.value = Immersive::Names::kScreenAsPanelNote;
+            }
+            rows.push_back(panel);
+        };
+        // AzaharFrame flash; fixa: Motion Clarity in the Full modes (vr_motion_clarity_immersive,
+        // read alone), never locked: elsewhere it does nothing, and its tooltip says where it
+        // works (the Graphics section has the Off and Wide modes' own).
+        const auto add_bfi = [&] {
+            Row bfi = row(Id::MotionClarity, RowKind::Switch, 0, m.motion_clarity_immersive);
+            if (m.bfi_uneven_hz > 0) { // AzaharFrame bfidr: a note, not a lock
+                bfi.value = Immersive::Names::NeedsRefreshNote(m.bfi_uneven_hz);
+            }
+            rows.push_back(bfi);
+            // AzaharFrame fixa: Match Bottom Screen Brightness drops down under it while it is on.
+            if (m.motion_clarity_immersive) {
+                rows.push_back(row(Id::MatchBottom, RowKind::Switch, 0, m.match_bottom));
+            }
         };
         // AzaharVR: Console (DS, GBA and Game Boy games): what is used while playing first.
         if (section == SettingsSection::Console) {
@@ -626,6 +743,7 @@ std::vector<Row> AllRowsFor(Tab tab, const MenuModel& m, SettingsSection section
             // segment (four choices beside the label).
             rows.push_back(row(Id::FastForwardAudio, RowKind::MenuButton, m.fast_forward_audio)); // ffaudio
             rows.push_back(row(Id::MenuPausesGame, RowKind::Switch, 0, m.menu_pauses_game)); // AzaharVR
+            rows.push_back(row(Id::MenuSounds, RowKind::Switch, 0, m.menu_sounds));
             // AzaharVR cpuwide: only where the session narrowed the CPUs (the Frame); here in
             // General, as it helps every game (DS 3D too), not only Immersive Mode.
             if (m.cpu_narrowed) {
@@ -654,6 +772,12 @@ std::vector<Row> AllRowsFor(Tab tab, const MenuModel& m, SettingsSection section
                 rows.push_back(
                     row(Id::DownloadGameCovers, RowKind::Switch, 0, m.games.download_covers));
                 rows.push_back(row(Id::DownloadThumbnails, RowKind::Button));
+                Row login = row(Id::CoversRomM, RowKind::Link);
+                login.value = Common::CoverText::RomMValue(m.games.romm);
+                rows.push_back(login);
+                login = row(Id::CoversGridKey, RowKind::Link);
+                login.value = Common::CoverText::GridKeyValue(m.games.grid_key);
+                rows.push_back(login);
             }
             rows.push_back(row(Id::MoreSettings, RowKind::Link));
             rows.push_back(row(Id::HelpHeader, RowKind::Header)); // AzaharFrame crashreport
@@ -662,12 +786,6 @@ std::vector<Row> AllRowsFor(Tab tab, const MenuModel& m, SettingsSection section
             return rows;
         }
         if (section == SettingsSection::Graphics) {
-            // AzaharFrame depth3d
-            Row depth = row(Id::Depth3d, RowKind::Slider);
-            const SliderRange dr = SliderFor(Id::Depth3d);
-            depth.t = (static_cast<float>(m.depth_3d) - dr.min) / (dr.max - dr.min);
-            depth.value = SliderText(Id::Depth3d, static_cast<float>(m.depth_3d));
-            rows.push_back(depth);
             // AzaharFrame menuux: the renderer's settings people change most, for VR.
             // Set over it in Azahar's window, a DS game is drawn at the highest here.
             const int factor = Common::AltCore::IsDs(m.core.kind)
@@ -689,6 +807,71 @@ std::vector<Row> AllRowsFor(Tab tab, const MenuModel& m, SettingsSection section
                 rows.push_back(row(Id::RefreshRate, RowKind::Segmented, m.refresh_rate));
             }
             rows.push_back(row(Id::TextureFilter, RowKind::Segmented, m.texture_filter));
+            rows.push_back(row(Id::OptimizePreset, RowKind::Button)); // AzaharVR: measures
+            rows.push_back(
+                row(Id::SuperResolution, RowKind::Segmented, std::clamp(m.super_resolution, 0, 3)));
+            if (m.super_resolution > 0) {
+                Row sharp = row(Id::SuperResolutionSharpness, RowKind::Slider);
+                const SliderRange sr = SliderFor(Id::SuperResolutionSharpness);
+                const float sv = std::clamp(static_cast<float>(m.super_resolution_sharpness),
+                                            sr.min, sr.max);
+                sharp.t = (sv - sr.min) / (sr.max - sr.min);
+                sharp.value = SliderText(Id::SuperResolutionSharpness, sv);
+                rows.push_back(sharp);
+            }
+            if (m.has_meta_super_resolution) {
+                rows.push_back(row(Id::MetaSuperResolution, RowKind::Segmented,
+                                   std::clamp(m.meta_super_resolution, 0, 2)));
+            }
+            if (m.frame_gen_row) {
+                Row fg = row(Id::FrameGen, RowKind::Segmented, std::clamp(m.frame_gen, 0, 5));
+                if (m.frame_gen > 0) {
+                    if (m.frame_gen_state == 2) {
+                        fg.note = "Missing Lossless.dll";
+                        fg.note_warn = true;
+                    } else if (m.frame_gen_state == 3) {
+                        fg.note = "Unsupported GPU";
+                        fg.note_warn = true;
+                    } else if (m.frame_gen_state == 4) {
+                        fg.note = "LSFG Error";
+                        fg.note_warn = true;
+                    } else if (m.frame_gen_state == 1) {
+                        fg.note = "LSFG Active";
+                    }
+                }
+                rows.push_back(fg);
+                if (m.frame_gen > 0) {
+                    // AzaharVR: the player's own Lossless.dll, from a file browser
+                    rows.push_back(row(Id::ImportLosslessDll, RowKind::Link));
+                    Row flow = row(Id::FrameGenFlow, RowKind::Slider);
+                    const SliderRange fr = SliderFor(Id::FrameGenFlow);
+                    const float fv = std::clamp(static_cast<float>(m.frame_gen_flow), fr.min,
+                                                fr.max);
+                    flow.t = (fv - fr.min) / (fr.max - fr.min);
+                    flow.value = SliderText(Id::FrameGenFlow, fv);
+                    rows.push_back(flow);
+                }
+            }
+            // AzaharVR foveation: eye-tracked / fixed foveated rendering (works in Normal,
+            // Wide, Synthetic 3D, and Immersive modes) and its ring controls while on.
+            rows.push_back(row(Id::FoveatedRendering, RowKind::Segmented,
+                               std::clamp(m.foveated_rendering, 0, 3)));
+            if (m.foveated_rendering > 0) {
+                for (const auto& [id, value] :
+                     {std::pair{Id::FoveationInnerRadius, m.foveation_inner_radius},
+                      std::pair{Id::FoveationMiddleRadius, m.foveation_middle_radius}}) {
+                    Row r = row(id, RowKind::Slider);
+                    const SliderRange sr = SliderFor(id);
+                    const float v = std::clamp(static_cast<float>(value), sr.min, sr.max);
+                    r.t = (v - sr.min) / (sr.max - sr.min);
+                    r.value = SliderText(id, v);
+                    rows.push_back(r);
+                }
+                rows.push_back(row(Id::FoveationMiddleRate, RowKind::Segmented,
+                                   std::clamp(m.foveation_middle_rate, 0, 4)));
+                rows.push_back(row(Id::FoveationOuterRate, RowKind::Segmented,
+                                   std::clamp(m.foveation_outer_rate, 0, 4)));
+            }
             {
                 const auto sv = ShadersFor(m.core);
                 const auto it = std::find(sv.begin(), sv.end(), m.shader);
@@ -736,6 +919,8 @@ std::vector<Row> AllRowsFor(Tab tab, const MenuModel& m, SettingsSection section
             rows.push_back(row(Id::AsyncShaders, RowKind::Switch, 0, m.async_shaders));
             rows.push_back(row(Id::AccurateImageCopies, RowKind::Segmented, // accxfer, xfergpu
                                m.accurate_image_copies));
+            rows.push_back(row(Id::EvenFramePacing, RowKind::Switch, 0, m.even_frame_pacing));
+            rows.push_back(row(Id::New3dsClock, RowKind::Switch, 0, m.new_3ds_clock));
             rows.push_back(row(Id::ExperimentalHeader, RowKind::Header));
             // AzaharVR: DS, GBA and Game Boy games
             Row layers = row(Id::LayerDepth, RowKind::Slider);
@@ -779,6 +964,8 @@ std::vector<Row> AllRowsFor(Tab tab, const MenuModel& m, SettingsSection section
                 } else {
                     rows.push_back(row(Id::DioramaVolume, RowKind::Segmented,
                                        std::clamp(m.diorama_volume, 0, 3)));
+                    rows.push_back(row(Id::DioramaShadows, RowKind::Segmented,
+                                       std::clamp(m.diorama_shadows, 0, 2)));
                     rows.push_back(row(Id::DioramaAutoDepth, RowKind::Segmented,
                                        std::clamp(m.diorama_auto_depth, 0, 1)));
                     rows.push_back(row(Id::GbaMapSplit, RowKind::Segmented,
@@ -806,6 +993,16 @@ std::vector<Row> AllRowsFor(Tab tab, const MenuModel& m, SettingsSection section
             if (Is3ds(m.core)) {
                 rows.push_back(row(Id::Synthetic3d, RowKind::Segmented,
                                    std::clamp(m.synthetic_3d, 0, 2)));
+                // AzaharFrame depth3d: right under 3D Conversion: with it Off, a game without 3D of
+                // its own has no depth to set.
+                Row depth = row(Id::Depth3d, RowKind::Slider);
+                const SliderRange dr = SliderFor(Id::Depth3d);
+                depth.t = (static_cast<float>(m.depth_3d) - dr.min) / (dr.max - dr.min);
+                depth.value = SliderText(Id::Depth3d, static_cast<float>(m.depth_3d));
+                rows.push_back(depth);
+                if (m.synthetic_3d == 1 || m.synthetic_3d == 2) { // Z-Buffer 3D, Geometry 3D
+                    rows.push_back(row(Id::HoloWindow, RowKind::Switch, 0, m.holo_window));
+                }
                 Row hdepth = row(Id::HudDepth, RowKind::Slider);
                 const SliderRange hr = SliderFor(Id::HudDepth);
                 const float hv = std::clamp(static_cast<float>(m.hud_depth), hr.min, hr.max);
@@ -813,6 +1010,19 @@ std::vector<Row> AllRowsFor(Tab tab, const MenuModel& m, SettingsSection section
                 hdepth.value = SliderText(Id::HudDepth, hv);
                 rows.push_back(hdepth);
                 rows.push_back(ConvergenceRow(row, m.convergence));
+                if (m.gaze_available) {
+                    rows.push_back(row(Id::EyeTrackedConvergence, RowKind::Switch, 0,
+                                       m.eye_tracked_convergence));
+                    if (m.eye_tracked_convergence) {
+                        Row sp = row(Id::EyeConvergenceSpeed, RowKind::Slider);
+                        const SliderRange sr = SliderFor(Id::EyeConvergenceSpeed);
+                        const float sv =
+                            std::clamp(static_cast<float>(m.eye_convergence_speed), sr.min, sr.max);
+                        sp.t = (sv - sr.min) / (sr.max - sr.min);
+                        sp.value = SliderText(Id::EyeConvergenceSpeed, sv);
+                        rows.push_back(sp);
+                    }
+                }
                 Row czoom = row(Id::CameraZoom, RowKind::Slider);
                 const SliderRange zr = SliderFor(Id::CameraZoom);
                 const float zv = std::clamp(static_cast<float>(m.camera_zoom), zr.min, zr.max);
@@ -838,6 +1048,13 @@ std::vector<Row> AllRowsFor(Tab tab, const MenuModel& m, SettingsSection section
             if (m.motion_clarity_normal) {
                 rows.push_back(row(Id::MatchBottomNormal, RowKind::Switch, 0, m.match_bottom));
             }
+            if (!CurrentAppMenu().camera_rows.empty()) {
+                add_panel();
+                add_bfi();
+            }
+            return rows;
+        }
+        if (!CurrentAppMenu().camera_rows.empty()) {
             return rows;
         }
         rows.push_back(
@@ -909,16 +1126,7 @@ std::vector<Row> AllRowsFor(Tab tab, const MenuModel& m, SettingsSection section
         // AzaharFrame depth, fovonce: Off | Set Once | Always
         rows.push_back(full(row(Id::MatchCamera, RowKind::Segmented, m.match_camera)));
         rows.push_back(row(Id::ExperimentalHeader, RowKind::Header));
-        // AzaharFrame projdef: how the Primary screen is drawn in the Full modes, never locked;
-        // while Motion Clarity is on here it takes the panel in the Full modes, and the row says
-        // so there (elsewhere the screen is a panel anyway, Motion Clarity or not).
-        {
-            Row panel = row(Id::ScreenAsPanel, RowKind::Switch, 0, m.screen_as_panel);
-            if (m.motion_clarity_immersive && m.immersive_mode >= 2) {
-                panel.value = Immersive::Names::kScreenAsPanelNote;
-            }
-            rows.push_back(panel);
-        }
+        add_panel();
         // AzaharFrame hudmove: HUD Spacing, 0 to 150 %, 100 the game's own (Experimental, never
         // locked: outside the Full modes it does nothing, and its tooltip says so).
         const bool spacing = HudSpacingRowsShown(
@@ -938,40 +1146,7 @@ std::vector<Row> AllRowsFor(Tab tab, const MenuModel& m, SettingsSection section
             r.value = SliderText(id, v);
             rows.push_back(r);
         }
-        // AzaharFrame flash; fixa: Motion Clarity in the Full modes (vr_motion_clarity_immersive,
-        // read alone), never locked: elsewhere it does nothing, and its tooltip says where it
-        // works (the Graphics section has the Off and Wide modes' own).
-        {
-            Row bfi = row(Id::MotionClarity, RowKind::Switch, 0, m.motion_clarity_immersive);
-            if (m.bfi_uneven_hz > 0) { // AzaharFrame bfidr: a note, not a lock
-                bfi.value = Immersive::Names::NeedsRefreshNote(m.bfi_uneven_hz);
-            }
-            rows.push_back(bfi);
-        }
-        // AzaharFrame fixa: Match Bottom Screen Brightness drops down under it while it is on.
-        if (m.motion_clarity_immersive) {
-            rows.push_back(row(Id::MatchBottom, RowKind::Switch, 0, m.match_bottom));
-        }
-        // AzaharVR foveation: eye-tracked foveated rendering (Off, Low, Medium, High) and its ring
-        // controls while on.
-        rows.push_back(
-            row(Id::FoveatedRendering, RowKind::Segmented, std::clamp(m.foveated_rendering, 0, 3)));
-        if (m.foveated_rendering > 0) {
-            for (const auto& [id, value] :
-                 {std::pair{Id::FoveationInnerRadius, m.foveation_inner_radius},
-                  std::pair{Id::FoveationMiddleRadius, m.foveation_middle_radius}}) {
-                Row r = row(id, RowKind::Slider);
-                const SliderRange sr = SliderFor(id);
-                const float v = std::clamp(static_cast<float>(value), sr.min, sr.max);
-                r.t = (v - sr.min) / (sr.max - sr.min);
-                r.value = SliderText(id, v);
-                rows.push_back(r);
-            }
-            rows.push_back(row(Id::FoveationMiddleRate, RowKind::Segmented,
-                               std::clamp(m.foveation_middle_rate, 0, 4)));
-            rows.push_back(row(Id::FoveationOuterRate, RowKind::Segmented,
-                               std::clamp(m.foveation_outer_rate, 0, 4)));
-        }
+        add_bfi();
     }
     return rows;
 }
@@ -979,6 +1154,15 @@ std::vector<Row> AllRowsFor(Tab tab, const MenuModel& m, SettingsSection section
 std::vector<Row> RowsFor(Tab tab, const MenuModel& m,
                          SettingsSection section = SettingsSection::General) {
     std::vector<Row> rows = AllRowsFor(tab, m, section);
+    if (tab == Tab::Settings) { // AzaharVR: a program's
+        std::vector<Row> own;
+        for (const AppRow& row : CurrentAppMenu().rows) {
+            if (row.section == section && (!row.shown || row.shown(m))) {
+                own.push_back(RowFor(row.id, m));
+            }
+        }
+        rows.insert(rows.begin(), own.begin(), own.end());
+    }
     std::erase_if(rows, [&m](const Row& r) { return !RowApplies(r.id, m.core); });
     // AzaharVR: a subheader with nothing under it goes (Experimental)
     for (std::size_t i = rows.size(); i-- > 0;) {
@@ -987,6 +1171,37 @@ std::vector<Row> RowsFor(Tab tab, const MenuModel& m,
             rows.erase(rows.begin() + static_cast<std::ptrdiff_t>(i));
         }
     }
+    return rows;
+}
+
+/// RowsFor as `page` draws them: the Graphics section's rows behind a row (RowBehind) are on that
+/// row's page, and the rows that open the pages end its list.
+std::vector<Row> DrawnRows(Tab tab, const MenuModel& m, SettingsSection section, Page page) {
+    std::vector<Row> rows = RowsFor(tab, m, section);
+    if (tab != Tab::Settings || section != SettingsSection::Graphics || !GraphicsRowsBehindPages()) {
+        return rows;
+    }
+    std::vector<Row> links;
+    if (RowOf(page) == Id::None) {
+        for (const Id link : {Id::More3dSettings, Id::PictureSettings, Id::PerformanceSettings}) {
+            if (std::none_of(rows.begin(), rows.end(), [&](const Row& r) {
+                    return RowBehind(r.id, m.core) == link;
+                })) {
+                continue; // a page with nothing on it has no row
+            }
+            Row r{link, RowKind::Link};
+            const std::size_t own =
+                GameValueRows(m, tab, section, ModsSegment::Mods, PageOf(link)).size();
+            if (own > 0) {
+                r.value = GameValueCount(own);
+            }
+            links.push_back(r);
+        }
+    }
+    std::erase_if(rows, [&](const Row& r) { // Experimental: its rows are on the pages
+        return r.kind == RowKind::Header || RowBehind(r.id, m.core) != RowOf(page);
+    });
+    rows.insert(rows.end(), links.begin(), links.end());
     return rows;
 }
 
@@ -1004,7 +1219,8 @@ bool ControlsSectionShown(ControlsSection section, const CoreCaps& core) {
 }
 
 bool SectionShown(SettingsSection section, const MenuModel& model) {
-    return (Is3ds(model.core) && section != SettingsSection::Console) ||
+    // An app that leaves rows out (app_menu.h) may leave a whole section out.
+    return (Is3ds(model.core) && section != SettingsSection::Console && !CurrentAppMenu().row) ||
            !RowsFor(Tab::Settings, model, section).empty();
 }
 
@@ -1021,6 +1237,47 @@ std::vector<Id> RowIds(Tab tab, const MenuModel& model, SettingsSection section)
         ids.push_back(r.id);
     }
     return ids;
+}
+
+std::vector<Id> DrawnRowIds(const MenuModel& model, Page page) {
+    std::vector<Id> ids;
+    for (const Row& r : DrawnRows(Tab::Settings, model, SettingsSection::Graphics, page)) {
+        ids.push_back(r.id);
+    }
+    return ids;
+}
+
+float& ShownScroll(MenuView& view, bool browser) {
+    return OnRowsPage(view) && !browser ? view.page_scroll[static_cast<std::size_t>(view.page)]
+                                        : view.scroll[static_cast<std::size_t>(view.tab)];
+}
+
+void RowsPageKeep(const MenuModel& model, MenuView& view) {
+    if ((RowOf(view.page) != Id::None &&
+         (!OnRowsPage(view) || DrawnRowIds(model, view.page).empty())) ||
+        (view.page == Page::App && !AppPageShows(model, view))) {
+        view.page = Page::Tabs;
+    }
+}
+
+void BrowserReturn::Press(MenuView& view) {
+    float& scroll = view.scroll[static_cast<std::size_t>(Tab::Settings)];
+    if (GraphicsRowsBehindPages() && !(list && scroll == 0.0f)) { // (pressed twice: the first)
+        list = scroll;
+    }
+    scroll = 0.0f;
+}
+
+void BrowserReturn::Update(const ZipModel& zip, MenuView& view) {
+    const bool now = zip.open && (zip.target == ZipTarget::Shaders ||
+                                  zip.target == ZipTarget::LosslessDll);
+    if (open && !now && list) {
+        if (view.section == SettingsSection::Graphics) {
+            view.scroll[static_cast<std::size_t>(Tab::Settings)] = *list;
+        }
+        list.reset();
+    }
+    open = now;
 }
 
 int RowsBefore(Id id, SettingsSection section, const MenuModel& model) {
@@ -1049,9 +1306,13 @@ SettingsSection SectionOf(Id id) {
     case Id::StereoStyle:
     case Id::DominantEye:
     case Id::DioramaVolume:
+    case Id::DioramaShadows:
     case Id::DioramaAutoDepth:
     case Id::HudDepth:
     case Id::Convergence:
+    case Id::EyeTrackedConvergence:
+    case Id::HoloWindow:
+    case Id::EyeConvergenceSpeed:
     case Id::StereoDebugTint:
     case Id::Synthetic3d:
     case Id::CameraZoom:
@@ -1060,16 +1321,33 @@ SettingsSection SectionOf(Id id) {
     case Id::ShaderStrength:
     case Id::CrtCurvature:
     case Id::ShaderSecondary:
+    case Id::SuperResolution:
+    case Id::SuperResolutionSharpness:
+    case Id::MetaSuperResolution:
+    case Id::FrameGen:
+    case Id::FrameGenFlow:
+    case Id::ImportLosslessDll:
+    case Id::OptimizePreset:
     case Id::DioramaShader:
     case Id::ColorCorrection:
     case Id::GbPalette:
     case Id::GbaMapSplit:
     case Id::AccurateImageCopies: // AzaharFrame accxfer
+    case Id::EvenFramePacing: // AzaharVR timing
+    case Id::New3dsClock: // AzaharVR timing
     case Id::AsyncShaders:
     case Id::MotionClarityNormal: // AzaharFrame fixa
     case Id::MatchBottomNormal:
     case Id::SeeThroughSky: // AzaharVR passthrough
     case Id::RefreshRate:
+    case Id::FoveatedRendering: // AzaharVR foveation
+    case Id::FoveationInnerRadius:
+    case Id::FoveationMiddleRadius:
+    case Id::FoveationMiddleRate:
+    case Id::FoveationOuterRate:
+    case Id::More3dSettings:
+    case Id::PictureSettings:
+    case Id::PerformanceSettings:
         return SettingsSection::Graphics;
     case Id::ImmersiveMode:
     case Id::AngelsAimLink: // AzaharFrame kiuaim
@@ -1089,11 +1367,6 @@ SettingsSection SectionOf(Id id) {
     case Id::MotionClarity: // AzaharFrame flash
     case Id::MatchBottom:   // AzaharFrame fixa
     case Id::ScreenAsPanel:
-    case Id::FoveatedRendering: // AzaharVR foveation
-    case Id::FoveationInnerRadius:
-    case Id::FoveationMiddleRadius:
-    case Id::FoveationMiddleRate:
-    case Id::FoveationOuterRate:
     case Id::KiuBottomScreen: // AzaharFrame kiutoggles, kiu131
     case Id::KiuBottomSize:
     case Id::WristScreenSize: // AzaharVR
@@ -1123,18 +1396,22 @@ SettingsSection SectionOf(Id id) {
     case Id::KiuPowerMenuOpacity:
     case Id::KiuSubtitleSize: // AzaharFrame kiu140
     case Id::KiuStickClick: // AzaharFrame kiucam
+    case Id::KiuDodge:
     case Id::Kiu60Fps: // AzaharFrame kiu60
     case Id::Pd3dsCamera:
     case Id::Pd3dsZoom:
     case Id::Pd3dsCompanion:
     case Id::Pd3dsCompanionLocation:
+    case Id::PdCompanionFlat:
     case Id::KiuHideOffHand: // AzaharFrame kiuhands
     case Id::KiuTalkPortraits: // AzaharFrame kiuaim
+    case Id::KiuBattleScreens: // AzaharVR
     case Id::KiuBottomHudHeader: // AzaharFrame kiuhud2
     case Id::KiuBottomHudHearts:
     case Id::KiuBottomHudItems:
     case Id::KiuBottomHudPopup:
     case Id::KiuTalkPortraitsOpacity:
+    case Id::KiuPortraitsBoth:
     case Id::KiuPortraitsLinked:
     case Id::KiuPortraitsAcross:
     case Id::KiuPortraitsHeight:
@@ -1169,6 +1446,8 @@ bool PerGameSetting(Id id) {
     case Id::KeyColor:
     case Id::SeeThroughSky: // AzaharVR passthrough
     case Id::HideBottomScreen:
+    case Id::GazeDimSecondary:
+    case Id::GazeDimAmount:
     case Id::ScreenLayout:
     case Id::FreeScreenPosition:
     case Id::SecondaryScreenSize:
@@ -1204,12 +1483,17 @@ bool PerGameSetting(Id id) {
     case Id::InternalResolution: // AzaharFrame menuux: Azahar's own per-game settings
     case Id::TextureFilter:
     case Id::AccurateImageCopies: // AzaharFrame accxfer
+    case Id::EvenFramePacing: // AzaharVR timing
+    case Id::New3dsClock: // AzaharVR timing
     case Id::AsyncShaders:
     case Id::FastForwardAudio: // AzaharFrame ffaudio
     case Id::Autosave: // AzaharFrame autosave: the Saves rows (General's only per-game ones)
     case Id::AutosaveEvery:
     case Id::AutosaveKeep:
     case Id::TouchpadTouch: // AzaharFrame reticle: the Controls tab's rows
+    case Id::TouchpadSide: // AzaharVR input
+    case Id::TouchpadTouchLeft:
+    case Id::PointerDot:
     case Id::BottomScreenReticle:
     case Id::ReticleSpeed:
     case Id::ReticleAtEdge:
@@ -1269,11 +1553,13 @@ bool PerGameSetting(Id id) {
     case Id::KiuPowerMenuOpacity:
     case Id::KiuSubtitleSize: // AzaharFrame kiu140
     case Id::KiuStickClick: // AzaharFrame kiucam
+    case Id::KiuDodge:
     case Id::Kiu60Fps: // AzaharFrame kiu60
     case Id::Pd3dsCamera:
     case Id::Pd3dsZoom:
     case Id::Pd3dsCompanion:
     case Id::Pd3dsCompanionLocation:
+    case Id::PdCompanionFlat:
     case Id::PokeHudUpscaling:
     case Id::KiuHideOffHand: // AzaharFrame kiuhands
     case Id::KiuTalkPortraits: // AzaharFrame kiuaim
@@ -1281,6 +1567,7 @@ bool PerGameSetting(Id id) {
     case Id::KiuBottomHudItems:
     case Id::KiuBottomHudPopup:
     case Id::KiuTalkPortraitsOpacity:
+    case Id::KiuPortraitsBoth:
     case Id::KiuPortraitsLinked:
     case Id::KiuPortraitsAcross:
     case Id::KiuPortraitsHeight:
@@ -1308,9 +1595,13 @@ bool PerGameSetting(Id id) {
     case Id::StereoStyle:
     case Id::DominantEye:
     case Id::DioramaVolume:
+    case Id::DioramaShadows:
     case Id::DioramaAutoDepth:
     case Id::HudDepth:
     case Id::Convergence:
+    case Id::EyeTrackedConvergence:
+    case Id::HoloWindow:
+    case Id::EyeConvergenceSpeed:
     case Id::StereoDebugTint:
     case Id::Synthetic3d:
     case Id::CameraZoom:
@@ -1318,6 +1609,11 @@ bool PerGameSetting(Id id) {
     case Id::ShaderStrength:
     case Id::CrtCurvature:
     case Id::ShaderSecondary:
+    case Id::SuperResolution:
+    case Id::SuperResolutionSharpness:
+    case Id::MetaSuperResolution:
+    case Id::FrameGen:
+    case Id::FrameGenFlow:
     case Id::DioramaShader:
     case Id::ColorCorrection:
     case Id::GbPalette:
@@ -1353,7 +1649,8 @@ const std::vector<Id>& ControlsScopeRows() {
     // is global).
     static const std::vector<Id> kRows{
         Id::ShowControllers, Id::ControllersInFront, Id::MotionControls,
-        Id::TouchpadTouch, Id::BottomScreenReticle, Id::ReticleSpeed, Id::ReticleAtEdge,
+        Id::TouchpadTouch, Id::TouchpadSide, Id::TouchpadTouchLeft, Id::PointerDot,
+        Id::BottomScreenReticle, Id::ReticleSpeed, Id::ReticleAtEdge,
         Id::ReticleCenter, Id::ReticleStick,        Id::GyroAim,      Id::GyroSensitivity,
         Id::Recoil,        Id::RecoilCharged,       Id::RecoilRapid,  Id::LaserSight,
         Id::KeepOnScreen,  Id::GripFreesAim};
@@ -1434,28 +1731,50 @@ std::vector<Id> AimingRows(const MenuModel& model) {
 std::vector<Id> ControlsAimingRows(const MenuModel& model) { // AzaharFrame kiuaim
     std::vector<Id> rows = AimingRows(model);
     rows.erase(std::remove_if(rows.begin(), rows.end(), KiuOnlyControlsRow), rows.end());
+    if (const auto app = CurrentAppMenu().row) {
+        std::erase_if(rows, [&](Id id) { return !app(id, model.core); });
+    }
     return rows;
 }
 
+namespace {
+/// AzaharVR: played as the game's own picture, not in Pit's place.
+bool OneScreenWay(const CoreCaps& core) {
+    return core.way == Common::FrameWay::Way::BigScreen ||
+           core.way == Common::FrameWay::Way::Window;
+}
+} // namespace
+
 std::vector<Id> AngelsAimFirstPersonRows(const MenuModel& m) {
     std::vector<Id> rows;
-    if (!AngelsAimRowsShown(m.mods.angels_aim.shown && m.mods.angels_aim.mapped,
+    // AzaharVR: with ways to play the app says which of them there are (app_menu.h); where the
+    // game's own picture is played the bottom screen isn't In View or on the Wrist.
+    const bool one_screen = OneScreenWay(m.core);
+    const int bottom_screen = one_screen ? 0 : m.kiu_bottom_screen;
+    // With both screens there the bottom screen's parts stay on it: no rows for them.
+    const bool parts = !one_screen || m.kiu_battle_screens == 0;
+    const bool hud_rows = one_screen ? parts : m.kiu_hud != 0;
+    if (!(one_screen && m.mods.angels_aim.shown) &&
+        !AngelsAimRowsShown(m.mods.angels_aim.shown && m.mods.angels_aim.mapped,
                             m.immersive_mode)) {
         return rows;
     }
     // AzaharFrame kiu131: Bottom Screen and, while it is not Off, its size and opacity;
     // Persistent's place reset under them.
     rows.push_back(Id::KiuBottomScreen);
-    if (m.kiu_bottom_screen != 0) {
+    if (one_screen) {
+        rows.push_back(Id::KiuBattleScreens);
+    }
+    if (bottom_screen != 0) {
         rows.push_back(Id::KiuBottomSize);
         rows.push_back(Id::KiuBottomOpacity);
-    } else { // AzaharFrame kiuhud2: Off: its pieces under the HUD (kiu_hud2.h)
+    } else if (parts) { // AzaharFrame kiuhud2: Off: its pieces under the HUD (kiu_hud2.h)
         rows.push_back(Id::KiuBottomHudHeader);
         rows.push_back(Id::KiuBottomHudHearts);
         rows.push_back(Id::KiuBottomHudItems);
         rows.push_back(Id::KiuBottomHudPopup);
     }
-    if (m.kiu_bottom_screen == 1) {
+    if (bottom_screen == 1) {
         rows.push_back(Id::KiuBottomReset);
     }
     rows.push_back(Id::KiuOverShoulder);
@@ -1463,15 +1782,15 @@ std::vector<Id> AngelsAimFirstPersonRows(const MenuModel& m) {
         rows.push_back(Id::KiuPitOpacity);
     }
     rows.push_back(Id::KiuSnapTurn);
-    if (m.kiu_bottom_screen == 2) { // AzaharFrame kiu140
+    if (bottom_screen == 2) { // AzaharFrame kiu140
         rows.push_back(Id::KiuWristAngle);
     }
-    if (m.kiu_bottom_screen == 2) { // AzaharFrame kiu140
+    if (bottom_screen == 2) { // AzaharFrame kiu140
         rows.push_back(Id::KiuWristAlong);
     }
     rows.push_back(Id::KiuCutscenes);
     rows.push_back(Id::KiuHud);
-    if (m.kiu_hud != 0) { // AzaharFrame kiu140
+    if (hud_rows) { // AzaharFrame kiu140
         rows.push_back(Id::KiuHudSize);
         rows.push_back(Id::KiuHudOpacity); // AzaharFrame kiuhs3a
     }
@@ -1514,11 +1833,15 @@ std::vector<Id> AngelsAimFirstPersonRows(const MenuModel& m) {
         rows.push_back(Id::KiuPowerMenuOpacity);
     }
     rows.push_back(Id::KiuStickClick); // AzaharFrame kiucam
+    rows.push_back(Id::KiuDodge);
     rows.push_back(Id::Kiu60Fps); // AzaharFrame kiu60
     rows.push_back(Id::KiuHideOffHand);
-    rows.push_back(Id::KiuTalkPortraits); // AzaharFrame kiuaim
-    if (m.kiu_talk_portraits != 0) {
+    if (parts) {
+        rows.push_back(Id::KiuTalkPortraits); // AzaharFrame kiuaim
+    }
+    if (parts && m.kiu_talk_portraits != 0) {
         rows.push_back(Id::KiuTalkPortraitsOpacity);
+        rows.push_back(Id::KiuPortraitsBoth); // AzaharFrame kiutalkplace
         // Linked is with Subtitle Height, which there is with HUD: In View.
         if (m.kiu_hud != 0) {
             rows.push_back(Id::KiuPortraitsLinked);
@@ -1541,7 +1864,7 @@ int RecommendedModeIndex(const MenuModel& model) {
 
 // AzaharFrame useglobal; reticle: any tab with the scope control
 std::vector<Id> GameValueRows(const MenuModel& model, Tab tab, SettingsSection section,
-                              ModsSegment mods_segment) {
+                              ModsSegment mods_segment, Page page) {
     std::vector<Id> ids;
     const auto add = [&](Id id) {
         if (PerGameSetting(id) && model.game_value[static_cast<std::size_t>(id)] &&
@@ -1556,7 +1879,8 @@ std::vector<Id> GameValueRows(const MenuModel& model, Tab tab, SettingsSection s
     } else if (tab == Tab::Mods) {
         if (mods_segment == ModsSegment::PokeDaisy) {
             for (const Id id : {Id::Pd3dsCamera, Id::Pd3dsZoom, Id::Pd3dsCompanion,
-                                Id::Pd3dsCompanionLocation, Id::PokeHudUpscaling}) {
+                                Id::Pd3dsCompanionLocation, Id::PdCompanionFlat,
+                                Id::PokeHudUpscaling}) {
                 add(id);
             }
         } else { // AzaharFrame kiu132: the Angel's Aim page's
@@ -1565,8 +1889,13 @@ std::vector<Id> GameValueRows(const MenuModel& model, Tab tab, SettingsSection s
             }
         }
     } else if (tab == Tab::Settings || tab == Tab::Position) {
+        const bool pages = tab == Tab::Settings && section == SettingsSection::Graphics &&
+                           GraphicsRowsBehindPages();
+        const Id behind = pages ? RowOf(page) : Id::None;
         for (const Row& r : RowsFor(tab, model, section)) {
-            add(r.id);
+            if (behind == Id::None || RowBehind(r.id, model.core) == behind) {
+                add(r.id);
+            }
         }
     }
     return ids;
@@ -1581,6 +1910,18 @@ std::string GameValueCount(std::size_t n) {
 
 const std::vector<std::string>& OptionsFor(Id id) {
     static const std::vector<std::string> kNone;
+    if (const AppRow* own = AppRowOf(id)) { // AzaharVR: a program's
+        if (own->options_now) {
+            return own->options_now();
+        }
+        return own->kind == AppRow::Kind::Choice || own->kind == AppRow::Kind::Menu ? own->options
+                                                                                    : kNone;
+    }
+    if (const AppWords* own = AppWordsOf(id); own && own->options_now) { // AzaharVR
+        if (const std::vector<std::string>* const fewer = own->options_now()) {
+            return *fewer;
+        }
+    }
     static const std::vector<std::string> kShape{"3DS (5:3)",       "Widescreen (16:9)",
                                                  "Ultrawide (21:9)", "Standard (4:3)",
                                                  "3:2",             "16:10",
@@ -1590,12 +1931,15 @@ const std::vector<std::string>& OptionsFor(Id id) {
     static const std::vector<std::string> kLayout{"Stacked", "Side by Side", "Wrist"};
     static const std::vector<std::string> kMove{"Off", "Secondary", "Both"};
     static const std::vector<std::string> kTouchpad{"Tap for Input", "Click for Input"}; // menuux
+    static const std::vector<std::string> kTouchpadSide{"Left", "Right", "Both"}; // draft
+    static const std::vector<std::string> kPointerDot{"Off", "While Touching", "Always"}; // draft
     static const std::vector<std::string> kReticle{"Off", "Left Controller", "Right Controller",
                                                    "Headset"}; // AzaharFrame input2: Headset
     static const std::vector<std::string> kAtEdge{"Follow", "Snap to Middle"};
     static const std::vector<std::string> kMouseMode{"Secondary Screen", "Pointer"}; // padsui
     static const std::vector<std::string> kStatsAt{"In Front", "On Wrist"}; // statspos
-    static const std::vector<std::string> kPage{"In Game", "Azahar's Window"};
+    static const std::vector<std::string> kPage{
+        "In Game", Common::FrameApp::Named("Azahar's Window")}; // AzaharVR appnames
     static const std::vector<std::string> kControlsSections{"Buttons", "Pointing", "Motion"};
     static const std::vector<std::string> kModsSegments{"Cheats", "Mods", "Textures"}; // cheatstab
     static const std::vector<std::string> kScope{"Global", "Per-Game"};
@@ -1655,7 +1999,12 @@ const std::vector<std::string>& OptionsFor(Id id) {
     case Id::MoveScreens:
         return kMove;
     case Id::TouchpadTouch:
+    case Id::TouchpadTouchLeft: // AzaharVR input
         return kTouchpad;
+    case Id::TouchpadSide:
+        return kTouchpadSide;
+    case Id::PointerDot:
+        return kPointerDot;
     case Id::BottomScreenReticle: // AzaharFrame mouse
         return kReticle;
     case Id::ReticleAtEdge:
@@ -1734,6 +2083,15 @@ const std::vector<std::string>& OptionsFor(Id id) {
         static const std::vector<std::string> kChoices{"Off", "On"};
         return kChoices;
     }
+    case Id::KiuBattleScreens: { // AzaharVR
+        static const std::vector<std::string> kChoices{kKiuBattleScreensOne, kKiuBattleScreensBoth};
+        return kChoices;
+    }
+    case Id::KiuPortraitsBoth: { // AzaharFrame kiutalkplace: the stored order
+        static const std::vector<std::string> kChoices{kKiuPortraitsSideOffHand,
+                                                       kKiuPortraitsSideBoth};
+        return kChoices;
+    }
     case Id::KiuPortraitsLinked: // AzaharFrame kiuaim
     case Id::KiuHudLinked: { // AzaharFrame kiu140: the stored order
         static const std::vector<std::string> kChoices{"Separate", "Linked"};
@@ -1748,6 +2106,10 @@ const std::vector<std::string>& OptionsFor(Id id) {
     }
     case Id::KiuStickClick: { // AzaharFrame kiucam: the stored order
         static const std::vector<std::string> kChoices{kKiuStickClickCamera, kKiuStickClickSwap};
+        return kChoices;
+    }
+    case Id::KiuDodge: { // the stored order
+        static const std::vector<std::string> kChoices{"Off", kKiuDodgeL3, kKiuDodgeB};
         return kChoices;
     }
     case Id::Kiu60Fps: { // AzaharFrame kiu60: the stored order
@@ -1766,7 +2128,8 @@ const std::vector<std::string>& OptionsFor(Id id) {
         static const std::vector<std::string> kChoices{"MMPX", "xBRZ", "Same as Game", "Off"};
         return kChoices;
     }
-    case Id::Pd3dsCompanion: {
+    case Id::Pd3dsCompanion:
+    case Id::PdCompanionFlat: {
         static const std::vector<std::string> kChoices{"Off", "On"};
         return kChoices;
     }
@@ -1804,6 +2167,18 @@ const std::vector<std::string>& OptionsFor(Id id) {
             Immersive::Names::kFoveationOff, Immersive::Names::kFoveationLow,
             Immersive::Names::kFoveationMedium, Immersive::Names::kFoveationHigh};
         return kFoveated;
+    }
+    case Id::SuperResolution: {
+        static const std::vector<std::string> kSuperRes{"Off", "AMD CAS", "SGSR 1", "SGSR 2"};
+        return kSuperRes;
+    }
+    case Id::MetaSuperResolution: {
+        static const std::vector<std::string> kMetaSr{"Off", "Normal", "Quality"};
+        return kMetaSr;
+    }
+    case Id::FrameGen: {
+        static const std::vector<std::string> kFrameGen{"Off", "2x", "3x", "60", "90", "120"};
+        return kFrameGen;
     }
     case Id::FoveationMiddleRate:
     case Id::FoveationOuterRate: {
@@ -1846,6 +2221,10 @@ const std::vector<std::string>& OptionsFor(Id id) {
         static const std::vector<std::string> kDioramaVolume{"Flat", "Slices", "Bas-Relief",
                                                              "Extruded"};
         return kDioramaVolume;
+    }
+    case Id::DioramaShadows: { // draft labels
+        static const std::vector<std::string> kShadows{"Off", "Soft", "Strong"};
+        return kShadows;
     }
     case Id::DioramaAutoDepth: { // draft labels
         static const std::vector<std::string> kAutoDepth{"Off", "By Role"};
@@ -1927,10 +2306,23 @@ std::vector<std::string> ResolutionOptions(const CoreCaps& core) {
 
 std::vector<std::string> RefreshRateOptions(unsigned rates) {
     std::vector<std::string> out;
+    if (RefreshRate::Shown(rates)) {
+        const AppWords* own = AppWordsOf(Id::RefreshRate);
+        out.push_back(own && own->off ? own->off : "Off");
+        out.push_back("Auto");
+    }
     for (std::size_t i = 0; i < RefreshRate::kHz.size(); i++) {
         if ((rates & (1u << i)) != 0) {
             out.push_back(std::to_string(RefreshRate::kHz[i]) + " Hz");
         }
+    }
+    return out;
+}
+
+std::vector<std::string> BottomScreenReticleOptions(bool gaze_available) {
+    std::vector<std::string> out = OptionsFor(Id::BottomScreenReticle);
+    if (gaze_available) {
+        out.push_back("Eye Gaze");
     }
     return out;
 }
@@ -2021,6 +2413,10 @@ int BackgroundValue(bool passthrough_ok, int index) {
     return !passthrough_ok && i == 1 ? 2 : i;
 }
 
+std::string BackgroundOptionTip(bool passthrough_ok, int index) {
+    return ExplainOption(Id::Background, BackgroundValue(passthrough_ok, index));
+}
+
 Lock SeeThroughSkyLock(bool passthrough_ok, int background) {
     return BackgroundIndex(passthrough_ok, background) == 0 ? Lock::BackgroundBlack : Lock::None;
 }
@@ -2042,6 +2438,12 @@ int SecondScreenIndex(const CoreCaps& core, int value) {
 }
 
 std::string LabelFor(Id id) {
+    if (const AppRow* own = AppRowOf(id)) { // AzaharVR: a program's
+        return own->label;
+    }
+    if (const AppWords* own = AppWordsOf(id); own && own->label) {
+        return own->label;
+    }
     switch (id) {
     case Id::Continue:
         return "Continue";
@@ -2058,7 +2460,7 @@ std::string LabelFor(Id id) {
     case Id::Restart:
         return "Restart";
     case Id::AzaharWindow:
-        return "Azahar's Window";
+        return Common::FrameApp::Named("Azahar's Window");
     case Id::SwitchToFlat:
         return "Switch to Flat";
     case Id::FillView: // AzaharFrame fovaxis
@@ -2073,8 +2475,14 @@ std::string LabelFor(Id id) {
         return "Swap Screens";
     case Id::HideBottomScreen:
         return "Hide Secondary Screen";
-    case Id::ScreenShape:
-        return "Screen Shape";
+    case Id::GazeDimSecondary:
+        return "Gaze-Dim Secondary Screen";
+    case Id::GazeDimAmount: // draft
+        return "Dim Amount";
+    case Id::PlayWay: // in the log; its buttons are the app's
+        return "Way to Play";
+    case Id::ScreenShape: // draft: was Screen Shape
+        return "Aspect Ratio";
     case Id::ScreenCurve:
         return "Screen Curve";
     case Id::ScreenLayout:
@@ -2091,6 +2499,12 @@ std::string LabelFor(Id id) {
         return "Detach Screens";
     case Id::TouchpadTouch: // AzaharFrame menuux
         return "Touchpad";
+    case Id::TouchpadSide: // draft (AzaharVR input)
+        return "Touchpad Side";
+    case Id::TouchpadTouchLeft: // draft
+        return "Left Touchpad";
+    case Id::PointerDot: // draft
+        return "Pointer Dot";
     case Id::BottomScreenReticle: // AzaharFrame mouse
         return "Bottom Screen Reticle";
     case Id::ReticleAtEdge:
@@ -2109,6 +2523,8 @@ std::string LabelFor(Id id) {
         return "Recentre at Edge";
     case Id::UseDevice:
         return "Use This Device";
+    case Id::ShareButtons: // draft
+        return "Share Buttons";
     case Id::CursorSpeed:
         return "Cursor Speed";
     case Id::EditControls:
@@ -2130,7 +2546,7 @@ std::string LabelFor(Id id) {
     case Id::Background:
         return "Background";
     case Id::KeyColor: // AzaharVR passthrough
-        return "Key Color";
+        return "Key Colour"; // owner 2026-12-09
     case Id::SeeThroughSky:
         return "See-Through Sky";
     case Id::UseAllCpuCores: // AzaharVR cpuwide: text not approved yet
@@ -2250,6 +2666,8 @@ std::string LabelFor(Id id) {
         return kKiuPowerMenuOpacityRow;
     case Id::KiuStickClick: // AzaharFrame kiucam
         return kKiuStickClickRow;
+    case Id::KiuDodge:
+        return kKiuDodgeRow;
     case Id::Kiu60Fps: // AzaharFrame kiu60
         return kKiu60FpsRow;
     case Id::Pd3dsCamera:
@@ -2258,6 +2676,8 @@ std::string LabelFor(Id id) {
         return kPd3dsCompanionRow;
     case Id::Pd3dsCompanionLocation:
         return kPd3dsCompanionWhereRow;
+    case Id::PdCompanionFlat:
+        return kPdCompanionFlatRow;
     case Id::Pd3dsZoom:
         return kPd3dsZoomRow;
     case Id::KiuHideOffHand: // AzaharFrame kiuhands
@@ -2266,6 +2686,8 @@ std::string LabelFor(Id id) {
         return kKiuTalkPortraitsRow;
     case Id::KiuBottomHudHeader: // AzaharFrame kiuhud2
         return kKiuBottomHudHeading;
+    case Id::KiuBattleScreens: // AzaharVR
+        return kKiuBattleScreensRow;
     case Id::KiuBottomHudHearts:
         return kKiuBottomHudHeartsRow;
     case Id::KiuBottomHudItems:
@@ -2274,6 +2696,8 @@ std::string LabelFor(Id id) {
         return kKiuBottomHudPopupRow;
     case Id::KiuTalkPortraitsOpacity:
         return kKiuTalkPortraitsOpacityRow;
+    case Id::KiuPortraitsBoth:
+        return kKiuPortraitsSideRow;
     case Id::KiuPortraitsLinked:
         return kKiuPortraitsLinkedRow;
     case Id::KiuPortraitsAcross:
@@ -2316,6 +2740,10 @@ std::string LabelFor(Id id) {
         return "Async Shader Compilation";
     case Id::AccurateImageCopies: // AzaharFrame accxfer
         return "Accurate Image Copies";
+    case Id::EvenFramePacing: // AzaharVR timing
+        return "Even Frame Pacing";
+    case Id::New3dsClock: // AzaharVR timing
+        return "804 MHz CPU Clock";
     case Id::FastForwardSpeed:
         return "Fast Forward Speed";
     case Id::FastForwardAudio:
@@ -2376,12 +2804,16 @@ std::string LabelFor(Id id) {
         return Common::CoverText::kSetting;
     case Id::DownloadThumbnails:
         return Common::CoverText::kDownload;
+    case Id::CoversRomM:
+        return Common::CoverText::kRomM;
+    case Id::CoversGridKey:
+        return Common::CoverText::kGridKey;
     case Id::HelpHeader: // AzaharFrame crashreport
         return "Help";
     case Id::ReportProblem:
         return "Report a Problem";
     case Id::AboutApp:
-        return "About Azahar for Frame";
+        return std::string("About ") + Common::FrameApp::Get().long_name;
     case Id::UseGlobal: // AzaharFrame useglobal: the chip
         return "This Game";
     case Id::Autosave:
@@ -2400,7 +2832,7 @@ std::string LabelFor(Id id) {
     case Id::DownloadCheats: // AzaharFrame cheatstab
         return "Download";
     case Id::CheatsWindow:
-        return "Azahar's Window";
+        return Common::FrameApp::Named("Azahar's Window");
     case Id::InstallMods: // AzaharFrame texui
         return "Install Mods";
     case Id::ModRemove:
@@ -2451,7 +2883,7 @@ std::string LabelFor(Id id) {
     case Id::HomebrewCheck:
         return "Check for Updates";
     case Id::OptimizePack: // AzaharFrame ui3
-        return std::string("Optimize for ") + Common::FrameProduct::kHeadset;
+        return std::string("Optimize for ") + Common::FrameApp::Device();
     case Id::OptimizeStop:
         return "Stop";
     case Id::UseOriginal:
@@ -2470,6 +2902,9 @@ std::string LabelFor(Id id) {
         return "Cheat Category";
     case Id::InstallCheatFile:
         return "Install from File";
+    case Id::DeleteCheats: // AzaharVR
+    case Id::DeleteCheat:
+        return "Delete";
     case Id::Ctgp7Install: // AzaharFrame ctgp7
         return "Install";
     case Id::Ctgp7Launch:
@@ -2534,6 +2969,8 @@ std::string LabelFor(Id id) {
         return "Layer Separation";
     case Id::MenuPausesGame: // AzaharVR
         return "Menu Pauses Game";
+    case Id::MenuSounds:
+        return "Menu Sounds";
     case Id::Ds3dDepth:
         return "3D Scene Depth";
     case Id::InvertDepth:
@@ -2550,12 +2987,20 @@ std::string LabelFor(Id id) {
         return "Dominant Eye";
     case Id::DioramaVolume:
         return "Layer Thickness";
+    case Id::DioramaShadows: // draft
+        return "Shadows";
     case Id::DioramaAutoDepth: // draft
         return "Auto Depth";
     case Id::HudDepth: // draft
         return "HUD Depth";
     case Id::Convergence: // draft
         return "Convergence";
+    case Id::EyeTrackedConvergence:
+        return "Eye-Tracked Convergence";
+    case Id::HoloWindow: // owner 2026-12-08: keeps its name
+        return "Window Parallax";
+    case Id::EyeConvergenceSpeed:
+        return "Eye Convergence Speed";
     case Id::StereoDebugTint: // draft
         return "3D Debug View";
     case Id::Synthetic3d: // draft
@@ -2572,6 +3017,20 @@ std::string LabelFor(Id id) {
         return "CRT Curvature";
     case Id::ShaderSecondary: // draft
         return "Shader on Secondary Screen";
+    case Id::SuperResolution:
+        return "Super Resolution";
+    case Id::SuperResolutionSharpness:
+        return "Sharpness";
+    case Id::MetaSuperResolution:
+        return "Meta Super Resolution";
+    case Id::FrameGen:
+        return "Frame Generation";
+    case Id::FrameGenFlow:
+        return "Flow Scale";
+    case Id::ImportLosslessDll: // draft
+        return "Import Lossless.dll";
+    case Id::OptimizePreset:
+        return "Optimize";
     case Id::DioramaShader: // draft
         return "Shader in Diorama";
     case Id::ColorCorrection: // draft
@@ -2592,22 +3051,124 @@ std::string LabelFor(Id id) {
         return "Primary Screen";
     case Id::ImportSave:
         return "Import Save";
+    case Id::More3dSettings: // drafts
+        return "More 3D Settings";
+    case Id::PictureSettings:
+        return "Picture";
+    case Id::PerformanceSettings:
+        return "Performance";
     default:
         return {};
     }
 }
 
 std::string ExplainOption(Id id, int index) {
-    if (id == Id::ControllersInFront) { // AzaharFrame ctrlfront
+    if (const AppWords* own = AppWordsOf(id);
+        own && index >= 0 && static_cast<std::size_t>(index) < own->option_tips.size()) {
+        return own->option_tips[static_cast<std::size_t>(index)];
+    }
+    if (id == Id::Background) { // owner 2026-12-09 (Boto VR's, with "screens")
+        switch (index) {
+        case 0:
+            return "A black space around the screens.";
+        case 1:
+            return "The headset's cameras show your room around the screens.";
+        case 2:
+            return "One flat colour around the screens, for Virtual Desktop or OBS to remove.";
+        default:
+            break;
+        }
+    }
+    if (id == Id::PointerDot) { // draft (AzaharVR input)
+        switch (index) {
+        case 0:
+            return "No dot.";
+        case 1:
+            return "Shows while your finger is on the pad, and for 2 seconds after the mouse moves.";
+        case 2:
+            return "Stays where you last pointed.";
+        default:
+            break;
+        }
+    }
+    if (id == Id::FastForwardAudio) { // owner 2026-12-09, in kFastForwardAudio's order
+        switch (index) {
+        case 0:
+            return "The sound plays faster and higher.";
+        case 1:
+            return "The sound plays faster at its own pitch.";
+        case 2:
+            return "The sound plays at normal speed.";
+        case 3:
+            return "No sound while fast forwarding.";
+        default:
+            break;
+        }
+    }
+    if (id == Id::ControllersInFront) { // AzaharFrame ctrlfront; drafts
         switch (index) {
         case 0:
             return "The screens and menus always cover the controllers.";
         case 1:
-            return "In front of the Primary Screen when nearer. The Secondary covers them.";
+            return "In front of the Primary Screen only.";
         case 2:
-            return "In front of the Secondary Screen when nearer. The Primary covers them.";
+            return "In front of the Secondary Screen only.";
         case 3:
-            return "In front of either screen when nearer to you than it.";
+            return "In front of either screen.";
+        default:
+            break;
+        }
+    }
+    if (id == Id::ScreenLayout) { // drafts
+        switch (index) {
+        case 0:
+            return "Below the Primary Screen.";
+        case 1:
+            return "To the right of the Primary Screen.";
+        case 2:
+            return "On the wrist of the hand you don't aim with.";
+        default:
+            break;
+        }
+    }
+    if (id == Id::MoveScreens) { // Detach Screens; drafts
+        switch (index) {
+        case 0:
+            return "Both screens move together.";
+        case 1:
+            return "The Secondary Screen moves on its own.";
+        case 2:
+            return "Each screen moves on its own.";
+        default:
+            break;
+        }
+    }
+    if (id == Id::SuperResolution) { // drafts
+        switch (index) {
+        case 1:
+            return "Sharpens the picture.";
+        case 2:
+            return "Upscales from the current frame.";
+        case 3:
+            // owner 2026-12-08: keep the name, say how it differs (vk_post_process.cpp kFragSgsr2)
+            return "Blends earlier frames to upscale, like SGSR 2, but guesses motion from the "
+                   "picture since 3DS games give no motion data.";
+        default:
+            break;
+        }
+    }
+    if (id == Id::FrameGen) { // drafts; the fixed and target rates stop at the headset's rate
+        switch (index) {
+        case 1:
+            return "Doubles the frame rate.";
+        case 2:
+            return "Triples the frame rate.";
+        case 3:
+            return "Adds frames up to 60 FPS.";
+        case 4:
+            return "Adds frames up to 90 FPS.";
+        case 5:
+            return "Adds frames up to 120 FPS.";
         default:
             break;
         }
@@ -2661,45 +3222,66 @@ std::string ExplainOption(Id id, int index) {
             break;
         }
     }
+    // Approved by the owner (2026-12-08) unless marked draft. A choice with no text of its own
+    // shows the row's tooltip.
     if (id == Id::DepthEdges) {
         switch (index) {
         case 0:
-            return "Extends the edge pixels to hide black bars.";
+            return "Repeats the edge.";
         case 1:
-            return "Trims the uncovered edges into a clean window.";
+            return "Trims both sides.";
         case 2:
-            return "Shows off-screen map tiles on scrolling games.";
+            return "Shows the game's hidden edge.";
         case 3:
-            return "Leaves uncovered edges black.";
+            return "Leaves it black.";
         default:
             break;
         }
     }
-    if (id == Id::Synthetic3d) { // drafts
+    if (id == Id::Synthetic3d) {
         switch (index) {
-        case 0:
-            return "Both eyes see the game's one picture.";
         case 1:
-            return "Makes the second eye by shifting the picture by its depth. Light and works in "
-                   "every game, but edges can show small gaps.";
+            return "Fast, but edges around objects can smear.";
         case 2:
-            return "Draws the game a second time from the other eye's view, so everything has real "
-                   "depth. Takes about twice the GPU time.";
+            return "Cleaner edges, but uses more GPU.";
         default:
             break;
         }
     }
     if (id == Id::DominantEye) {
+        return index == 0 ? "Both eyes shift a little." : "";
+    }
+    if (id == Id::StereoStyle) {
         switch (index) {
         case 0:
-            return "Splits the shift evenly between both eyes for balanced edges and comfort "
-                   "(recommended).";
+            return "3D on a flat screen, like a 3D TV.";
         case 1:
-            return "Keeps the left eye untouched and puts the full shift on the right eye. Pair "
-                   "with Crop or Overscan edges if one side looks slanted.";
+            return "Each layer floats at its own distance.";
+        default:
+            break;
+        }
+    }
+    if (id == Id::DioramaVolume) {
+        switch (index) {
+        case 1:
+            return "Stacks copies.";
         case 2:
-            return "Keeps the right eye untouched and puts the full shift on the left eye. Pair "
-                   "with Crop or Overscan edges if one side looks slanted.";
+            return "Brighter parts stick out.";
+        case 3:
+            return "Adds sides.";
+        default:
+            break;
+        }
+    }
+    if (id == Id::DioramaAutoDepth) {
+        return index == 1 ? "Moves layers forward or back by what's on them." : "";
+    }
+    if (id == Id::GbaMapSplit) {
+        switch (index) {
+        case 0:
+            return "Keeps the map flat.";
+        case 1:
+            return "Gives each map layer its own depth.";
         default:
             break;
         }
@@ -2708,12 +3290,17 @@ std::string ExplainOption(Id id, int index) {
 }
 
 bool HasOptionTips(Id id) {
-    return id == Id::AccurateImageCopies || id == Id::MatchCamera ||
+    return id == Id::Background || id == Id::FastForwardAudio || // owner 2026-12-09
+           id == Id::AccurateImageCopies || id == Id::MatchCamera ||
            id == Id::ScaleMode || // AzaharFrame fovscale
            id == Id::ControllersInFront || // AzaharFrame ctrlfront
            id == Id::TriggerLayout ||      // AzaharFrame kiufire
            id == Id::DepthEdges ||
-           id == Id::DominantEye || id == Id::Synthetic3d;
+           id == Id::DominantEye || id == Id::Synthetic3d || id == Id::StereoStyle ||
+           id == Id::DioramaVolume || id == Id::DioramaAutoDepth || id == Id::GbaMapSplit ||
+           id == Id::ScreenLayout || id == Id::MoveScreens || id == Id::SuperResolution ||
+           id == Id::PointerDot || // AzaharVR input
+           id == Id::FrameGen;
 }
 
 std::string ExplainFor(Id id, const CoreCaps& core) {
@@ -2727,10 +3314,24 @@ std::string ExplainFor(Id id, const CoreCaps& core) {
     if (id == Id::InternalResolution && !Is3ds(core)) { // GBA and Game Boy games
         return "Higher is sharper.";
     }
+    if (OneScreenWay(core)) { // these are the added parts' there, not the game's own bar
+        if (id == Id::KiuHudSize) {
+            return kKiuPartsSizeTip;
+        }
+        if (id == Id::KiuHudOpacity) {
+            return kKiuPartsOpacityTip;
+        }
+    }
     return ExplainFor(id);
 }
 
 std::string ExplainFor(Id id) {
+    if (const AppRow* own = AppRowOf(id)) { // AzaharVR: a program's
+        return own->tip;
+    }
+    if (const char* const own = AppTipOf(id)) {
+        return own;
+    }
     switch (id) {
     case Id::UseGlobal: // AzaharFrame useglobal: the chip's action
         return "Use Global Value";
@@ -2740,17 +3341,33 @@ std::string ExplainFor(Id id) {
         return "Keeps the reticle centred on the Bottom Screen. It moves only while you hold the trigger or click, and returns to the centre when you let go.";
     case Id::ReticleStick: // AzaharFrame kiu
         return "The right stick moves the Secondary Screen's touch point, instead of the C-Stick.";
-    case Id::HideBottomScreen:
-        return "Shows only the Primary Screen.";
-    case Id::ScreenShape:
-        return "The Primary Screen's shape, for games or mods that change it. Automatic follows the game's camera.";
+    case Id::HideBottomScreen: // draft: the change needs a restart (its toast says so)
+        return "Shows only the Primary Screen, from the next time the game starts.";
+    case Id::GazeDimSecondary: // draft
+        return "Dims the Secondary Screen until you look at it.";
+    case Id::GazeDimAmount: // draft
+        return "How much the Secondary Screen dims while you're not looking at it.";
+    case Id::ScreenShape: // draft
+        return "The Primary Screen's aspect ratio, for games or mods that change it.";
     case Id::ScreenCurve:
         return "Bends the Primary Screen so its sides come toward you.";
-    case Id::ScreenLayout:
-        return "The Secondary Screen below the Primary Screen, to its right, or on your free hand's "
-               "wrist.";
-    case Id::ScreenGap:
-        return "Moves the Secondary Screen further from the Primary Screen.";
+    case Id::ScreenLayout: // draft
+        return "Where the Secondary Screen sits.";
+    case Id::ScreenGap: // draft
+        return "How far apart the two screens are.";
+    case Id::MoveScreens: // draft (Detach Screens had no tooltip)
+        return "Which screens move on their own when you grab them.";
+    case Id::TouchpadSide: // draft (AzaharVR input)
+        return "Which touchpad touches the Secondary Screen; with Both, the last one you touched "
+               "does.";
+    case Id::TouchpadTouchLeft: // draft
+        return "How the left touchpad touches the Secondary Screen.";
+    case Id::PointerDot: // draft
+        return "The dot where a touchpad or the mouse points on the Secondary Screen.";
+    case Id::BottomScreenReticle: // draft (had no tooltip)
+        return "Aims at the Bottom Screen with a controller or your head, and the trigger touches there.";
+    case Id::ReticleAtEdge: // draft (had no tooltip)
+        return "What the reticle does when you aim past the screen's edge.";
     case Id::PrimaryScreenSize: // draft tooltip
         return "How large the Primary Screen is.";
     case Id::SecondaryScreenSize: // draft tooltip
@@ -2761,6 +3378,8 @@ std::string ExplainFor(Id id) {
         return "Moves the immersive screen to fit your lenses, in every game.";
     case Id::ShowStats:
         return "Shows the stats while you play.";
+    case Id::ShareButtons: // draft (the owner's text)
+        return "Lets one button press several controls instead of swapping them.";
     case Id::StatsPosition:
         return "Where the stats show: in front of you, or on your left wrist.";
     case Id::Background:
@@ -2770,70 +3389,88 @@ std::string ExplainFor(Id id) {
     case Id::SeeThroughSky:
         return "Shows the Background where the game draws only its sky, so its world sits in "
                "your room.";
-    case Id::UseAllCpuCores: // AzaharVR cpuwide: text not approved yet
-        return "SteamOS keeps apps on 5 of the Frame's 8 CPU cores. On lets Azahar use all 8, "
-               "including the fastest. Turn off if you notice stutter.";
-    case Id::MenuPausesGame: // AzaharVR
-        return "Off: the game keeps running while the menu is open, so you see changes as you "
-               "make them.";
+    case Id::UseAllCpuCores: // draft
+        return Common::FrameApp::Named(
+            "Lets Azahar use all 8 of the Frame's CPU cores, the fastest one too.");
+    case Id::MenuPausesGame: // draft
+        return "Pauses the game while this menu is open.";
+    case Id::MenuSounds:
+        return "Plays a sound when you point at, switch or toggle a menu control.";
+    case Id::DepthOn: // draft
+        return "Which DS screens get 3D depth.";
+    // Approved by the owner (2026-12-08) unless marked draft.
+    case Id::DepthFollows:
+        return "Whether 3D stays with a DS screen or moves when you swap them.";
     case Id::LayerDepth:
-        return "How far apart the layers of DS, GBA and Game Boy games sit, the background "
-               "farthest back. 0 is off.";
+        return "How far apart the layers are. 0 turns it off.";
     case Id::Ds3dDepth:
-        return "How deep a DS game's 3D scenes look. Lower it if 2D text floats above the world.";
+        return "How deep a DS game's 3D scenes look.";
     case Id::InvertDepth:
-        return "Reverses the layer order: the background comes nearest.";
+        return "Puts the background in front.";
     case Id::DepthEdges:
-        return "Fills the strip a shifted layer uncovers at the screen's sides: Stretch repeats "
-               "the edge pixels, Crop trims both eyes, Overscan shows the game's off-screen "
-               "pixels, Black leaves it black.";
-    case Id::StereoStyle:
-        return "Stereo Screen shifts each layer sideways for each eye, on the flat screen. "
-               "Diorama places each layer at its own distance, so leaning shows parallax.";
+        return "What fills the gap at the screen's sides.";
+    case Id::StereoStyle: // draft
+        return "How the layers are shown in 3D.";
     case Id::DominantEye:
-        return "Both Eyes shifts each eye half the way. Left or Right leaves that eye's picture "
-               "as the game drew it and shifts only the other.";
+        return "Which eye sees the picture unshifted.";
+    case Id::DioramaShadows:
+        return "Front layers cast shadows on the ones behind.";
     case Id::DioramaVolume:
-        return "Gives the Diorama's layers volume: Slices stacks copies behind sprites, "
-               "Bas-Relief raises brighter pixels, Extruded adds side walls.";
-    case Id::DioramaAutoDepth:
-        return "Moves layers each frame by what they show: a sparse overlay toward you, a dense "
-               "playfield farther back. Sprites stay on what they stand on.";
+        return "Makes the layers thick instead of flat.";
+    case Id::DioramaAutoDepth: // draft
+        return "Sets each layer's depth from what it shows.";
     case Id::HudDepth:
-        return "Moves the 2D HUD nearer or farther, apart from the 3D scene.";
+        return "How far in front of or behind the screen the HUD sits."; // owner 2026-12-09
     case Id::Convergence:
-        return "Moves the zero-parallax point: the whole picture comes nearer or goes farther.";
+        return "Moves the whole 3D picture closer or farther.";
+    case Id::EyeTrackedConvergence:
+        return "Puts the 3D focus where you're looking.";
+    case Id::HoloWindow: // draft
+        return "Moving your head sideways slides near things against far ones, like looking "
+               "through a window."; // owner 2026-12-09
+    case Id::EyeConvergenceSpeed:
+        return "How fast the focus follows your eyes.";
     case Id::StereoDebugTint:
-        return "Anaglyph tints the left eye cyan and the right eye red. Depth Heatmap colours "
-               "layers red when near, blue when far. Layer IDs gives each layer its own colour.";
+        return "Colours the 3D to check it. Leave it Off to play.";
     case Id::Synthetic3d:
-        return "Makes a second eye for 3DS games that show one picture to both eyes. Z-Buffer 3D "
-               "builds it from the picture and its depth buffer. Geometry 3D draws the scene "
-               "again for the right eye: sharper edges, more GPU time.";
-    case Id::CameraZoom: // draft
-        return "Widens the field of view of the game's 3D scenes; 2D and the HUD stay as they "
-               "are. High values can cut off scenery at the edges.";
+        return "Adds 3D to games that show both eyes the same picture.";
+    case Id::CameraZoom:
+        return "Shows more of the 3D world. 2D and the HUD stay the same.";
     case Id::Shader: // draft
-        return "Screen shader for this console: curated LCD/CRT presets or any RetroArch .slang "
-               "file.";
+        return "A filter over the screen, like an LCD grid or a CRT.";
     case Id::BrowseShader: // draft
-        return "Choose a Vulkan .slang or .slangp shader file from your Shaders folder.";
+        return "Picks a RetroArch .slang or .slangp shader file.";
     case Id::ShaderStrength: // draft
-        return "Controls how strongly the active LCD or CRT shader blends over the picture.";
+        return "How strongly the shader shows over the picture.";
     case Id::CrtCurvature: // draft
-        return "Curves the CRT glass and rounds the corners. 0% is flat.";
+        return "How curved the CRT screen looks.";
     case Id::ShaderSecondary: // draft
-        return "Applies the active shader to the secondary screen too. Turn off to keep companion "
-               "screens like PokeDaisy or touch screens crisp.";
-    case Id::DioramaShader: // draft
-        return "Runs the current shader on each Diorama layer.";
+        return "Runs the shader on the Secondary Screen too.";
+    case Id::SuperResolution: // draft
+        return "Sharpens or upscales the game's picture.";
+    case Id::SuperResolutionSharpness:
+        return "How strongly edges are sharpened.";
+    case Id::OptimizePreset:
+        return "Measures 10 seconds of play, then sets Internal Resolution and Dynamic "
+               "Resolution."; // draft
+    case Id::MetaSuperResolution:
+        return "The Quest's own upscaling and sharpening, done by the headset at almost no GPU "
+               "cost.";
+    case Id::FrameGen: // draft
+        return "Adds frames with Lossless Scaling Frame Generation (LSFG, Performance mode), "
+               "from your own Lossless.dll.";
+    case Id::FrameGenFlow: // draft
+        return "How finely LSFG tracks motion; lower uses less GPU.";
+    case Id::ImportLosslessDll: // draft
+        return "Copies Lossless.dll from your Lossless Scaling install so Frame Generation can use it.";
+    case Id::DioramaShader:
+        return "Runs the screen shader on each layer.";
     case Id::ColorCorrection: // draft
-        return "Matches the warmer, lower-saturation colours of original handheld LCD panels.";
+        return "Makes the colours look like the original handheld's screen.";
     case Id::GbPalette: // draft
         return "Colour palette for classic monochrome Game Boy games.";
     case Id::GbaMapSplit: // draft
-        return "Merged keeps a gen-3 Pokemon map on one plane. Split All gives each background "
-               "layer its own depth.";
+        return "How the map's layers get depth.";
     case Id::FaceButtons:
         return "How A, B, X and Y map to the 3DS.";
     case Id::PcFaceButtons: // AzaharVR (owner-approved 2026-12-01)
@@ -2894,28 +3531,34 @@ std::string ExplainFor(Id id) {
     case Id::ControllersInFront: // AzaharFrame ctrlfront
         return "Shows the controllers in front of a screen when they are nearer to you than it.";
     case Id::WindowScale:
-        return "Makes text and buttons in Azahar's window bigger.";
+        return Common::FrameApp::Named(
+            "The size of text and buttons in Azahar's window."); // owner 2026-12-09
     case Id::Depth3d:
         return Immersive::Names::kDepth3dTip; // AzaharFrame natural
     case Id::InternalResolution: // AzaharFrame menuux
         return "How sharp the game is drawn. Higher needs more of the GPU.";
     case Id::DynamicResolution:
         return "Lowers the resolution a step while the GPU cannot keep up.";
-    case Id::TextureFilter:
-        return "Smooths the game's textures. Some filters cost frames.";
-    case Id::AsyncShaders:
-        return "Fewer stutters while new effects load.";
+    case Id::TextureFilter: // draft
+        return "Upscales the game's textures with a filter.";
+    case Id::AsyncShaders: // draft: the change needs a restart (its toast says so)
+        return "Builds new effects in the background to cut stutter, from the next time the game starts.";
     case Id::AccurateImageCopies: // AzaharFrame accxfer
         return "Fixes flickering, shimmering or glow glitches in some games.";
+    case Id::EvenFramePacing: // AzaharVR timing (draft)
+        return "Keeps games that draw faster than the screen shows at an even pace.";
+    case Id::New3dsClock: // AzaharVR timing (draft)
+        return "Gives New 3DS games that ask for it the faster CPU clock, as far as this device keeps up.";
     case Id::FastForwardSpeed:
         // AzaharVR: the controllers in use (in VR the active scheme already follows Controllers).
         return Input::PcControlsInUse(0)
                    ? "How fast Menu + Right Trigger runs the game."
                    : "How fast View + Right Trigger runs the game.";
     case Id::FastForwardAudio:
-        return "How the sound plays while fast forwarding. Normal Pitch keeps the pitch. Normal Speed (Experimental) plays at real speed.";
+        return "How the sound plays while fast forwarding."; // owner 2026-12-09: choices have their own
     case Id::ImmersiveMode:
-        return "Draws a wider view of the game around you.";
+        return "Wide draws a wider view that stays in the room: turn your head to look around "
+               "it. Full also moves the game camera with your head.";
     case Id::MarginX: // AzaharFrame fovaxis
         return ::FrameXr::Immersive::Names::kRenderMarginHorizontalTip;
     case Id::MarginY:
@@ -2925,10 +3568,9 @@ std::string ExplainFor(Id id) {
     case Id::GameFov:
         return "The game camera's vertical field of view.";
     case Id::CameraPullback: // draft
-        return "Moves the Full (6DoF) camera back or forward, in centimetres. The screen keeps "
-               "its size.";
-    case Id::MatchCamera: // AzaharFrame fovonce
-        return "Reads the game's field of view so the world lines up with your head.";
+        return "Moves the camera closer or farther in Full (6DoF).";
+    case Id::MatchCamera: // approved by the owner 2026-12-08
+        return "Lines the game's view up with your head.";
     case Id::ScaleX:
         return ::FrameXr::Immersive::Names::kHorizontalScaleTip;
     case Id::ScaleY:
@@ -3024,6 +3666,8 @@ std::string ExplainFor(Id id) {
         return kKiuPowerMenuOpacityTip;
     case Id::KiuStickClick: // AzaharFrame kiucam
         return kKiuStickClickTip;
+    case Id::KiuDodge:
+        return kKiuDodgeTip;
     case Id::Kiu60Fps: // AzaharFrame kiu60
         return kKiu60FpsTip;
     case Id::Pd3dsCamera:
@@ -3032,12 +3676,16 @@ std::string ExplainFor(Id id) {
         return kPd3dsCompanionTip;
     case Id::Pd3dsCompanionLocation:
         return kPd3dsCompanionWhereTip;
+    case Id::PdCompanionFlat:
+        return kPdCompanionFlatTip;
     case Id::Pd3dsZoom:
         return kPd3dsZoomTip;
     case Id::KiuHideOffHand: // AzaharFrame kiuhands
         return kKiuHideOffHandTip;
     case Id::KiuTalkPortraits: // AzaharFrame kiuaim
         return kKiuTalkPortraitsTip;
+    case Id::KiuBattleScreens: // AzaharVR
+        return kKiuBattleScreensTip;
     case Id::KiuBottomHudHearts: // AzaharFrame kiuhud2
         return kKiuBottomHudHeartsTip;
     case Id::KiuBottomHudItems:
@@ -3046,6 +3694,8 @@ std::string ExplainFor(Id id) {
         return kKiuBottomHudPopupTip;
     case Id::KiuTalkPortraitsOpacity:
         return kKiuTalkPortraitsOpacityTip;
+    case Id::KiuPortraitsBoth:
+        return kKiuPortraitsSideTip;
     case Id::KiuPortraitsLinked:
         return kKiuPortraitsLinkedTip;
     case Id::KiuPortraitsAcross:
@@ -3070,8 +3720,8 @@ std::string ExplainFor(Id id) {
         return "How many autosaves the game keeps. The oldest go.";
     case Id::GbaSolarLevel:
         return "Simulated sunlight level for games with a solar sensor.";
-    case Id::DsConsoleMode:
-        return "Automatic picks DS or DSi to suit the game.";
+    case Id::DsConsoleMode: // draft: the change needs a restart (its toast says so)
+        return "Automatic picks DS or DSi to suit the game, from the next time it starts.";
     case Id::SecondScreen:
         return "What the Secondary Screen shows.";
     case Id::GamesSearch: // AzaharVR: the Games tab
@@ -3081,9 +3731,13 @@ std::string ExplainFor(Id id) {
     case Id::GamesAddFolder:
         return "Add Folder";
     case Id::DownloadGameCovers:
-        return Common::CoverText::kSettingTip;
+        return Common::CoverText::SettingTip(false, false);
     case Id::DownloadThumbnails:
         return Common::CoverText::kDownloadTip;
+    case Id::CoversRomM:
+        return Common::CoverText::kRomMTip;
+    case Id::CoversGridKey:
+        return Common::CoverText::kGridKeyTip;
     case Id::AllowGameEditing:
         return "Lets PokeDaisy edit your game. Backs up your save first.";
     case Id::RotatePages:
@@ -3098,8 +3752,8 @@ std::string ExplainFor(Id id) {
         return "Walk and you run.";
     case Id::RunIndoors:
         return "Run inside buildings too.";
-    case Id::WildEncounters:
-        return "Off, no wild Pokémon appear.";
+    case Id::WildEncounters: // draft
+        return "Lets wild Pokémon appear.";
     case Id::ReusableTms:
         return "A TM stays in the bag after it is used.";
     case Id::InstantText:
@@ -3122,16 +3776,16 @@ std::string ExplainFor(Id id) {
         return "The shape of PokeDaisy's quick menu.";
     case Id::DsTouchEnabled:
         return "Point at the Secondary Screen to touch it.";
-    case Id::DsMicBlow:
-        return "Simulate blowing into the DS microphone.";
-    case Id::DsLidToggle:
-        return "Close or open the DS lid (puts supported games into sleep mode).";
-    case Id::DsScreenRotation:
-        return "Rotate the DS screens for Book Mode games.";
+    case Id::DsMicBlow: // draft
+        return "Blows into the DS microphone.";
+    case Id::DsLidToggle: // draft
+        return "Closes the DS lid; games that support it go to sleep.";
+    case Id::DsScreenRotation: // draft
+        return "Turns the DS screens for games you hold like a book.";
     case Id::DsPrimaryScreen: // AzaharVR ds-follow3d, approved by the owner 2026-12-01
         return "Which DS screen is the Primary Screen.";
-    case Id::ImportSave:
-        return "Import an existing save file for this game.";
+    case Id::ImportSave: // draft
+        return "Uses a save file you already have for this game.";
     default:
         return {};
     }
@@ -3145,6 +3799,8 @@ Lock StereoStyleLock(const MenuModel& m) {
 
 std::string ExplainLock(Lock lock) {
     switch (lock) {
+    case Lock::NoHeadset: // draft
+        return "Connect a headset to play this way.";
     case Lock::GameValue:
         return "This game has its own value: choose Per-Game to change it.";
     case Lock::FullOnly:
@@ -3169,6 +3825,8 @@ std::string ExplainLock(Lock lock) {
         return "Diorama needs Internal Resolution 1x on the DS.";
     case Lock::GbcEnhanced:
         return "This game runs in Game Boy Color mode and uses its own colour palettes.";
+    case Lock::InAngelsAim: // AzaharVR
+        return "Not needed in Angel's Aim, the reticle is already on your weapon's line.";
     default:
         return {};
     }
@@ -3177,15 +3835,22 @@ std::string ExplainLock(Lock lock) {
 // AzaharFrame autosave
 void DrawAutosavedLabel(Kit& kit, const Rect& r) {
     const float h = r.H();
-    kit.Fill(r, h * 0.5f, 0x1C1C22, 0.92f);
+    const Toasts& look = CurrentLook().toasts;
+    kit.Fill(r, h * 0.5f, look.ground, 0.92f);
     const float icon = h * 0.42f, size = h * 0.34f;
     const std::string text = "Autosaved";
     const float tw = kit.TextWidthSized(size, true, text);
     const float gap = h * 0.12f;
     const float x = r.Cx() - (icon + gap + tw) * 0.5f;
-    kit.Icon(x + icon * 0.5f, r.Cy(), icon, Sym::kSave, false, Tok::kOnSurfaceVariant);
+    kit.Icon(x + icon * 0.5f, r.Cy(), icon, Sym::kSave, false, look.icon);
     kit.TextSized(x + icon + gap, r.Cy() + kit.CapHeightSized(size, true) * 0.5f, size, true,
-                  0xF0F0F5, text);
+                  look.text, text);
+}
+
+// AzaharVR input
+std::string TouchpadLabel(const MenuModel& model) {
+    return model.two_touchpads && model.touchpad_side == 2 ? "Right Touchpad" // draft
+                                                           : LabelFor(Id::TouchpadTouch);
 }
 
 // AzaharFrame menuux
@@ -3195,6 +3860,9 @@ std::string TouchpadSupporting(int value) {
 }
 
 SliderRange SliderFor(Id id) {
+    if (const AppRow* own = AppRowOf(id)) { // AzaharVR: a program's
+        return own->kind == AppRow::Kind::Slider ? own->range : SliderRange{};
+    }
     if (id == Id::GameFov) {
         return {30.0f, 110.0f, 1.0f};
     }
@@ -3204,7 +3872,17 @@ SliderRange SliderFor(Id id) {
     if (id == Id::CameraPullback) {
         return {-100.0f, 300.0f, 5.0f};
     }
-    if (id == Id::Depth3d || id == Id::ShaderStrength || id == Id::CrtCurvature) {
+    if (id == Id::EyeConvergenceSpeed) {
+        return {5.0f, 100.0f, 5.0f};
+    }
+    if (id == Id::GazeDimAmount) { // 0 to 100 %, steps of 10, 70 the default (owner 2026-12-08)
+        return {0.0f, 100.0f, 10.0f};
+    }
+    if (id == Id::FrameGenFlow) {
+        return {25.0f, 100.0f, 5.0f};
+    }
+    if (id == Id::Depth3d || id == Id::ShaderStrength || id == Id::CrtCurvature ||
+        id == Id::SuperResolutionSharpness) {
         return {0.0f, 100.0f, 5.0f};
     }
     if (id == Id::ScaleX || id == Id::ScaleY) { // AzaharFrame kiu, fov100: -100 to +100 %
@@ -3288,8 +3966,11 @@ SliderRange SliderFor(Id id) {
     if (id == Id::KiuWristAngle || id == Id::WristScreenAngle) { // AzaharFrame kiu140
         return {0.0f, 360.0f, 5.0f};
     }
-    if (id == Id::KiuWristAlong || id == Id::WristScreenAlong) { // AzaharFrame kiu140
+    if (id == Id::KiuWristAlong) { // AzaharFrame kiu140
         return {-12.0f, 25.0f, 1.0f};
+    }
+    if (id == Id::WristScreenAlong) { // AzaharVR: Arm Position (vis/wrist_screen.h)
+        return {-12.0f, 12.0f, 1.0f};
     }
     if (id == Id::KiuHudSize) { // AzaharFrame kiu140
         return {40.0f, 200.0f, 10.0f};
@@ -3346,8 +4027,9 @@ SliderRange SliderFor(Id id) {
 float MenuLayout::SliderAt(Id id, float x) const {
     for (const SliderTrack& s : sliders) {
         if (s.id == id) {
-            // As Kit::Slider places the handle (4 dp wide, centred on the value).
-            return std::clamp((x - s.x0 - 2.0f) / std::max(1.0f, s.x1 - s.x0 - 4.0f), 0.0f, 1.0f);
+            // As Kit::Slider places the handle (centred on the value).
+            return std::clamp((x - s.x0 - s.inset) / std::max(1.0f, s.x1 - s.x0 - s.inset * 2.0f),
+                              0.0f, 1.0f);
         }
     }
     return -1.0f;
@@ -3364,6 +4046,18 @@ State TabMenu::StateOf(const MenuView& view, Target t, bool enabled) const {
         return State::Hover;
     }
     return State::Rest;
+}
+
+State TabMenu::RowState(const MenuView& view, std::initializer_list<Id> ids, int index,
+                        bool enabled) const {
+    if (!enabled) {
+        return State::Disabled;
+    }
+    const auto on = [&](const Target& t) {
+        return t.id != Id::None && std::find(ids.begin(), ids.end(), t.id) != ids.end() &&
+               (index == kAnyIndex || t.index == index);
+    };
+    return on(view.pressed) ? State::Pressed : on(view.hover) ? State::Hover : State::Rest;
 }
 
 void TabMenu::AddHit(const Rect& r, Target t, const Rect& clip) {
@@ -3383,14 +4077,95 @@ Target MenuLayout::HitTest(float x, float y) const {
     return {};
 }
 
+namespace {
+/// The tab's name in the rail.
+const char* TabLabel(Tab tab, const MenuModel& model) {
+    // (a DS game with PokeDaisy's segment keeps the name Mods)
+    return tab == Tab::Mods && !model.core.has_mods && !model.mods.pokedaisy.shown
+               ? "Cheats"
+               : kTabs[static_cast<std::size_t>(tab)].label;
+}
+} // namespace
+
+namespace {
+/// What a look's heading says: the tab, or the inner page that is open and its Back.
+PageName NameOf(const Kit& kit, const MenuModel& model, const MenuView& view) {
+    if (PageName page = ModsPageNameOf(kit, model, view); !page.text.empty()) {
+        return page;
+    }
+    if (view.tab == Tab::Main && view.page != Page::Tabs) {
+        return {LabelFor(view.page == Page::SaveSlots ? Id::SaveState : Id::LoadState),
+                {Id::SlotsBack}};
+    }
+    if (view.tab == Tab::Settings && view.page == Page::About) {
+        return {LabelFor(Id::AboutApp), {Id::SlotsBack}};
+    }
+    if (AppPageShows(model, view)) { // AzaharVR
+        return {LabelFor(CurrentAppMenu().row_page.row), {Id::SlotsBack}};
+    }
+    if (view.tab == Tab::Controls && view.remap.editing) {
+        return {LabelFor(Id::EditControls)};
+    }
+    if (OnAimPlate(view)) {
+        const AimShown at = AimPageShown(model, view);
+        if (at.group < 0) {
+            return {kAimPageTitle};
+        }
+        const auto group = static_cast<AimGroup>(at.group);
+        return {at.more ? AimMoreTitle(group) : std::string(AimGroupName(group)),
+                {Id::AngelsAimGroup, kAimBackIndex}};
+    }
+    if (const Plate* plate = SegmentPlateOn(view)) {
+        return {plate->label};
+    }
+    if (view.tab == Tab::Main && !model.game_title.empty() && CurrentAppMenu().main) {
+        return {model.game_title};
+    }
+    return {TabLabel(view.tab, model)};
+}
+
+/// Where the controls of a list start whose widest label is `label_w`. In one column a longer
+/// label pushes only its own row's (DrawRowItems).
+float ControlsFrom(const Rect& c, float label_w) {
+    return kOneColumn ? c.x1 - kControlW : c.x0 + label_w + kLabelGap;
+}
+/// Whether choices can stand side by side in `room` with their words whole. A look with one column
+/// makes a menu button of the rest.
+bool ChoicesFit(const Kit& kit, const std::vector<std::string>& options, float room) {
+    float w = 0.0f;
+    for (const std::string& o : options) {
+        w += kit.TextWidth(Type::Label, o) + 26.0f;
+    }
+    return !kOneColumn || w <= room;
+}
+/// Choices that want `want` in a column that starts at `from`.
+float ChoicesWidth(float want, float x1, float from) {
+    return kOneColumn ? std::max(want, x1 - from) : want;
+}
+} // namespace
+
 void TabMenu::Draw(Kit& kit, const MenuModel& model, const MenuView& view) {
     layout = {};
     anchors.clear();
+    open_choices.clear();
     const Rect panel{0, 0, kPanelW, kPanelH};
-    kit.Fill(panel, kPanelRadius, Tok::kSurfaceContainer);
+    kit.Panel(panel, kPanelRadius);
     DrawRail(kit, model, view);
-    const Rect pane{kRailW, kPaneMargin, kPanelW - kPaneMargin, kPanelH - kPaneMargin};
-    kit.Fill(pane, kPaneRadius, Tok::kSurface);
+    const Rect whole{kRailW, kPaneMargin, kPanelW - kPaneMargin, kPanelH - kPaneMargin};
+    kit.Pane(whole, kPaneRadius);
+    // AzaharVR: a look's heading over the tab and its strip for the tooltips under it (Material
+    // has neither).
+    const Rect pane{whole.x0, whole.y0 + kHeadingH, whole.x1, whole.y1 - kStripH};
+    if (kHeadingH > 0.0f) {
+        const PageName name = NameOf(kit, model, view);
+        const Rect at{whole.x0, whole.y0, whole.x1 - name.taken, pane.y0};
+        const bool back = name.back.id != Id::None;
+        kit.Heading(at, name.text, back, back ? StateOf(view, name.back) : State::Rest);
+        if (back) {
+            AddHit(Kit::HeadingBack(at), name.back, at);
+        }
+    }
+    kit.TooltipsIn(kStripH > 0.0f ? Rect{kPaneMargin, pane.y1, whole.x1, whole.y1} : Rect{});
     switch (view.tab) {
     case Tab::Main:
         if (view.page == Page::Tabs) {
@@ -3414,6 +4189,17 @@ void TabMenu::Draw(Kit& kit, const MenuModel& model, const MenuView& view) {
     case Tab::Games: // AzaharVR
         DrawGames(kit, model, view, pane);
         break;
+    case Tab::Settings:
+        if (view.page == Page::About && CurrentAppMenu().about_page) { // AzaharVR
+            DrawAbout(kit, view, pane);
+            break;
+        }
+        if (AppPageShows(model, view)) { // AzaharVR
+            AppPage page{*this, kit, model, view, pane};
+            CurrentAppMenu().row_page.draw(page, model.app_page.get());
+            break;
+        }
+        [[fallthrough]];
     default:
         DrawRows(kit, model, view, pane);
         break;
@@ -3430,7 +4216,7 @@ void TabMenu::Draw(Kit& kit, const MenuModel& model, const MenuView& view) {
 }
 
 bool TabShown(Tab tab, const MenuModel& model) {
-    return tab == Tab::Games ? GamesTabApplies(model.games.list) : TabApplies(tab, model.core);
+    return TabApplies(tab, model.core) && (tab != Tab::Games || GamesTabApplies(model.games.list));
 }
 
 std::vector<Tab> RailTabs(const MenuModel& model) {
@@ -3444,20 +4230,19 @@ std::vector<Tab> RailTabs(const MenuModel& model) {
 }
 
 void TabMenu::DrawRail(Kit& kit, const MenuModel& model, const MenuView& view) {
-    const std::vector<Tab> shown_tabs = RailTabs(model); // AzaharVR: the console's own, and Games
-    const float count = static_cast<float>(shown_tabs.size());
+    const std::vector<Plate> plates = RailPlates(model); // AzaharVR: the console's own, and Games
+    const float count = static_cast<float>(plates.size());
     const float item_h = kRailItemH * count > kPanelH ? kRailItemSmallH : kRailItemH;
-    float y = (kPanelH - item_h * count) * 0.5f;
+    float y = Dim::kRailTop >= 0.0f ? Dim::kRailTop : (kPanelH - item_h * count) * 0.5f;
     const Rect all{0, 0, kPanelW, kPanelH};
-    for (const Tab tab : shown_tabs) {
-        const int i = static_cast<int>(tab);
+    for (const Plate& plate : plates) {
+        const Tab tab = plate.tab;
+        const int i = plate.Index();
         const Rect r{0.0f, y, kRailW, y + item_h};
         const Target t{Id::TabButton, i};
-        const bool active = static_cast<int>(view.tab) == i;
-        const char* label = static_cast<Tab>(i) == Tab::Mods && !model.core.has_mods
-                                ? "Cheats"
-                                : kTabs[static_cast<std::size_t>(i)].label;
-        kit.RailItem(r, kTabs[static_cast<std::size_t>(i)].icon, label, active, StateOf(view, t));
+        const bool active = PlateShows(plate, view);
+        kit.RailItem(r, plate.icon ? plate.icon : kTabs[static_cast<std::size_t>(tab)].icon,
+                     plate.label ? plate.label : TabLabel(tab, model), active, StateOf(view, t));
         if (tab == Tab::Games) {
             DrawGamesIcon(kit, r.Cx(), r.Cy() - 11.8f, active); // where RailItem has its symbol
         }
@@ -3471,7 +4256,12 @@ void TabMenu::DrawRail(Kit& kit, const MenuModel& model, const MenuView& view) {
 }
 
 void TabMenu::DrawMain(Kit& kit, const MenuModel& model, const MenuView& view, const Rect& pane) {
-    const Rect c{pane.x0 + kPad, pane.y0 + kPad, pane.x1 - kPad, pane.y1 - kPad};
+    if (const auto main = CurrentAppMenu().main) {
+        AppPage page{*this, kit, model, view, pane};
+        main(page);
+        return;
+    }
+    const Rect c{pane.x0 + kPad, pane.y0 + kPadY, pane.x1 - kPad, pane.y1 - kPadY};
     float y = c.y0;
     if (!model.game_title.empty()) {
         kit.Text(c.x0, y + 28.0f, Type::Headline, Tok::kOnSurface,
@@ -3525,17 +4315,35 @@ void TabMenu::DrawMain(Kit& kit, const MenuModel& model, const MenuView& view, c
     }
 }
 
+// AzaharVR: a program's About, a page of text that scrolls.
+void TabMenu::DrawAbout(Kit& kit, const MenuView& view, const Rect& pane) {
+    const Rect list{pane.x0 + kPad, pane.y0 + 6.0f, pane.x1 - kPad, pane.y1 - 6.0f};
+    const float scroll = view.scroll[static_cast<std::size_t>(view.tab)];
+    kit.Clip({pane.x0, list.y0, pane.x1, list.y1});
+    const float content_h = CurrentAppMenu().about_page(kit, list, scroll);
+    const float max_scroll = std::max(0.0f, std::ceil(content_h - list.H()));
+    layout.max_scroll = max_scroll;
+    layout.scroll_step = 60.0f;
+    kit.ClearClip();
+    DrawScrollbar(kit, view, list, pane.x1, content_h, max_scroll, std::min(scroll, max_scroll));
+}
+
 // The Main tab's Save State and Load State: the slots of the game, two columns of five.
 void TabMenu::DrawSlots(Kit& kit, const MenuModel& model, const MenuView& view, const Rect& pane) {
-    const Rect c{pane.x0 + kPad, pane.y0 + kPad, pane.x1 - kPad, pane.y1 - kPad};
+    const Rect c = Wide({pane.x0 + kPad, pane.y0 + kPadY, pane.x1 - kPad, pane.y1 - kPadY});
     const bool saving = view.page == Page::SaveSlots;
-    const Rect back{c.x0 - 4.0f, c.y0, c.x0 + 44.0f, c.y0 + 48.0f};
-    kit.StateLayer(back, 24.0f, Tok::kOnSurfaceVariant, StateOf(view, {Id::SlotsBack}));
-    kit.Icon(back.Cx(), back.Cy(), 24.0f, Sym::kArrowBack, false, Tok::kOnSurfaceVariant);
-    AddHit(back, {Id::SlotsBack}, pane);
-    kit.TextMid(back.x1 + 12.0f, back.Cy(), Type::Headline, Tok::kOnSurface,
-                LabelFor(saving ? Id::SaveState : Id::LoadState));
-    float top = back.y1 + 16.0f;
+    float top = c.y0;
+    if (kHeadingH > 0.0f) { // it has Back and the name
+        top += 3.0f;        // a card's edge where a button's is
+    } else {
+        const Rect back{c.x0 - 4.0f, c.y0, c.x0 + 44.0f, c.y0 + 48.0f};
+        kit.StateLayer(back, 24.0f, Tok::kOnSurfaceVariant, StateOf(view, {Id::SlotsBack}));
+        kit.Icon(back.Cx(), back.Cy(), 24.0f, Sym::kArrowBack, false, Tok::kOnSurfaceVariant);
+        AddHit(back, {Id::SlotsBack}, pane);
+        kit.TextMid(back.x1 + 12.0f, back.Cy(), Type::Headline, Tok::kOnSurface,
+                    LabelFor(saving ? Id::SaveState : Id::LoadState));
+        top = back.y1 + 16.0f;
+    }
     const float gap = 12.0f;
     float bottom = c.y1;
     Rect card{};
@@ -3554,7 +4362,8 @@ void TabMenu::DrawSlots(Kit& kit, const MenuModel& model, const MenuView& view, 
     // With the snackbar too the rows keep 48 dp: 10 dp between them then.
     const float row_gap = !saving && !model.undo_load.empty() ? 10.0f : gap;
     const float cw = (c.W() - gap) * 0.5f;
-    const float rh = (bottom - top - row_gap * 4.0f) / 5.0f;
+    const float over = kHeadingH > 0.0f && saving ? kAutosaveCardH + gap : 0.0f; // as Load's
+    const float rh = (bottom - top - over - row_gap * 4.0f) / 5.0f;
     for (int i = 0; i < kSlots; i++) {
         const int slot = i + 1;
         std::string time;
@@ -3575,12 +4384,14 @@ void TabMenu::DrawSlots(Kit& kit, const MenuModel& model, const MenuView& view, 
         // AzaharFrame savestate: another build's state is dimmed less than an empty slot: it
         // still loads (after Load Anyway's question)
         const float op = !enabled ? kDisabledContent : other ? 0.62f : 1.0f;
-        kit.Fill(r, 16.0f, Tok::kSurfaceContainerHigh, enabled ? 1.0f : 0.5f);
-        kit.StateLayer(r, 16.0f, Tok::kOnSurface, st);
+        kit.Card(r, CardKind::Slot, 16.0f, Tok::kSurfaceContainerHigh, enabled ? 1.0f : 0.5f,
+                 Tok::kOnSurface, st);
         kit.TextMid(r.x0 + 20.0f, r.Cy(), Type::Label, Tok::kOnSurface,
                     "Slot " + std::to_string(slot), 0, op);
-        kit.TextMid(r.x1 - 20.0f, r.Cy(), Type::Body, Tok::kOnSurfaceVariant,
-                    empty ? std::string("Empty") : time, 2, op);
+        const std::string what = empty ? std::string("Empty") : time;
+        const bool tight = kOneColumn && kit.TextWidth(Type::Body, what) > r.W() - 100.0f;
+        kit.TextMid(r.x1 - 20.0f, r.Cy(), tight ? Type::Label : Type::Body, Tok::kOnSurfaceVariant,
+                    what, 2, op);
         if (enabled) {
             AddHit(r, t, pane);
         }
@@ -3610,9 +4421,12 @@ void TabMenu::DrawAutosaveCard(Kit& kit, const MenuModel& model, const MenuView&
     const bool open = view.open_menu == Id::AutosaveCard;
     const AutosaveCard* newest = model.autosaves.empty() ? nullptr : &model.autosaves.front();
     const bool tappable = model.autosave && newest != nullptr;
-    kit.Fill(r, 16.0f, Tok::kSecondaryContainer, model.autosave && !newest ? 0.5f : 1.0f);
+    kit.Card(r, CardKind::Autosave, 16.0f, Tok::kSecondaryContainer,
+             model.autosave && !newest ? 0.5f : 1.0f, on_rgb,
+             !tappable ? State::Rest
+             : open    ? State::Pressed
+                       : StateOf(view, {Id::AutosaveCard}));
     if (tappable) {
-        kit.StateLayer(r, 16.0f, on_rgb, open ? State::Pressed : StateOf(view, {Id::AutosaveCard}));
         AddHit(r, {Id::AutosaveCard}, pane);
     }
     const Rect pic{r.x0 + 12.0f, r.y0 + 8.0f, r.x0 + 12.0f + (r.H() - 16.0f) * 5.0f / 3.0f,
@@ -3663,8 +4477,11 @@ void TabMenu::DrawAutosaveList(Kit& kit, const MenuModel& model, const MenuView&
     const float w = columns == 1 ? std::min(card.W(), 420.0f) : card.W();
     const Rect box{card.x1 - w, card.y1 + 4.0f, card.x1,
                    card.y1 + 4.0f + pad * 2.0f + item * static_cast<float>(per_column)};
-    kit.Fill(box, 16.0f, Tok::kSurfaceContainerHigh);
-    kit.Stroke(box, 16.0f, 1.0f, Tok::kOutlineVariant);
+    kit.Card(box, CardKind::List, 16.0f, Tok::kSurfaceContainerHigh, 1.0f, Tok::kOnSurface,
+             State::Rest);
+    if (!CurrentLook().parts.card) {
+        kit.Stroke(box, 16.0f, 1.0f, Tok::kOutlineVariant);
+    }
     const Rect everything{0, 0, kPanelW, kPanelH};
     AddHit(box, {Id::None, kMenuAreaIndex}, everything); // the list's own area eats clicks
     const float cw = (box.W() - 8.0f) / static_cast<float>(columns);
@@ -3677,26 +4494,33 @@ void TabMenu::DrawAutosaveList(Kit& kit, const MenuModel& model, const MenuView&
         kit.StateLayer(ir, 12.0f, Tok::kOnSurface, StateOf(view, t));
         const float op = a.other ? 0.62f : 1.0f;
         const float ph = ir.H() - 12.0f;
+        const float side = kOneColumn ? 8.0f : 16.0f; // narrower: the ages whole
         const Rect pic{ir.x0 + 12.0f, ir.Cy() - ph * 0.5f, ir.x0 + 12.0f + ph * 5.0f / 3.0f,
                        ir.Cy() + ph * 0.5f};
         AutosavePictureIn(kit, pic, &a, Tok::kOnSurfaceVariant);
-        const float clock_w = kit.TextWidth(Type::Body, a.clock);
-        kit.TextMid(ir.x1 - 16.0f, ir.Cy(), Type::Body, Tok::kOnSurfaceVariant, a.clock, 2, op);
-        kit.TextMid(pic.x1 + 16.0f, ir.Cy(), Type::Label, Tok::kOnSurface,
-                    kit.Fit(Type::Label, a.ago, ir.x1 - 16.0f - clock_w - 12.0f - pic.x1 - 16.0f),
+        const Type clock = kOneColumn ? Type::Label : Type::Body;
+        const float clock_w = kit.TextWidth(clock, a.clock);
+        kit.TextMid(ir.x1 - side, ir.Cy(), clock, Tok::kOnSurfaceVariant, a.clock, 2, op);
+        kit.TextMid(pic.x1 + side, ir.Cy(), Type::Label, Tok::kOnSurface,
+                    kit.Fit(Type::Label, a.ago,
+                            ir.x1 - side - clock_w - (kOneColumn ? 6.0f : 12.0f) - pic.x1 - side),
                     0, op);
         AddHit(ir, t, everything);
     }
 }
 
 void TabMenu::DrawStats(Kit& kit, const MenuModel& model, const MenuView& view, const Rect& pane) {
-    const Rect c{pane.x0 + kPad, pane.y0 + kPad, pane.x1 - kPad, pane.y1 - kPad};
+    const Rect c{pane.x0 + kPad, pane.y0 + kPadY, pane.x1 - kPad, pane.y1 - kPadY};
     // Show Stats: a switch row (the whole row toggles it).
     const Lock lock = model.locked[static_cast<std::size_t>(Id::ShowStats)];
     const bool enabled = lock == Lock::None;
-    const Rect row{c.x0 - 12.0f, c.y0 - 8.0f, c.x1 + 12.0f, c.y0 - 8.0f + kRowH - 8.0f};
+    // One column: the three rows alike, where the other pages' start.
+    const float row_top = kOneColumn ? c.y0 : c.y0 - 8.0f;
+    const float first_h = kOneColumn ? 48.0f : kRowH - 8.0f;
+    const float other_h = kOneColumn ? 48.0f : kRowH - 16.0f;
+    const Rect row{c.x0 - kRowOut, row_top, c.x1 + kRowOut, row_top + first_h};
     const State st = StateOf(view, {Id::ShowStats}, enabled);
-    kit.StateLayer(row, 16.0f, Tok::kOnSurface, st);
+    kit.Row(row, 16.0f, st, true);
     kit.TextMid(c.x0, row.Cy(), Type::Body, Tok::kOnSurface, LabelFor(Id::ShowStats), 0,
                 enabled ? 1.0f : kDisabledContent);
     kit.Switch({c.x0, row.y0, c.x1, row.y1}, model.show_stats, st);
@@ -3709,10 +4533,11 @@ void TabMenu::DrawStats(Kit& kit, const MenuModel& model, const MenuView& view, 
         const bool at_enabled = at_lock == Lock::None;
         AddHit(at_row, {id, kLabelIndex}, pane);
         anchors.push_back({id, c.x0, at_row.y0 + 6.0f, at_lock});
+        kit.Row(at_row, 16.0f, RowState(view, {id}, kAnyIndex, at_enabled), false);
         kit.TextMid(c.x0, at_row.Cy(), Type::Body, Tok::kOnSurface, LabelFor(id), 0,
                     at_enabled ? 1.0f : kDisabledContent);
         const auto& opts = OptionsFor(id);
-        const float w = kit.SegmentedWidth(opts, c.W() * 0.6f);
+        const float w = kOneColumn ? kControlW : kit.SegmentedWidth(opts, c.W() * 0.6f);
         const Rect seg{c.x1 - w, at_row.Cy() - kControlH * 0.5f, c.x1,
                        at_row.Cy() + kControlH * 0.5f};
         const int hover = view.hover.id == id ? view.hover.index : -1;
@@ -3728,42 +4553,112 @@ void TabMenu::DrawStats(Kit& kit, const MenuModel& model, const MenuView& view, 
         }
     };
     // AzaharFrame kiu131: the two choice rows a little tighter, so Version keeps its own row at
-    // the bottom.
-    const Rect pos_row{row.x0, row.y1, row.x1, row.y1 + kRowH - 16.0f};
-    choice_row(Id::StatsPosition, pos_row, model.stats_position);
-    const Rect at_row{row.x0, pos_row.y1, row.x1, pos_row.y1 + kRowH - 16.0f};
-    choice_row(Id::WristSide, at_row, std::clamp(model.wrist_side, 0, 1));
-    kit.Line(c.x0, at_row.y1 + 8.0f, c.x1, at_row.y1 + 8.0f, 1.0f, Tok::kOutlineVariant);
+    // the bottom. (Without a headset there's no panel to put anywhere.)
+    float rows_y1 = row.y1;
+    if (RowApplies(Id::StatsPosition, model.core)) {
+        choice_row(Id::StatsPosition, {row.x0, rows_y1, row.x1, rows_y1 + other_h},
+                   model.stats_position);
+        rows_y1 += other_h;
+    }
+    if (RowApplies(Id::WristSide, model.core)) {
+        choice_row(Id::WristSide, {row.x0, rows_y1, row.x1, rows_y1 + other_h},
+                   std::clamp(model.wrist_side, 0, 1));
+        rows_y1 += other_h;
+    }
+    kit.Line(c.x0, rows_y1 + 8.0f, c.x1, rows_y1 + 8.0f, 1.0f, Tok::kOutlineVariant);
 
+    // AzaharVR statsorder: the stats panel's groups in its order (stats_rows.h), down the left
+    // column and on down the right, a thin rule between two groups; Version last. The rows are as
+    // tall as fits (kStatRowH at most).
+    constexpr float kGroupGap = 12.0f;
     const float col_gap = 40.0f;
     const float cw = (c.W() - col_gap) * 0.5f;
-    const auto group = [&](float x, float& y, const char* title,
-                           const std::vector<std::pair<std::string, std::string>>& rows) {
-        if (rows.empty()) {
-            return;
-        }
-        kit.TextMid(x, y + 16.0f, Type::Label, Tok::kPrimary, title);
-        y += 36.0f;
-        for (const auto& [label, value] : rows) {
-            const float cy = y + kStatRowH * 0.5f;
-            kit.TextMid(x, cy, Type::Body, Tok::kOnSurfaceVariant, label);
-            kit.TextMid(x + cw, cy, Type::Value, Tok::kOnSurface, value, 2);
-            y += kStatRowH;
-        }
-        y += 12.0f;
-    };
-    float yl = at_row.y1 + 16.0f, yr = yl;
-    if (model.stats_game.empty() && model.stats_vr.empty()) {
-        kit.TextMid(c.x0, yl + 16.0f, Type::Body, Tok::kOnSurfaceVariant, "No Stats Yet");
-    }
-    group(c.x0, yl, "Game", model.stats_game);
-    group(c.x0 + cw + col_gap, yr, "VR App", model.stats_vr);
-    group(c.x0 + cw + col_gap, yr, "System", model.stats_system);
+    std::vector<std::pair<std::string, std::string>> version_rows;
     if (!model.version.empty()) {
-        const float cy = c.y1 - kStatRowH * 0.5f;
-        kit.TextMid(c.x0, cy, Type::Body, Tok::kOnSurfaceVariant, "Version");
-        kit.TextMid(c.x0 + cw, cy, Type::Value, Tok::kOnSurface, model.version, 2);
+        version_rows.emplace_back("Version", model.version);
     }
+    std::vector<const std::vector<std::pair<std::string, std::string>>*> groups;
+    std::size_t total = 0;
+    for (const auto& g : model.stats) {
+        if (!g.empty()) {
+            groups.push_back(&g);
+            total += g.size();
+        }
+    }
+    const float top = rows_y1 + 16.0f;
+    const float bottom = kOneColumn ? pane.y1 - 12.0f : c.y1;
+    const bool none = groups.empty();
+    if (none) {
+        kit.TextMid(c.x0, top + 16.0f, Type::Body, Tok::kOnSurfaceVariant, "No Stats Yet");
+    }
+    if (!version_rows.empty()) {
+        groups.push_back(&version_rows);
+        total += version_rows.size();
+    }
+    // The left column takes whole groups until it has half the rows.
+    std::size_t split = 0, left_rows = 0;
+    while (!none && split < groups.size() && 2 * left_rows < total) {
+        left_rows += groups[split]->size();
+        split++;
+    }
+    const auto column_rows = [&](std::size_t from, std::size_t to) {
+        std::size_t n = 0;
+        for (std::size_t i = from; i < to; i++) {
+            n += groups[i]->size();
+        }
+        return n;
+    };
+    float row_h = kStatRowH;
+    for (const auto& [from, to] :
+         {std::pair{std::size_t{0}, split}, std::pair{split, groups.size()}}) {
+        const std::size_t n = column_rows(from, to);
+        if (n > 0) {
+            const float gaps = kGroupGap * static_cast<float>(to - from - 1);
+            row_h = std::min(row_h, (bottom - top - gaps) / static_cast<float>(n));
+        }
+    }
+    float left_w = cw, right_w = cw;
+    constexpr float kApart = 14.0f, kGapMin = 24.0f; // a name from its value, the two columns
+    if (kOneColumn) { // AzaharVR: a wide face: the column with the longer rows takes from the gap
+        const auto need = [&](std::size_t from, std::size_t to) {
+            float w = 0.0f;
+            for (std::size_t i = from; i < to; i++) {
+                for (const auto& [label, value] : *groups[i]) {
+                    // A time as long as it gets, so the columns stand still.
+                    const float most =
+                        value.ends_with(" ms") ? kit.TextWidth(Type::Value, "888.88 ms") : 0.0f;
+                    w = std::max(w, kit.TextWidth(Type::Body, label) + kApart +
+                                        std::max(most, kit.TextWidth(Type::Value, value)));
+                }
+            }
+            return w;
+        };
+        const float right_need = need(split, groups.size());
+        left_w = std::max(need(0, split), std::min(cw, c.W() - kGapMin - right_need));
+        right_w = std::min(cw, c.W() - kGapMin - left_w);
+    }
+    const auto column = [&](float x, float width, std::size_t from, std::size_t to) {
+        float y = top;
+        for (std::size_t i = from; i < to; i++) {
+            if (i > from) {
+                kit.Line(x, y + kGroupGap * 0.5f, x + width, y + kGroupGap * 0.5f, 1.0f,
+                         Tok::kOutlineVariant);
+                y += kGroupGap;
+            }
+            for (const auto& [label, value] : *groups[i]) {
+                const float cy = y + row_h * 0.5f;
+                const bool tight = kOneColumn && kit.TextWidth(Type::Body, label) + kApart +
+                                                         kit.TextWidth(Type::Value, value) >
+                                                     width;
+                kit.TextMid(x, cy, tight ? Type::RailLabel : Type::Body, Tok::kOnSurfaceVariant,
+                            label);
+                kit.TextMid(x + width, cy, Type::Value, Tok::kOnSurface, value, 2);
+                y += row_h;
+            }
+        }
+    };
+    column(c.x0, left_w, 0, split);
+    column(c.x1 - right_w, right_w, split, groups.size());
 }
 
 // AzaharFrame padsui: Edit Controls. The title, Touchpad Touch for a device with a pointer, and
@@ -3773,7 +4668,6 @@ void TabMenu::DrawStats(Kit& kit, const MenuModel& model, const MenuView& view, 
 // while a chip listens, the snackbar "Press a Button…" with Cancel.
 namespace {
 
-constexpr float kChipH = 40.0f;
 constexpr float kChipRadius = 8.0f;
 constexpr float kChipText = 16.0f;
 constexpr float kGlyph = 24.0f;
@@ -3813,6 +4707,18 @@ bool IsStick(int target) {
     return Remap::IsStick(target);
 }
 
+/// A small box with a check, as the texture lists' (mods_segments.cpp).
+void Checkbox(Kit& kit, float cx, float cy, bool on) {
+    const Rect b{cx - 9.0f, cy - 9.0f, cx + 9.0f, cy + 9.0f};
+    if (!on) {
+        kit.Stroke(b, 2.0f, 2.0f, Tok::kOnSurfaceVariant);
+        return;
+    }
+    kit.Fill(b, 2.0f, Tok::kPrimary);
+    kit.Line(cx - 5.0f, cy + 0.5f, cx - 1.5f, cy + 4.0f, 2.0f, Tok::kOnPrimary);
+    kit.Line(cx - 1.5f, cy + 4.0f, cx + 5.5f, cy - 3.5f, 2.0f, Tok::kOnPrimary);
+}
+
 } // namespace
 
 void TabMenu::DrawEditControls(Kit& kit, const MenuModel& model, const MenuView& view,
@@ -3822,31 +4728,52 @@ void TabMenu::DrawEditControls(Kit& kit, const MenuModel& model, const MenuView&
     const EditDevice& dev = sel ? *sel : kNoDevice;
     const bool buttons = HasButtons(dev);
     const bool listening = view.remap.listening >= 0;
-    const Rect c{pane.x0 + kPad, pane.y0 + kPad, pane.x1 - kPad, pane.y1 - kPad};
+    // AzaharVR: a look with one column has a narrower pane and the title in its heading: Done and
+    // Reset to Default go beside that, the devices to the top, the device's own setting to the
+    // bottom and the two switches there become chips.
+    const bool narrow = kOneColumn && kHeadingH > 0.0f;
+    Rect c = Wide({pane.x0 + kPad, pane.y0 + kPadY, pane.x1 - kPad, pane.y1 - kPadY});
+    if (narrow) {
+        c.y1 = pane.y1 - 10.0f;
+    }
+    const float kChipH = narrow ? 30.0f : 40.0f;
+    const Rect head = narrow ? Rect{c.x0, pane.y0 - 41.0f, pane.x1 - 24.0f, pane.y0 - 1.0f}
+                             : Rect{c.x0, c.y0, c.x1, c.y0 + kControlH};
+    const Rect head_clip = narrow ? Rect{0.0f, 0.0f, kPanelW, kPanelH} : pane;
 
     // ---- Top: title, Touchpad Touch, Done ----
-    const float bar_h = kControlH;
+    const float bar_h = narrow ? kChipH : kControlH;
     // Material button padding: 16 dp before an icon, 24 after the label (a text button: 12, 16).
     const float done_w = 16.0f + 20.0f + 8.0f + kit.TextWidth(Type::Label, LabelFor(Id::RemapDone)) + 24.0f;
-    const Rect done{c.x1 - done_w, c.y0, c.x1, c.y0 + bar_h};
+    const Rect done{head.x1 - done_w, head.y0, head.x1, head.y1};
     kit.Button(done, ButtonStyle::Filled, Sym::kCheck, LabelFor(Id::RemapDone),
                StateOf(view, {Id::RemapDone}));
-    AddHit(done, {Id::RemapDone}, pane);
+    AddHit(done, {Id::RemapDone}, head_clip);
     // AzaharFrame padsui: Reset to Default beside Done (the device row has Use This Device).
     float bar_x1 = done.x0 - 8.0f;
     if (buttons) {
         const float reset_w =
             12.0f + 20.0f + 8.0f + kit.TextWidth(Type::Label, LabelFor(Id::RemapReset)) + 16.0f;
-        const Rect reset{bar_x1 - reset_w, c.y0, bar_x1, c.y0 + bar_h};
+        const Rect reset{bar_x1 - reset_w, head.y0, bar_x1, head.y1};
         kit.Button(reset, ButtonStyle::Text, Sym::kRestartAlt, LabelFor(Id::RemapReset),
                    StateOf(view, {Id::RemapReset}));
-        AddHit(reset, {Id::RemapReset}, pane);
+        AddHit(reset, {Id::RemapReset}, head_clip);
         bar_x1 = reset.x0 - 8.0f;
     }
     // The device's own setting at the start of the bar, else the title. AzaharFrame keys: the
     // keyboard's Open Menu and Modifier chips (drawn with the others, below).
     const bool keyboard_page = dev.kind == DeviceKind::Keyboard;
-    if (keyboard_page) {
+    const auto on_off_w = [&](Id id) { // the two switches at the bottom as chips
+        return 34.0f + kit.TextWidth(Type::Label, LabelFor(id)) + 14.0f;
+    };
+    // Narrow: the device's own setting has a row over the bottom one.
+    const float own_h = narrow ? 36.0f : bar_h;
+    const float own_y = narrow ? c.y1 - kControlH - 4.0f - own_h : c.y0;
+    if (narrow) {
+        bar_x1 = c.x1 + 16.0f;
+    }
+    float own_x = c.x0; // after that setting
+    if (keyboard_page || (narrow && !HasPointer(dev))) {
         // No title: the chips take its place.
     } else if (!HasPointer(dev)) {
         kit.TextMid(c.x0, c.y0 + bar_h * 0.5f, Type::Title, Tok::kOnSurface, LabelFor(Id::EditControls));
@@ -3860,13 +4787,13 @@ void TabMenu::DrawEditControls(Kit& kit, const MenuModel& model, const MenuView&
         // (Touchpad's "Tap for Input" and "Click for Input" say what they are).
         const float want = kit.SegmentedWidth(opts);
         const float all = bar_x1 - 16.0f - c.x0;
-        if (kit.TextWidth(Type::Body, label) + 12.0f + want > all) {
+        if (narrow || kit.TextWidth(Type::Body, label) + 12.0f + want > all) {
             label.clear();
         }
         const float lw = label.empty() ? -12.0f : kit.TextWidth(Type::Body, label);
         const float room = all - lw - 12.0f;
         const float tw = kit.SegmentedWidth(opts, room);
-        const Rect ts{c.x0 + lw + 12.0f, c.y0, c.x0 + lw + 12.0f + tw, c.y0 + bar_h};
+        const Rect ts{c.x0 + lw + 12.0f, own_y, c.x0 + lw + 12.0f + tw, own_y + own_h};
         const Lock lock = model.locked[static_cast<std::size_t>(bar_id)];
         const bool enabled = lock == Lock::None;
         kit.TextMid(c.x0, ts.Cy(), Type::Body, Tok::kOnSurface, label, 0,
@@ -3881,6 +4808,7 @@ void TabMenu::DrawEditControls(Kit& kit, const MenuModel& model, const MenuView&
                        {bar_id, i}, pane);
             }
         }
+        own_x = ts.x1 + 2.0f * kChipGap;
     }
 
     // ---- Middle: the 3DS, the chips round it ----
@@ -3888,18 +4816,15 @@ void TabMenu::DrawEditControls(Kit& kit, const MenuModel& model, const MenuView&
     // AzaharFrame padsui: the mouse (no sticks, six chips a column) has a settings row over the
     // device row: Open Menu, Recentre at Edge, Cursor Speed. Its drawing is a little smaller.
     const bool mouse_page = dev.kind == DeviceKind::Mouse;
-    const Rect settings{c.x0, slot.y0 - kChipGap - kChipH, c.x1, slot.y0 - kChipGap};
-    const Rect area{c.x0, c.y0 + bar_h + 8.0f, c.x1, (mouse_page ? settings.y0 : slot.y0) - 8.0f};
+    const Rect own{own_x, own_y, c.x1, own_y + own_h};
+    const float under_settings = narrow && HasPointer(dev) ? own.y0 : slot.y0;
+    const Rect settings{c.x0, under_settings - kChipGap - kChipH, c.x1, under_settings - kChipGap};
+    const bool settings_row = mouse_page || (narrow && keyboard_page);
+    const Rect area{c.x0, c.y0 + bar_h + 8.0f, c.x1,
+                    (settings_row ? settings.y0 : under_settings) - 8.0f};
     const Rect art{c.x0, area.y0, c.x1, area.y1 - kChipH - kChipGap};
-    // The columns keep room for the widest chip; the drawing takes what is left.
-    const float col_w = kChipPadL + kGlyph + kChipGap +
-                        kit.TextWidthSized(kChipText, true, kWidestChip) + kChipPadR + 1.0f;
     const DrawnConsole drawn = DrawnFor(model.core.kind);
     const bool gba = drawn == DrawnConsole::Gba;
-    const DsDrawing ds =
-        PlaceDs({c.x0 + col_w + kLeader, art.y0, c.x1 - col_w - kLeader, art.y1}, drawn);
-    const int lit = listening ? view.remap.listening : -1;
-    DrawDs(kit, ds, lit);
 
     const bool by_position = model.face_buttons == 0;
     struct Chip {
@@ -3917,9 +4842,9 @@ void TabMenu::DrawEditControls(Kit& kit, const MenuModel& model, const MenuView&
                                      : dev.extras[static_cast<std::size_t>(t - DsButton::Touch)];
             const std::string name = SourceName(dev.names, input);
             // Chips of their own, out of the columns: they say what they are.
-            return std::string(t == DsButton::OpenMenu  ? "Open Menu: "
-                               : t == DsButton::Touch   ? "Touch Screen: "
-                                                        : "Modifier: ") +
+            return std::string(t == DsButton::OpenMenu ? "Open Menu: "
+                               : t == DsButton::Touch  ? (narrow ? "Touch: " : "Touch Screen: ")
+                                                       : "Modifier: ") +
                    (name.empty() ? std::string("None") : name);
         }
         if (IsStick(t)) {
@@ -3952,6 +4877,26 @@ void TabMenu::DrawEditControls(Kit& kit, const MenuModel& model, const MenuView&
         const float w = kChipPadL + kGlyph + kChipGap + kit.TextWidthSized(kChipText, true, text) + kChipPadR;
         return std::min(w, max_w);
     };
+    // The columns keep room for the widest chip; the drawing takes what is left. (Narrow: the
+    // widest each side has now, up to that.)
+    const float col_w = kChipPadL + kGlyph + kChipGap + kit.TextWidthSized(kChipText, true, kWidestChip) +
+                  kChipPadR + 1.0f;
+    const auto side_w = [&](const auto& list) {
+        if (!narrow || !buttons) {
+            return col_w;
+        }
+        float widest = 0.0f;
+        for (const int t : list) {
+            widest = std::max(widest, IsStick(t) && !HasSticks(dev) ? 0.0f : chip_w(t, col_w));
+        }
+        return widest + 1.0f;
+    };
+    const DsDrawing ds =
+        PlaceDs({c.x0 + side_w(kLeftChips) + kLeader, art.y0, c.x1 - side_w(kRightChips) - kLeader,
+                 art.y1},
+                drawn);
+    const int lit = listening ? view.remap.listening : -1;
+    DrawDs(kit, ds, lit);
     if (buttons) {
         const auto column = [&](const auto& list, bool left) {
             const float x_in = left ? ds.box.x0 - kLeader : ds.box.x1 + kLeader;
@@ -3981,7 +4926,8 @@ void TabMenu::DrawEditControls(Kit& kit, const MenuModel& model, const MenuView&
             column(kMouseRightChips, false);
         }
         // AzaharFrame padsui: a filter chip (Recentre at Edge) at `x` in the row `row`.
-        const auto filter_chip = [&](float x, const Rect& row, Id id, bool on) {
+        const auto filter_chip = [&](float x, Rect row, Id id, bool on) {
+            row = {row.x0, row.Cy() - kChipH * 0.5f, row.x1, row.Cy() + kChipH * 0.5f};
             const std::string& label = LabelFor(id);
             constexpr float kCheckW = 18.0f + 8.0f;
             const float w = (on ? 8.0f + kCheckW : 16.0f) + kit.TextWidth(Type::Label, label) + 16.0f;
@@ -4015,7 +4961,9 @@ void TabMenu::DrawEditControls(Kit& kit, const MenuModel& model, const MenuView&
             const std::string& label = LabelFor(Id::CursorSpeed);
             const float lw = kit.TextWidth(Type::Body, label);
             float sx = om.x1 + 16.0f;
-            if (HasRecentre(dev)) {
+            if (HasRecentre(dev) && narrow) {
+                filter_chip(own.x0, own, Id::RecentreAtEdge, dev.recentre);
+            } else if (HasRecentre(dev)) {
                 sx = filter_chip(sx, settings, Id::RecentreAtEdge, dev.recentre) + 8.0f;
             }
             const float slider_x0 = std::max(sx + lw + 16.0f, settings.x1 - 180.0f);
@@ -4029,8 +4977,9 @@ void TabMenu::DrawEditControls(Kit& kit, const MenuModel& model, const MenuView&
             kit.Slider(sl, t, {},
                        view.dragging == Id::CursorSpeed ? State::Pressed
                                                         : StateOf(view, {Id::CursorSpeed}),
-                       static_cast<int>(range.max), 0.0f);
-            layout.sliders.push_back({Id::CursorSpeed, sl.x0, sl.x1});
+                       static_cast<int>(range.max), false);
+            const SliderEnds ends = kit.SliderTrack(sl, false);
+            layout.sliders.push_back({Id::CursorSpeed, ends.x0, ends.x1, ends.inset, t});
             AddHit({sl.x0 - 8.0f, settings.y0 - kChipGap * 0.5f, sl.x1, settings.y1 + kChipGap * 0.5f},
                    {Id::CursorSpeed}, pane);
             // Touch Screen leads up into the bottom screen from the row under the drawing.
@@ -4042,18 +4991,20 @@ void TabMenu::DrawEditControls(Kit& kit, const MenuModel& model, const MenuView&
             // AzaharFrame keys: in the bar, where the mouse has Mouse Mode: Open Menu, then
             // Modifier (chips like the others, editable, no leaders: neither is one button
             // of the 3DS). The drawing and its columns stay the gamepad's.
-            const float room = bar_x1 - 16.0f - c.x0;
+            const float room = narrow ? c.W() : bar_x1 - 16.0f - c.x0;
             float ow = chip_w(DsButton::OpenMenu, c.W());
             float mw = chip_w(DsButton::Modifier, c.W());
             ow = std::min(ow, room);
             mw = std::max(0.0f, std::min(mw, room - ow - kChipGap));
-            const float y0 = c.y0 + (bar_h - kChipH) * 0.5f;
+            const float y0 = narrow ? settings.y0 : c.y0 + (bar_h - kChipH) * 0.5f;
             const Rect om{c.x0, y0, c.x0 + ow, y0 + kChipH};
             chips.push_back({DsButton::OpenMenu, om, {om.Cx(), om.y1}});
             const Rect mod{om.x1 + kChipGap, y0, om.x1 + kChipGap + mw, y0 + kChipH};
             chips.push_back({DsButton::Modifier, mod, {mod.Cx(), mod.y1}});
         } else if (HasRecentre(dev)) {
-            row_x = filter_chip(row_x, under, Id::RecentreAtEdge, dev.recentre);
+            const float x1 = filter_chip(narrow ? own.x0 : row_x, narrow ? own : under,
+                                         Id::RecentreAtEdge, dev.recentre);
+            row_x = narrow ? row_x : x1;
         }
         // The row under the drawing: Select's and Start's chips either side of their buttons'
         // line (Select's leader then stays left of Start's), Home's under Home or, when that
@@ -4175,6 +5126,82 @@ void TabMenu::DrawEditControls(Kit& kit, const MenuModel& model, const MenuView&
         kit.ClearClip();
     }
 
+    const auto device_chips = [&](const Rect& row, float right) {
+        // Material filter chips: 8 dp corners, an outline, the chosen one in the secondary
+        // container with a check. Each has a dot when its device is connected (hollow while it is
+        // not used). Too many for the row: each gets an equal share and its name is shortened.
+        const int n = static_cast<int>(model.devices.list.size());
+        constexpr float kCheckW = 18.0f + 8.0f;
+        constexpr float kDotW = 8.0f + 8.0f; ///< the status dot and its gap
+        const float side = narrow ? 9.0f : 16.0f, gap = narrow ? 6.0f : kChipGap;
+        std::vector<float> widths;
+        float total = 0.0f;
+        for (int i = 0; i < n; i++) {
+            const EditDevice& d = model.devices.list[static_cast<std::size_t>(i)];
+            const bool chosen = i == model.devices.selected;
+            const float w = (chosen && !narrow ? 8.0f + kCheckW : side) +
+                            (d.connected ? kDotW : 0.0f) + kit.TextWidth(Type::Label, d.name) +
+                            side;
+            widths.push_back(w);
+            total += w + (i > 0 ? gap : 0.0f);
+        }
+        const float avail = right - row.x0;
+        float share =
+            n > 0 ? (avail - gap * static_cast<float>(n - 1)) / static_cast<float>(n) : 0.0f;
+        if (narrow && total > avail) { // only the longest are shortened
+            float room = avail - gap * static_cast<float>(n - 1);
+            std::vector<float> sorted = widths;
+            std::sort(sorted.begin(), sorted.end());
+            for (int i = 0; i < n; i++) {
+                share = room / static_cast<float>(n - i);
+                if (sorted[static_cast<std::size_t>(i)] > share) {
+                    break;
+                }
+                room -= sorted[static_cast<std::size_t>(i)];
+            }
+        }
+        float x = row.x0;
+        for (int i = 0; i < n; i++) {
+            const EditDevice& d = model.devices.list[static_cast<std::size_t>(i)];
+            const bool chosen = i == model.devices.selected;
+            const float w = total > avail ? std::min(widths[static_cast<std::size_t>(i)], share)
+                                          : widths[static_cast<std::size_t>(i)];
+            const Rect r{x, row.Cy() - kChipH * 0.5f, x + w, row.Cy() + kChipH * 0.5f};
+            const Target tg{Id::EditDevice, i};
+            if (chosen) {
+                kit.Fill(r, kChipRadius, Tok::kSecondaryContainer);
+                if (narrow) {
+                    kit.Stroke(r, kChipRadius, 2.0f, Tok::kPrimary);
+                }
+            } else {
+                kit.Stroke(r, kChipRadius, 1.0f, Tok::kOutline);
+            }
+            const uint32_t fg = chosen ? Tok::kOnSecondaryContainer : Tok::kOnSurfaceVariant;
+            kit.StateLayer(r, kChipRadius, fg, StateOf(view, tg));
+            float tx = r.x0 + side;
+            if (chosen && !narrow) {
+                kit.Icon(r.x0 + 8.0f + 9.0f, r.Cy(), 18.0f, Sym::kCheck, false, fg);
+                tx = r.x0 + 8.0f + kCheckW;
+            }
+            if (d.connected) {
+                const float dx = tx + 4.0f;
+                if (d.enabled) {
+                    kit.Dot(dx, r.Cy(), 4.0f, Tok::kPrimary);
+                } else {
+                    kit.Stroke({dx - 4.0f, r.Cy() - 4.0f, dx + 4.0f, r.Cy() + 4.0f}, 4.0f, 1.5f,
+                               fg);
+                }
+                tx += kDotW;
+            }
+            kit.TextMid(tx, r.Cy(), Type::Label, fg,
+                        kit.Fit(Type::Label, d.name, r.x1 - side - tx + 1.0f));
+            AddHit({r.x0, row.y0, r.x1, row.y1}, tg, pane);
+            x += w + gap;
+        }
+    };
+    if (narrow) {
+        device_chips({c.x0, c.y0, c.x1, c.y0 + bar_h}, c.x1);
+    }
     // ---- Bottom: the devices and Reset to Default, or the snackbar ----
     if (listening) {
         // Material snackbar: inverse surface, 4 dp corners, the message, the action in inverse
@@ -4201,7 +5228,8 @@ void TabMenu::DrawEditControls(Kit& kit, const MenuModel& model, const MenuView&
         const float aw = kit.TextWidth(Type::Label, action) + 24.0f;
         const float w = std::max(344.0f, 16.0f + tw + 24.0f + aw + 8.0f);
         const Rect bar{c.Cx() - w * 0.5f, slot.y0, c.Cx() + w * 0.5f, slot.y1};
-        kit.Fill(bar, 4.0f, Tok::kInverseSurface);
+        kit.Card(bar, CardKind::Snackbar, 4.0f, Tok::kInverseSurface, 1.0f, Tok::kInverseOnSurface,
+                 State::Rest);
         kit.TextSized(bar.x0 + 16.0f, bar.Cy() + kit.CapHeightSized(text, false) * 0.5f, text, false,
                       Tok::kInverseOnSurface, prompt);
         const Rect cancel{bar.x1 - 8.0f - aw, bar.y0 + 4.0f, bar.x1 - 8.0f, bar.y1 - 4.0f};
@@ -4213,10 +5241,46 @@ void TabMenu::DrawEditControls(Kit& kit, const MenuModel& model, const MenuView&
     // AzaharFrame padsui: Use This Device at the end of the row, for every device but the Frame
     // Controllers (always used).
     float right = slot.x1;
+    if (narrow) {
+        const auto on_off_chip = [&](Id id, bool on) {
+            const Rect r{right - on_off_w(id), slot.Cy() - kChipH * 0.5f, right,
+                         slot.Cy() + kChipH * 0.5f};
+            kit.Fill(r, kChipRadius, on ? Tok::kSecondaryContainer : Tok::kSurface);
+            kit.Stroke(r, kChipRadius, 1.0f, Tok::kOutline);
+            kit.StateLayer(r, kChipRadius, Tok::kOnSurface, StateOf(view, {id}));
+            Checkbox(kit, r.x0 + 17.0f, r.Cy(), on);
+            kit.TextMid(r.x0 + 34.0f, r.Cy(), Type::Label, Tok::kOnSurface, LabelFor(id));
+            AddHit({r.x0, slot.y0, r.x1, slot.y1}, {id}, pane);
+            right = r.x0 - kChipGap;
+        };
+        if (sel && buttons) {
+            const float x1 = right;
+            on_off_chip(Id::ShareButtons, model.share_buttons);
+            anchors.push_back({Id::ShareButtons, x1, slot.y0 - 4.0f, Lock::None});
+        }
+        if (sel && dev.kind != DeviceKind::Frame) {
+            on_off_chip(Id::UseDevice, dev.enabled);
+        }
+        return;
+    }
+    // Share Buttons (global, every device with buttons): a switch at the end of the row, then
+    // Use This Device before it. Its tooltip is ExplainFor.
+    if (sel && buttons) {
+        const std::string& label = LabelFor(Id::ShareButtons);
+        const float w = kit.TextWidth(Type::Label, label) + 12.0f + kSwitchW;
+        const Rect sw{right - w, slot.y0, right, slot.y1};
+        const State st = StateOf(view, {Id::ShareButtons});
+        kit.StateLayer({sw.x0 - 12.0f, sw.y0, sw.x1 + 8.0f, sw.y1}, 16.0f, Tok::kOnSurface, st);
+        kit.TextMid(sw.x0, sw.Cy(), Type::Label, Tok::kOnSurface, label);
+        kit.Switch(sw, model.share_buttons, st);
+        AddHit({sw.x0 - 12.0f, sw.y0, sw.x1, sw.y1}, {Id::ShareButtons}, pane);
+        anchors.push_back({Id::ShareButtons, sw.x0, sw.y0 - 4.0f, Lock::None});
+        right = sw.x0 - 12.0f - 16.0f;
+    }
     if (sel && dev.kind != DeviceKind::Frame) {
         const std::string& label = LabelFor(Id::UseDevice);
-        const float w = kit.TextWidth(Type::Label, label) + 12.0f + 52.0f;
-        const Rect sw{slot.x1 - w, slot.y0, slot.x1, slot.y1};
+        const float w = kit.TextWidth(Type::Label, label) + 12.0f + kSwitchW;
+        const Rect sw{right - w, slot.y0, right, slot.y1};
         const State st = StateOf(view, {Id::UseDevice});
         kit.StateLayer({sw.x0 - 12.0f, sw.y0, sw.x1 + 8.0f, sw.y1}, 16.0f, Tok::kOnSurface, st);
         kit.TextMid(sw.x0, sw.Cy(), Type::Label, Tok::kOnSurface, label);
@@ -4224,58 +5288,7 @@ void TabMenu::DrawEditControls(Kit& kit, const MenuModel& model, const MenuView&
         AddHit({sw.x0 - 12.0f, sw.y0, sw.x1, sw.y1}, {Id::UseDevice}, pane);
         right = sw.x0 - 12.0f - 16.0f;
     }
-    // Material filter chips: 8 dp corners, an outline, the chosen one in the secondary container
-    // with a check. Each has a dot when its device is connected (hollow while it is not used).
-    // Too many for the row: each gets an equal share and its name is shortened.
-    const int n = static_cast<int>(model.devices.list.size());
-    constexpr float kCheckW = 18.0f + 8.0f;
-    constexpr float kDotW = 8.0f + 8.0f; ///< the status dot and its gap
-    std::vector<float> widths;
-    float total = 0.0f;
-    for (int i = 0; i < n; i++) {
-        const EditDevice& d = model.devices.list[static_cast<std::size_t>(i)];
-        const bool chosen = i == model.devices.selected;
-        const float w = (chosen ? 8.0f + kCheckW : 16.0f) + (d.connected ? kDotW : 0.0f) +
-                        kit.TextWidth(Type::Label, d.name) + 16.0f;
-        widths.push_back(w);
-        total += w + (i > 0 ? kChipGap : 0.0f);
-    }
-    const float avail = right - slot.x0;
-    const float share = n > 0 ? (avail - kChipGap * static_cast<float>(n - 1)) / static_cast<float>(n) : 0.0f;
-    float x = slot.x0;
-    for (int i = 0; i < n; i++) {
-        const EditDevice& d = model.devices.list[static_cast<std::size_t>(i)];
-        const bool chosen = i == model.devices.selected;
-        const float w = total > avail ? std::min(widths[static_cast<std::size_t>(i)], share)
-                                      : widths[static_cast<std::size_t>(i)];
-        const Rect r{x, slot.Cy() - kChipH * 0.5f, x + w, slot.Cy() + kChipH * 0.5f};
-        const Target tg{Id::EditDevice, i};
-        if (chosen) {
-            kit.Fill(r, kChipRadius, Tok::kSecondaryContainer);
-        } else {
-            kit.Stroke(r, kChipRadius, 1.0f, Tok::kOutline);
-        }
-        const uint32_t fg = chosen ? Tok::kOnSecondaryContainer : Tok::kOnSurfaceVariant;
-        kit.StateLayer(r, kChipRadius, fg, StateOf(view, tg));
-        float tx = r.x0 + 16.0f;
-        if (chosen) {
-            kit.Icon(r.x0 + 8.0f + 9.0f, r.Cy(), 18.0f, Sym::kCheck, false, fg);
-            tx = r.x0 + 8.0f + kCheckW;
-        }
-        if (d.connected) {
-            const float dx = tx + 4.0f;
-            if (d.enabled) {
-                kit.Dot(dx, r.Cy(), 4.0f, Tok::kPrimary);
-            } else {
-                kit.Stroke({dx - 4.0f, r.Cy() - 4.0f, dx + 4.0f, r.Cy() + 4.0f}, 4.0f, 1.5f, fg);
-            }
-            tx += kDotW;
-        }
-        kit.TextMid(tx, r.Cy(), Type::Label, fg,
-                    kit.Fit(Type::Label, d.name, r.x1 - 16.0f - tx + 1.0f));
-        AddHit({r.x0, slot.y0, r.x1, slot.y1}, tg, pane);
-        x += w + kChipGap;
-    }
+    device_chips(slot, right);
 }
 
 // AzaharFrame reticle: the scope control's measures (dp).
@@ -4290,7 +5303,8 @@ constexpr float kScopeEditGap = 40.0f;
 /// The room a row's label takes.
 // An "Experimental" chip right after a row's label, where no Experimental subheader is over it
 // (Angel's Aim's page), in the style of its Alpha chip.
-constexpr float kRowChipH = 32.0f, kRowChipPad = 12.0f, kRowChipGap = 12.0f;
+constexpr const float& kRowChipH = Dim::kChipH;
+constexpr float kRowChipPad = 12.0f, kRowChipGap = 12.0f;
 const char* RowChip(Id id, Tab tab = Tab::Settings) {
     if (id == Id::Kiu60Fps || (id == Id::FoveatedRendering && tab == Tab::Mods)) {
         return Immersive::Names::kExperimental;
@@ -4314,7 +5328,7 @@ void TabMenu::DrawControls(Kit& kit, const MenuModel& model, const MenuView& vie
         DrawEditControls(kit, model, view, pane);
         return;
     }
-    const Rect c{pane.x0 + kPad, pane.y0 + kPad, pane.x1 - kPad, pane.y1 - kPad};
+    const Rect c{pane.x0 + kPad, pane.y0 + kPadY, pane.x1 - kPad, pane.y1 - kPadY};
     // AzaharFrame reticle: the scope control at the top right, as on Settings and Position.
     const float scope_x0 = DrawScope(kit, model, view, c, pane);
     // AzaharVR: three sections (Buttons, Pointing, Motion) on the left, those the running game's
@@ -4338,8 +5352,12 @@ void TabMenu::DrawControls(Kit& kit, const MenuModel& model, const MenuView& vie
             return it == section_values.end() ? -1
                                               : static_cast<int>(it - section_values.begin());
         };
-        const Rect ss{c.x0, c.y0, c.x0 + kit.SegmentedWidth(sections, scope_x0 - kScopeGapX - c.x0),
-                      c.y0 + kControlH};
+        const float x0 = Wide(c).x0;
+        const float ss_x1 = kOneColumn && scope_x0 > c.x1 // (no Global and Per-Game beside it)
+                                       ? Wide(c).x1
+                                       : x0 + kit.SegmentedWidth(
+                                                  sections, scope_x0 - kScopeGapX - c.x0);
+        const Rect ss{x0, c.y0, ss_x1, c.y0 + kControlH};
         const int sh = view.hover.id == Id::ControlsSection ? view.hover.index : -1;
         const int sp = view.pressed.id == Id::ControlsSection ? view.pressed.index : -1;
         kit.Segmented(ss, sections, place(static_cast<int>(section)), place(sh), place(sp));
@@ -4351,7 +5369,8 @@ void TabMenu::DrawControls(Kit& kit, const MenuModel& model, const MenuView& vie
     }
     // AzaharFrame kiufix: under the sections, the page scrolls (as the Settings tab's list).
     const Rect list{pane.x0, c.y0 + kControlH + kScopeRowsGap, pane.x1, pane.y1 - 8.0f};
-    constexpr float kChoiceH = kControlH + 8.0f;
+    const float kChoiceH = kOneColumn ? kRowH : kControlH + 8.0f;
+    const float kGap = kOneColumn ? 4.0f : 0.0f; ///< over and under a row's ground
     constexpr float kSupportH = 16.0f; ///< the Touchpad's supporting line and its gaps
     const bool show_touch_rows = section == ControlsSection::Pointing;
     const bool show_motion_rows =
@@ -4359,10 +5378,15 @@ void TabMenu::DrawControls(Kit& kit, const MenuModel& model, const MenuView& vie
     const bool show_aim_rows =
         section == ControlsSection::Motion && RowApplies(Id::GyroAim, model.core);
     const bool reticle_on = show_touch_rows && model.bottom_screen_reticle != 0;
+    // AzaharVR input: Touchpad Side with a controller that has two, Left Touchpad with Both, and
+    // Pointer Dot.
+    const bool side_row = show_touch_rows && model.two_touchpads;
+    const bool left_row = side_row && model.touchpad_side == 2;
     const float rows_h =
-        show_touch_rows
-            ? (kChoiceH + kSupportH + kChoiceH + (reticle_on ? 3.0f * kChoiceH : 0.0f))
-            : 0.0f;
+        show_touch_rows ? (kChoiceH + kSupportH + (left_row ? kChoiceH : 0.0f) +
+                           (side_row ? kChoiceH : 0.0f) + kChoiceH + kChoiceH +
+                           (reticle_on ? (kOneColumn ? 4.0f : 3.0f) * kChoiceH : 0.0f))
+                        : 0.0f;
     // Buttons: the pages and Edit Controls in a row of their own (the pages over the list while
     // it is the only section), the picture under it as wide as the pane, then the rows; one shows
     // under the picture without scrolling.
@@ -4372,16 +5396,29 @@ void TabMenu::DrawControls(Kit& kit, const MenuModel& model, const MenuView& vie
     const int text_rows =
         model.controls_text_rows[static_cast<std::size_t>(std::clamp(model.controls_page, 0, 1))];
     const bool picture_page = model.controls_page == 0 && model.controls_picture_aspect > 0.0f;
+    const float whole_h = (pane.x1 - pane.x0 - 16.0f) * 0.586f; // as wide as the pane: 1240 x 726
+    const AppControls& own = CurrentAppMenu().controls; // AzaharVR: a program's own pages
+    const float own_h = buttons && own.height ? own.height(kit, model, model.controls_page,
+                                                           pane.x1 - pane.x0 - 16.0f)
+                                              : 0.0f;
     const float picture_h =
         !buttons       ? 0.0f
+        : own_h > 0.0f ? own_h
         : picture_page // as wide as the pane, one row still showing under it
             ? std::min((pane.x1 - pane.x0 - 16.0f) * model.controls_picture_aspect,
                        list.y1 - list.y0 - pages_h - 4.0f - kChoiceH - 8.0f)
-        : text_rows > 0 ? ControlsTextHeight(text_rows)
-                        : 320.0f;
+            : text_rows > 0 ? ControlsTextHeight(text_rows)
+              : kOneColumn ? whole_h
+                           : 320.0f;
+    const auto has = [&model](Id id) { // AzaharVR: a program may do without these rows
+        const auto row = CurrentAppMenu().row;
+        return !row || row(id, model.core);
+    };
+    const bool front_row = has(Id::ControllersInFront) && model.show_controllers;
     const float button_rows_h =
-        buttons ? kChoiceH * ((model.show_controllers ? 3.0f : 2.0f) +
-                              (model.controller_type_row ? 1.0f : 0.0f))
+        buttons ? kChoiceH * ((has(Id::FaceButtons) ? 1.0f : 0.0f) +
+                              (has(Id::ShowControllers) ? 1.0f : 0.0f) + (front_row ? 1.0f : 0.0f) +
+                              (model.controller_type_row && has(Id::ControllerType) ? 1.0f : 0.0f))
                 : 0.0f;
     // Aiming's rows: Aiming and Gyro Sensitivity always; Recoil (with its own rows) while it is on;
     // Laser Sight, Keep Reticle on Screen and Grip Frees Aim (AzaharFrame kiuaim3) with Direct Aim
@@ -4400,7 +5437,7 @@ void TabMenu::DrawControls(Kit& kit, const MenuModel& model, const MenuView& vie
     // Where Aiming is: the scroll that brings it to the top.
     layout.aiming_scroll = std::min(max_scroll, 4.0f + motion_h);
     layout.controls = show_aim_rows;
-    const float top = list.y0 - scroll;
+    const float top = list.y0 - scroll + (kOneColumn && buttons ? 4.0f : 0.0f);
     kit.Clip(list);
     // AzaharFrame menu: the pages on the left. AzaharFrame reticle: Edit Controls clear of
     // Per-Game's count tooltip (34 dp under the toggle): beside the pages, or, while they are over
@@ -4409,11 +5446,21 @@ void TabMenu::DrawControls(Kit& kit, const MenuModel& model, const MenuView& vie
         std::min(200.0f, kit.TextWidth(Type::Label, LabelFor(Id::EditControls)) + 82.0f);
     Rect edit{c.x1 - edit_w, top + kScopeEditGap - kScopeRowsGap, c.x1, 0.0f};
     if (buttons) {
-        const auto& pages = OptionsFor(Id::ControlsPage);
+        const auto pages = [&own, &model]() -> std::vector<std::string> {
+            if (!own.pages) {
+                return OptionsFor(Id::ControlsPage);
+            }
+            const auto names = own.pages(model);
+            return {names.begin(), names.end()};
+        }();
         // Beside each other, the pages as wide as their labels.
-        const float room = one_section ? scope_x0 - kScopeGapX - c.x0 : 300.0f;
+        const float room = one_section  ? scope_x0 - kScopeGapX - c.x0
+                           : kOneColumn ? Wide(c).W() - 12.0f - edit_w
+                                        : 300.0f;
         const float seg_y = one_section ? c.y0 : top;
-        const Rect seg{c.x0, seg_y, c.x0 + kit.SegmentedWidth(pages, room), seg_y + kControlH};
+        const float x0 = Wide(c).x0;
+        const Rect seg{x0, seg_y, x0 + (kOneColumn ? room : kit.SegmentedWidth(pages, room)),
+                       seg_y + kControlH};
         if (!one_section) {
             edit = {seg.x1 + 12.0f, top, seg.x1 + 12.0f + edit_w, 0.0f};
         }
@@ -4434,6 +5481,8 @@ void TabMenu::DrawControls(Kit& kit, const MenuModel& model, const MenuView& vie
         AddHit(edit, {Id::EditControls}, list);
     }
     const auto visible = [&list](const Rect& r) { return r.y1 > list.y0 && r.y0 < list.y1; };
+    Rect open_anchor{};
+    int open_selected = 0;
     // Touchpad: a label and its two choices; AzaharFrame menuux: under them one line saying what
     // the chosen one does (the only row with a supporting line: the owner asked for it).
     // AzaharFrame mouse: Bottom Screen Reticle under that line, the same way.
@@ -4445,24 +5494,49 @@ void TabMenu::DrawControls(Kit& kit, const MenuModel& model, const MenuView& vie
         if (!shared) {
             right = c.x1;
         }
-        const Rect row{c.x0 - 12.0f, y0, right + 12.0f, y0 + kControlH + 8.0f};
+        const Rect row{c.x0 - kRowOut, y0 + kGap, right + kRowOut, y0 + kChoiceH - kGap};
         const Lock lock = model.locked[static_cast<std::size_t>(id)];
         const bool enabled = lock == Lock::None;
         AddHit(row, {id, kLabelIndex}, list);
         if (visible(row)) {
             anchors.push_back({id, c.x0, row.y0 + 6.0f, lock});
         }
-        kit.TextMid(c.x0, row.Cy(), Type::Body, Tok::kOnSurface, LabelFor(id), 0,
+        kit.Row(row, 16.0f, RowState(view, {id}, kAnyIndex, enabled), false);
+        kit.TextMid(c.x0, row.Cy(), Type::Body, Tok::kOnSurface,
+                    id == Id::TouchpadTouch ? TouchpadLabel(model) : LabelFor(id), 0, // input
                     enabled ? 1.0f : kDisabledContent);
-        const auto& opts = OptionsFor(id);
-        // AzaharFrame input2: up to 0.64 of the width (the reticle's four choices need it).
+        const std::vector<std::string> own_opts =
+            id == Id::BottomScreenReticle ? BottomScreenReticleOptions(model.gaze_available)
+                                          : std::vector<std::string>();
+        const auto& opts = id == Id::BottomScreenReticle ? own_opts : OptionsFor(id);
+        // AzaharFrame input2: up to 0.64 of the width (the reticle's choices need it).
         // AzaharVR: the rows moved here have what their labels leave, as in Settings.
         const bool wide = id == Id::FaceButtons || id == Id::PcFaceButtons ||
-                          id == Id::ControllersInFront ||
-                          id == Id::MotionControls;
-        const float room = shared || wide ? right - c.x0 - kit.TextWidth(Type::Body, LabelFor(id)) - 16.0f
-                                  : c.W() * 0.64f;
-        const float tw = kit.SegmentedWidth(opts, room);
+                          id == Id::ControllersInFront || id == Id::MotionControls ||
+                          (id == Id::BottomScreenReticle && model.gaze_available);
+        const float room = shared || wide || kOneColumn
+                               ? right - c.x0 - kit.TextWidth(Type::Body, LabelFor(id)) - 16.0f
+                               : c.W() * 0.64f;
+        if (!ChoicesFit(kit, opts, room)) {
+            const Target open{id, kOpenMenuIndex};
+            const Rect mb{std::max(right - room, right - kControlW), row.Cy() - kControlH * 0.5f,
+                          right, row.Cy() + kControlH * 0.5f};
+            const int sel = std::clamp(value, 0, static_cast<int>(opts.size()) - 1);
+            kit.MenuButton(mb, opts[static_cast<std::size_t>(sel)], view.open_menu == id,
+                           StateOf(view, open, enabled));
+            if (enabled) {
+                AddHit(mb, open, list);
+            }
+            if (view.open_menu == id) {
+                open_anchor = mb;
+                open_selected = sel;
+                open_choices = opts;
+            }
+            return Rect{row.x0, y0, row.x1, y0 + kChoiceH};
+        }
+        // One column, but a long label keeps its room.
+        const float column = kOneColumn && !shared ? std::min(kControlW, room) : 0.0f;
+        const float tw = std::max(column, kit.SegmentedWidth(opts, room));
         const Rect ts{right - tw, row.Cy() - kControlH * 0.5f, right, row.Cy() + kControlH * 0.5f};
         const int th = view.hover.id == id ? view.hover.index : -1;
         const int tpr = view.pressed.id == id ? view.pressed.index : -1;
@@ -4481,18 +5555,19 @@ void TabMenu::DrawControls(Kit& kit, const MenuModel& model, const MenuView& vie
                 }
             }
         }
-        return row;
+        return Rect{row.x0, y0, row.x1, y0 + kChoiceH};
     };
     // AzaharFrame reticle: Reticle Speed, a slider row as on the Settings tab (its value at the
     // right, "2.0x"), as wide as the reticle's choices.
     const auto slider_row = [&](Id id, float y0, int value) {
-        const Rect row{c.x0 - 12.0f, y0, c.x1 + 12.0f, y0 + kControlH + 8.0f};
+        const Rect row{c.x0 - kRowOut, y0 + kGap, c.x1 + kRowOut, y0 + kChoiceH - kGap};
         const Lock lock = model.locked[static_cast<std::size_t>(id)];
         const bool enabled = lock == Lock::None;
         AddHit(row, {id, kLabelIndex}, list);
         if (visible(row)) {
             anchors.push_back({id, c.x0, row.y0 + 6.0f, lock});
         }
+        kit.Row(row, 16.0f, RowState(view, {id}, kAnyIndex, enabled), false);
         kit.TextMid(c.x0, row.Cy(), Type::Body, Tok::kOnSurface, LabelFor(id), 0,
                     enabled ? 1.0f : kDisabledContent);
         const SliderRange range = SliderFor(id);
@@ -4501,53 +5576,58 @@ void TabMenu::DrawControls(Kit& kit, const MenuModel& model, const MenuView& vie
             v = range.min + std::round(view.drag_t * (range.max - range.min) / range.step) *
                                 range.step;
         }
-        const float tw = kit.SegmentedWidth(OptionsFor(Id::BottomScreenReticle), c.W() * 0.64f);
+        const float tw =
+            kOneColumn ? kControlW
+                       : kit.SegmentedWidth(OptionsFor(Id::BottomScreenReticle), c.W() * 0.64f);
         const Rect sl{c.x1 - tw, row.y0, c.x1, row.y1};
         const int stops = range.step > 1.5f ? static_cast<int>((range.max - range.min) / range.step) : 0;
         kit.Slider(sl, (v - range.min) / (range.max - range.min), SliderText(id, v),
                    view.dragging == id ? State::Pressed : StateOf(view, {id}, enabled), stops);
-        layout.sliders.push_back({id, sl.x0, sl.x1 - 80.0f});
+        const SliderEnds ends = kit.SliderTrack(sl);
+        layout.sliders.push_back(
+            {id, ends.x0, ends.x1, ends.inset, (v - range.min) / (range.max - range.min)});
         if (enabled) {
             AddHit(sl, {id}, list);
         }
-        return row;
+        return Rect{row.x0, y0, row.x1, y0 + kChoiceH};
     };
     // AzaharFrame fixes7: Aim Only While Pressed and Right Stick Moves Touch, two switches side
     // by side in one row (each half toggles its own), so the controller picture keeps its room.
+    // AzaharVR: one under the other in one column, whose switches need more than half a row.
     // AzaharFrame kiugyro: C-Stick at Edge (AzaharFrame kiu) is shelved: no row (Gyro Aim
     // replaces it; AZAHARFRAME_CSTICK_EDGE=1 brings back its behaviour, not its row).
     const auto switch_half = [&](Id id, const Rect& half, bool on) {
         const Lock lock = model.locked[static_cast<std::size_t>(id)];
         const bool enabled = lock == Lock::None;
         const State st = StateOf(view, {id}, enabled);
-        if (enabled) {
-            kit.StateLayer(half, 16.0f, Tok::kOnSurface, st);
-        }
-        const float label_x = half.x0 + 12.0f;
+        kit.Row({half.x0, half.y0 + kGap, half.x1, half.y1 - kGap}, 16.0f, st, true);
+        const float label_x = half.x0 + kRowOut;
         kit.TextMid(label_x, half.Cy(), Type::Body, Tok::kOnSurface, LabelFor(id), 0,
                     enabled ? 1.0f : kDisabledContent);
-        kit.Switch({label_x, half.y0, half.x1 - 12.0f, half.y1}, on, st);
+        kit.Switch({std::max(label_x + kit.TextWidth(Type::Body, LabelFor(id)) + kLabelGap,
+                             half.x1 - kRowOut - kControlW),
+                    half.y0, half.x1 - kRowOut, half.y1},
+                   on, st);
         AddHit(half, {id, enabled ? -1 : kLabelIndex}, list);
         if (visible(half)) {
             anchors.push_back({id, label_x, half.y0 + 6.0f, lock});
         }
     };
     // AzaharVR pchelp: Controllers, a menu button (its menu over everything, last).
-    Rect open_anchor{};
-    int open_selected = 0;
     const auto menu_row = [&](Id id, float y0, int value) {
-        const Rect row{c.x0 - 12.0f, y0, c.x1 + 12.0f, y0 + kControlH + 8.0f};
+        const Rect row{c.x0 - kRowOut, y0 + kGap, c.x1 + kRowOut, y0 + kChoiceH - kGap};
         const Lock lock = model.locked[static_cast<std::size_t>(id)];
         const bool enabled = lock == Lock::None;
         AddHit(row, {id, kLabelIndex}, list);
         if (visible(row)) {
             anchors.push_back({id, c.x0, row.y0 + 6.0f, lock});
         }
+        kit.Row(row, 16.0f, RowState(view, {id}, kAnyIndex, enabled), false);
         kit.TextMid(c.x0, row.Cy(), Type::Body, Tok::kOnSurface, LabelFor(id), 0,
                     enabled ? 1.0f : kDisabledContent);
         const auto& opts = OptionsFor(id);
         const float label_x1 = c.x0 + kit.TextWidth(Type::Body, LabelFor(id)) + 16.0f;
-        const Rect mb{std::max(label_x1, c.x1 - 420.0f), row.Cy() - kControlH * 0.5f, c.x1,
+        const Rect mb{std::max(label_x1, c.x1 - kControlW), row.Cy() - kControlH * 0.5f, c.x1,
                       row.Cy() + kControlH * 0.5f};
         const int sel = std::clamp(value, 0, static_cast<int>(opts.size()) - 1);
         kit.MenuButton(mb, opts[static_cast<std::size_t>(sel)], view.open_menu == id,
@@ -4559,26 +5639,35 @@ void TabMenu::DrawControls(Kit& kit, const MenuModel& model, const MenuView& vie
             open_anchor = mb;
             open_selected = sel;
         }
-        return row;
+        return Rect{row.x0, y0, row.x1, y0 + kChoiceH};
     };
-    const float rows_y0 = top + pages_h + picture_h + 4.0f;
+    const float rows_y0 = top + pages_h + picture_h + (kOneColumn && !buttons ? 0.0f : 4.0f);
     const Rect area{pane.x0 + 8.0f, top + pages_h, one_section ? edit.x0 - 12.0f : pane.x1 - 8.0f,
                     rows_y0 - 4.0f};
-    if (diagram && buttons) {
-        diagram(kit, area, model.controls_page);
+    const bool drawn = buttons && own.draw && own.draw(kit, model, model.controls_page, area);
+    if (diagram && buttons && !drawn) {
+        Rect picture = area;
+        if (own_h > 0.0f) { // its height only says where the rows start
+            picture.y1 = std::max(area.y1, area.y0 + whole_h);
+        }
+        diagram(kit, picture, model.controls_page);
     }
     if (buttons) { // AzaharVR: moved from Settings, General
         float face_y = rows_y0;
-        if (model.controller_type_row) { // AzaharVR pchelp: PC builds
+        if (model.controller_type_row && has(Id::ControllerType)) { // AzaharVR pchelp: PC builds
             face_y = menu_row(Id::ControllerType, rows_y0, model.controller_type).y1;
         }
         // AzaharVR: Quest, XR Elite and Index controllers have their own, per game.
-        const Rect face = model.pc_scheme
+        const Rect face = !has(Id::FaceButtons)
+                              ? Rect{c.x0 - kRowOut, face_y, c.x1 + kRowOut, face_y}
+                          : model.pc_scheme
                               ? choice_row(Id::PcFaceButtons, face_y, model.pc_face_buttons)
                               : choice_row(Id::FaceButtons, face_y, model.face_buttons);
         const Rect show{face.x0, face.y1, face.x1, face.y1 + kChoiceH};
-        switch_half(Id::ShowControllers, show, model.show_controllers);
-        if (model.show_controllers) { // AzaharFrame ctrlfront
+        if (has(Id::ShowControllers)) {
+            switch_half(Id::ShowControllers, show, model.show_controllers);
+        }
+        if (front_row) { // AzaharFrame ctrlfront
             choice_row(Id::ControllersInFront, show.y1, model.controllers_in_front);
         }
     }
@@ -4587,22 +5676,43 @@ void TabMenu::DrawControls(Kit& kit, const MenuModel& model, const MenuView& vie
     }
     if (show_touch_rows) {
         const Rect tp_row = choice_row(Id::TouchpadTouch, rows_y0, model.touchpad_touch);
-        const float support_y = tp_row.y1 + 6.0f;
+        const float support_y = tp_row.y1 + (kOneColumn ? 9.0f : 6.0f);
         const bool tp_enabled =
             model.locked[static_cast<std::size_t>(Id::TouchpadTouch)] == Lock::None;
-        kit.TextMid(c.x0, support_y, Type::Tooltip, Tok::kOnSurfaceVariant,
-                    kit.Fit(Type::Tooltip, TouchpadSupporting(model.touchpad_touch), c.W()), 0,
-                    tp_enabled ? 1.0f : kDisabledContent);
+        const std::string support = TouchpadSupporting(model.touchpad_touch);
+        const float support_w = kit.TextWidth(Type::Tooltip, support);
+        if (kOneColumn && support_w > c.W()) { // narrow: a little smaller, whole
+            const float size = CurrentLook().types.tooltip.size * c.W() / support_w;
+            kit.TextSized(c.x0, support_y + kit.CapHeightSized(size, false) * 0.5f, size, false,
+                          Tok::kOnSurfaceVariant, support, 0, tp_enabled ? 1.0f : kDisabledContent);
+        } else {
+            kit.TextMid(c.x0, support_y, Type::Tooltip, Tok::kOnSurfaceVariant,
+                        kit.Fit(Type::Tooltip, support, c.W()), 0,
+                        tp_enabled ? 1.0f : kDisabledContent);
+        }
+        // AzaharVR input
+        float ty = support_y + (kOneColumn ? 15.0f : 10.0f);
+        if (side_row) {
+            ty = choice_row(Id::TouchpadSide, ty, model.touchpad_side).y1;
+        }
+        if (left_row) {
+            ty = choice_row(Id::TouchpadTouchLeft, ty, model.touchpad_touch_left).y1;
+        }
+        ty = choice_row(Id::PointerDot, ty, model.pointer_dot).y1;
         const Rect reticle_row =
-            choice_row(Id::BottomScreenReticle, support_y + 10.0f, model.bottom_screen_reticle);
+            choice_row(Id::BottomScreenReticle, ty, model.bottom_screen_reticle);
         if (reticle_on) {
             const Rect speed_row = slider_row(Id::ReticleSpeed, reticle_row.y1, model.reticle_speed);
             const float mid = (c.x0 + c.x1) * 0.5f;
             const Rect edge_row = choice_row(Id::ReticleAtEdge, speed_row.y1, model.reticle_at_edge);
-            const Rect pair{c.x0 - 12.0f, edge_row.y1, c.x1 + 12.0f, edge_row.y1 + kChoiceH};
-            switch_half(Id::ReticleCenter, {pair.x0, pair.y0, mid - 12.0f, pair.y1},
+            const Rect pair{c.x0 - kRowOut, edge_row.y1, c.x1 + kRowOut, edge_row.y1 + kChoiceH};
+            const float under = kOneColumn ? kChoiceH : 0.0f; // AzaharVR
+            switch_half(Id::ReticleCenter,
+                        {pair.x0, pair.y0, kOneColumn ? pair.x1 : mid - 12.0f, pair.y1},
                         model.reticle_center);
-            switch_half(Id::ReticleStick, {mid + 12.0f, pair.y0, pair.x1, pair.y1},
+            switch_half(Id::ReticleStick,
+                        {kOneColumn ? pair.x0 : mid + 12.0f, pair.y0 + under, pair.x1,
+                         pair.y1 + under},
                         model.reticle_stick);
         }
     }
@@ -4610,40 +5720,40 @@ void TabMenu::DrawControls(Kit& kit, const MenuModel& model, const MenuView& vie
     // ---- AzaharFrame kiufix: Aiming (moved from Settings, General) ----
     if (show_aim_rows) {
         float y = rows_y0 + motion_h;
-    const auto switch_row = [&](Id id, bool on) {
-        switch_half(id, {c.x0 - 12.0f, y, c.x1 + 12.0f, y + kChoiceH}, on);
-    };
-    for (const Id id : aim_rows) {
-        switch (id) {
-        case Id::GyroAim:
-            choice_row(id, y, AimingIndexOf(model.gyro_aim));
-            break;
-        case Id::GripFreesAim: // AzaharFrame kiuaim3
-            choice_row(id, y, std::clamp(model.grip_frees_aim, 0, 1));
-            break;
-        case Id::KeepOnScreen:
-            switch_row(id, model.keep_on_screen);
-            break;
-        case Id::GyroSensitivity:
-            slider_row(id, y, model.gyro_sensitivity);
-            break;
-        case Id::RecoilCharged:
-            slider_row(id, y, model.recoil_charged);
-            break;
-        case Id::RecoilRapid:
-            slider_row(id, y, model.recoil_rapid);
-            break;
-        case Id::Recoil:
-            switch_row(id, model.recoil);
-            break;
-        case Id::LaserSight:
-            switch_row(id, model.laser_sight);
-            break;
-        default:
-            break;
+        const auto switch_row = [&](Id id, bool on) {
+            switch_half(id, {c.x0 - kRowOut, y, c.x1 + kRowOut, y + kChoiceH}, on);
+        };
+        for (const Id id : aim_rows) {
+            switch (id) {
+            case Id::GyroAim:
+                choice_row(id, y, AimingIndexOf(model.gyro_aim));
+                break;
+            case Id::GripFreesAim: // AzaharFrame kiuaim3
+                choice_row(id, y, std::clamp(model.grip_frees_aim, 0, 1));
+                break;
+            case Id::KeepOnScreen:
+                switch_row(id, model.keep_on_screen);
+                break;
+            case Id::GyroSensitivity:
+                slider_row(id, y, model.gyro_sensitivity);
+                break;
+            case Id::RecoilCharged:
+                slider_row(id, y, model.recoil_charged);
+                break;
+            case Id::RecoilRapid:
+                slider_row(id, y, model.recoil_rapid);
+                break;
+            case Id::Recoil:
+                switch_row(id, model.recoil);
+                break;
+            case Id::LaserSight:
+                switch_row(id, model.laser_sight);
+                break;
+            default:
+                break;
+            }
+            y += kChoiceH;
         }
-        y += kChoiceH;
-    }
     }
     kit.ClearClip();
     DrawScrollbar(kit, view, list, pane.x1, content_h, max_scroll, scroll); // AzaharFrame scroll
@@ -4658,6 +5768,10 @@ void TabMenu::DrawControls(Kit& kit, const MenuModel& model, const MenuView& vie
 
 float TabMenu::DrawScope(Kit& kit, const MenuModel& model, const MenuView& view, const Rect& c,
                          const Rect& pane, const Rect* clip) {
+    if (CurrentAppMenu().one_scope) {
+        scope_more_ = {};
+        return c.x1 + kScopeGapX;
+    }
     const Rect& hits = clip ? *clip : pane; // AzaharFrame kiu132: the Angel's Aim segment's list
     static const std::vector<std::string> kGlobalOnly{"Global"};
     const auto& both = OptionsFor(Id::Scope);
@@ -4685,7 +5799,8 @@ float TabMenu::DrawScope(Kit& kit, const MenuModel& model, const MenuView& view,
                            model.locked[static_cast<std::size_t>(Id::Scope)], -1, seg.Cx()});
     }
     // ⋮: Use Global Values for All, while this tab (the Settings tab: this section) has any.
-    const std::vector<Id> rows = GameValueRows(model, view.tab, view.section, view.mods_segment);
+    const std::vector<Id> rows =
+        GameValueRows(model, view.tab, view.section, view.mods_segment, view.page);
     const bool can_clear = per_game_ok && !rows.empty();
     const Target more_t{Id::ScopeMore};
     const State ms = view.open_menu == Id::ScopeMore ? State::Pressed
@@ -4723,24 +5838,25 @@ void TabMenu::DrawScopeMenu(Kit& kit, const MenuModel& model, const MenuView& vi
     }
     const std::vector<std::string> opts{LabelFor(Id::ScopeMore)};
     const float w = kit.TextWidth(Type::Label, opts[0]) + 72.0f;
-    const float item = Kit::MenuItemHeight();
     const float y0 = scope_more_.y1 + 4.0f;
-    const Rect box = kit.Menu({scope_more_.x1 - w, y0, scope_more_.x1,
-                               y0 + item + 16.0f},
+    const Rect box = kit.Menu({scope_more_.x1 - w, y0, scope_more_.x1, y0 + Kit::MenuHeight(1)},
                               opts, -1, view.hover.id == Id::ScopeMore ? view.hover.index : -1);
     (void)pane;
     const Rect everything{0, 0, kPanelW, kPanelH};
     AddHit(box, {Id::None, kMenuAreaIndex}, everything); // the menu's own area eats clicks
-    AddHit({box.x0, box.y0 + 8.0f, box.x1, box.y0 + 8.0f + item}, {Id::ScopeMore, 0}, everything);
+    AddHit(Kit::MenuItem(box, 0), {Id::ScopeMore, 0}, everything);
 }
 
 void TabMenu::DrawRows(Kit& kit, const MenuModel& model, const MenuView& view, const Rect& pane) {
     if (view.tab == Tab::Settings && view.section == SettingsSection::Graphics &&
-        model.mods.zip.open && model.mods.zip.target == ZipTarget::Shaders) {
-        DrawZip(kit, model.mods.zip, view, pane, pane.y1 - 8.0f);
+        model.mods.zip.open &&
+        (model.mods.zip.target == ZipTarget::Shaders ||
+         model.mods.zip.target == ZipTarget::LosslessDll)) { // AzaharVR
+        const float y0 = kHeadingH > 0.0f ? pane.y0 + kPadY : pane.y0;
+        DrawZip(kit, model.mods.zip, view, {pane.x0, y0, pane.x1, pane.y1}, pane.y1 - 8.0f);
         return;
     }
-    const Rect c{pane.x0 + kPad, pane.y0 + kPad, pane.x1 - kPad, pane.y1 - kPad};
+    const Rect c{pane.x0 + kPad, pane.y0 + kPadY, pane.x1 - kPad, pane.y1 - kPadY};
     float top = c.y0;
     if (TabHasScope(view.tab)) { // AzaharFrame reticle: Settings and Position
         const float scope_x0 = DrawScope(kit, model, view, c, pane);
@@ -4748,8 +5864,11 @@ void TabMenu::DrawRows(Kit& kit, const MenuModel& model, const MenuView& view, c
         if (view.tab == Tab::Position) {
             // The two actions of CitraVR's Position tab (Reset) and of the right stick (Swap),
             // left of the scope control.
-            const float bw = (room - 12.0f - 10.0f) * 0.5f; // filled: a wider gap to the toggle
-            const Rect a{c.x0, top, c.x0 + bw, top + kControlH};
+            const float gap = scope_x0 > c.x1 ? 0.0f : 10.0f; // filled: a wider gap to the toggle
+            const Rect w = Wide(c);
+            const float out = scope_x0 > c.x1 ? w.W() - c.W() : c.x0 - w.x0;
+            const float bw = (room + out - 12.0f - gap) * 0.5f;
+            const Rect a{w.x0, top, w.x0 + bw, top + kControlH};
             const Rect b{a.x1 + 12.0f, top, a.x1 + 12.0f + bw, top + kControlH};
             const bool can_swap = RowApplies(Id::SwapScreens, model.core);
             kit.Button(a, ButtonStyle::Tonal, Sym::kRecenter, LabelFor(Id::ResetPosition),
@@ -4760,6 +5879,14 @@ void TabMenu::DrawRows(Kit& kit, const MenuModel& model, const MenuView& view, c
             if (can_swap) {
                 AddHit(b, {Id::SwapScreens}, pane);
             }
+        } else if (OnRowsPage(view)) { // back and the page's name, as the slot lists have them
+            const Rect back{c.x0 - 4.0f, top, c.x0 + 44.0f, top + kControlH};
+            kit.StateLayer(back, 24.0f, Tok::kOnSurfaceVariant, StateOf(view, {Id::SlotsBack}));
+            kit.Icon(back.Cx(), back.Cy(), 24.0f, Sym::kArrowBack, false, Tok::kOnSurfaceVariant);
+            AddHit(back, {Id::SlotsBack}, pane);
+            const float name_x = back.x1 + 12.0f;
+            kit.TextMid(name_x, back.Cy(), Type::Headline, Tok::kOnSurface,
+                        kit.Fit(Type::Headline, LabelFor(RowOf(view.page)), c.x0 + room - name_x));
         } else {
             // AzaharFrame autosave: the section (General, Graphics, Immersive). AzaharVR: Console
             // before them; those with rows for the console, and none to pick from when that is
@@ -4779,7 +5906,9 @@ void TabMenu::DrawRows(Kit& kit, const MenuModel& model, const MenuView& view, c
                     const auto it = std::find(values.begin(), values.end(), value);
                     return it == values.end() ? -1 : static_cast<int>(it - values.begin());
                 };
-                const Rect seg{c.x0, top, c.x0 + kit.SegmentedWidth(sections, room),
+                const float x0 = Wide(c).x0;
+                const bool alone = kOneColumn && scope_x0 > c.x1; // no Global and Per-Game beside it
+                const Rect seg{x0, top, alone ? Wide(c).x1 : x0 + kit.SegmentedWidth(sections, room),
                                top + kControlH};
                 const int hover = view.hover.id == Id::SettingsSection ? view.hover.index : -1;
                 const int pressed =
@@ -4796,62 +5925,87 @@ void TabMenu::DrawRows(Kit& kit, const MenuModel& model, const MenuView& view, c
         top += kControlH + kScopeRowsGap;
     }
 
-    const std::vector<Row> rows = RowsFor(view.tab, model, view.section);
+    const std::vector<Row> rows = DrawnRows(view.tab, model, view.section, view.page);
     // The labels' column: as wide as the widest label of a row whose control starts at it (a
     // slider, a menu button, the offset). AzaharFrame menuux: a segmented button or a switch
     // starts after its own label, so a long label elsewhere does not squeeze it.
     float label_w = 0.0f;
     for (const Row& r : rows) {
         if (r.kind == RowKind::Slider || r.kind == RowKind::MenuButton ||
-            r.kind == RowKind::Offset) {
+            r.kind == RowKind::Offset ||
+            (kOneColumn && r.kind != RowKind::Header && r.kind != RowKind::Button)) {
             label_w = std::max(label_w, LabelRoom(kit, model, r.id)); // AzaharFrame useglobal
         }
     }
-    const float control_x0 = c.x0 + label_w + kLabelGap;
-    const Rect list{pane.x0, top, pane.x1, pane.y1 - 8.0f};
-    const float content_h = kRowH * static_cast<float>(rows.size());
+    const float control_x0 = ControlsFrom(c, label_w);
+    Rect list{pane.x0, top, pane.x1, pane.y1 - 8.0f};
+    if (kOneColumn) { // bars: none cut at the bottom either
+        list.y1 = top + std::floor(list.H() / kRowH) * kRowH;
+    }
+    // The Graphics section with pages is short: its rows stand closer where that shows them all.
+    float row_h = kRowH;
+    if (view.tab == Tab::Settings && view.section == SettingsSection::Graphics &&
+        GraphicsRowsBehindPages() && !OnRowsPage(view) && !rows.empty()) {
+        const float fit = std::floor((list.y1 - list.y0) / static_cast<float>(rows.size()));
+        row_h = fit >= kRowCloseH ? std::min(fit, kRowH) : kRowH;
+    }
+    const float content_h = row_h * static_cast<float>(rows.size());
     // Whole rows: the list scrolls in row steps, so no row shows cut at the top.
     const float max_scroll =
         std::max(0.0f, std::ceil((content_h - (list.y1 - list.y0)) / kRowH) * kRowH);
     layout.max_scroll = max_scroll;
-    const float scroll = std::clamp(view.scroll[static_cast<int>(view.tab)], 0.0f, max_scroll);
+    const float scroll = std::clamp(OnRowsPage(view)
+                                        ? view.page_scroll[static_cast<std::size_t>(view.page)]
+                                        : view.scroll[static_cast<std::size_t>(view.tab)],
+                                    0.0f, max_scroll);
     kit.Clip(list);
     Rect open_anchor{};
     int open_selected = -1;
     DrawRowItems(kit, model, view, rows, c, list, top - scroll, control_x0, open_anchor,
-                 open_selected);
+                 open_selected, row_h);
     kit.ClearClip();
-    DrawScrollbar(kit, view, list, pane.x1, content_h, max_scroll, scroll); // AzaharFrame scroll
+    DrawScrollbar(kit, view, list, pane.x1, content_h, max_scroll, scroll,
+                  false); // AzaharFrame scroll
     DrawOpenMenu(kit, model, view, pane, open_anchor, open_selected);
     DrawScopeMenu(kit, model, view, pane); // AzaharFrame reticle
 }
 
 // AzaharFrame kiu132: the rows of DrawRows from `y` (the Settings and Position tabs' lists, and the
-// Angel's Aim page's), each kRowH tall; returns where they end.
+// Angel's Aim page's), each `row_h` tall; returns where they end.
+/// AzaharVR: the reticle standing for Reticle Size's knob, half its width at 100 %.
+static constexpr float kReticleKnobR = 24.0f;
+
 float TabMenu::DrawRowItems(Kit& kit, const MenuModel& model, const MenuView& view,
                             const std::vector<Row>& rows, const Rect& c, const Rect& list, float y,
-                            float control_x0, Rect& open_anchor, int& open_selected) {
+                            float control_x0, Rect& open_anchor, int& open_selected, float row_h) {
+    const float inset = row_h < kRowCloseH ? 2.0f : 4.0f;
+    struct {
+        float x = 0.0f, y = 0.0f, size = 0.0f;
+    } reticle_at;
     for (const Row& r : rows) {
-        const Rect row{c.x0 - 12.0f, y + 4.0f, c.x1 + 12.0f, y + kRowH - 4.0f};
+        const Rect row{c.x0 - kRowOut, y + inset, c.x1 + kRowOut, y + row_h - inset};
         const float cy = row.Cy();
         const Target whole{r.id};
         const bool enabled = r.Enabled();
         if (r.kind == RowKind::Header) {
             // AzaharFrame autosave: a divider and the group's name in the primary colour, at the
             // bottom of the row so it reads with the rows under it.
-            kit.Line(c.x0, y + 20.0f, c.x1, y + 20.0f, 1.0f, Tok::kOutlineVariant);
+            if (&r != &rows.front() || !AppRowOf(r.id)) { // AzaharVR: nothing over a first one
+                kit.Line(c.x0, y + 20.0f, c.x1, y + 20.0f, 1.0f, Tok::kOutlineVariant);
+            }
             kit.TextSized(c.x0, y + 58.0f, 14.0f, true, Tok::kPrimary, LabelFor(r.id));
-            y += kRowH;
+            y += row_h;
             continue;
         }
         if (r.id == Id::CalibrateAim) {
             // AzaharFrame kiu132: Check Aim: its label, then Reset (while this game has its own
             // map) and Start, as buttons.
-            const bool can = model.aim_calibration_ok;
+            const bool can = enabled && model.aim_calibration_ok;
             AddHit(row, {r.id, kLabelIndex}, list);
             if (row.y1 > list.y0 && row.y0 < list.y1) {
-                anchors.push_back({r.id, c.x0, std::max(row.y0, list.y0) + 6.0f, Lock::None});
+                anchors.push_back({r.id, c.x0, std::max(row.y0, list.y0) + 6.0f, r.lock});
             }
+            kit.Row(row, 16.0f, RowState(view, {r.id, Id::CalibrateAimReset}, kAnyIndex, can), false);
             kit.TextMid(c.x0, cy, Type::Body, Tok::kOnSurface, LabelFor(r.id), 0,
                         can ? 1.0f : kDisabledContent);
             const std::string start = "Start";
@@ -4871,12 +6025,30 @@ float TabMenu::DrawRowItems(Kit& kit, const MenuModel& model, const MenuView& vi
                     AddHit({rb.x0, cy - 24.0f, rb.x1, cy + 24.0f}, {Id::CalibrateAimReset}, list);
                 }
             }
-            y += kRowH;
+            y += row_h;
+            continue;
+        }
+        if (const AppRow* own = AppRowOf(r.id); own && r.kind == RowKind::Button) {
+            const std::string& text = own->options[r.on && own->options.size() > 1 ? 1 : 0];
+            const bool can = enabled && !r.on;
+            AddHit(row, {r.id, kLabelIndex}, list);
+            if (row.y1 > list.y0 && row.y0 < list.y1) {
+                anchors.push_back({r.id, c.x0, std::max(row.y0, list.y0) + 6.0f, Lock::None});
+            }
+            kit.Row(row, 16.0f, RowState(view, {r.id}, kAnyIndex, can), false);
+            kit.TextMid(c.x0, cy, Type::Body, Tok::kOnSurface, LabelFor(r.id));
+            const Rect b{c.x1 - kit.TextWidth(Type::Label, text) - 48.0f, cy - 20.0f, c.x1, cy + 20.0f};
+            kit.Button(b, ButtonStyle::Tonal, 0, text, StateOf(view, {r.id}, can));
+            if (can) {
+                AddHit({b.x0, cy - 24.0f, b.x1, cy + 24.0f}, {r.id}, list);
+            }
+            y += row_h;
             continue;
         }
         if (r.kind == RowKind::Button) {
             // AzaharFrame menuux: a full-width tonal button (Fill View), no label.
-            const Rect b{c.x0, cy - 28.0f, c.x1, cy + 28.0f};
+            const float half = kOneColumn ? kControlH * 0.5f + 4.0f : 28.0f;
+            const Rect b{Wide(c).x0, cy - half, Wide(c).x1, cy + half};
             if (r.id == Id::DsMicBlow && row.y1 > list.y0 && row.y0 < list.y1) {
                 anchors.push_back({r.id, c.x0, std::max(row.y0, list.y0) + 6.0f, r.lock, -1, b.Cx()});
             }
@@ -4892,7 +6064,7 @@ float TabMenu::DrawRowItems(Kit& kit, const MenuModel& model, const MenuView& vi
             if (enabled) {
                 AddHit(b, whole, list);
             }
-            y += kRowH;
+            y += row_h;
             continue;
         }
         const float own_x0 = c.x0 + LabelRoom(kit, model, r.id, view.tab) + kLabelGap; // useglobal
@@ -4904,9 +6076,11 @@ float TabMenu::DrawRowItems(Kit& kit, const MenuModel& model, const MenuView& vi
                                                          : std::string()});
         }
         if (row_hit && enabled) {
-            kit.StateLayer(row, 16.0f, Tok::kOnSurface, StateOf(view, whole));
+            kit.Row(row, 16.0f, StateOf(view, whole), true);
             AddHit(row, whole, list);
         } else {
+            const Id also = r.kind == RowKind::Offset ? Id::ImmersiveOffsetReset : r.id;
+            kit.Row(row, 16.0f, RowState(view, {r.id, also}, kAnyIndex, enabled), false);
             // The row itself (its label, and a disabled control): only the tooltip.
             AddHit(row, {r.id, kLabelIndex}, list);
         }
@@ -4928,18 +6102,21 @@ float TabMenu::DrawRowItems(Kit& kit, const MenuModel& model, const MenuView& vi
                           r.note_warn ? Tok::kError : Tok::kOnSurfaceVariant, r.note, 0,
                           enabled ? 1.0f : kDisabledContent);
         }
-        const Rect ctl{control_x0, cy - kControlH * 0.5f, c.x1, cy + kControlH * 0.5f};
+        const Rect ctl{kOneColumn ? std::max(control_x0, own_x0) : control_x0,
+                       cy - kControlH * 0.5f, c.x1, cy + kControlH * 0.5f};
         switch (r.kind) {
         case RowKind::Switch:
             kit.Switch(ctl, r.on, StateOf(view, whole, enabled));
             if (!r.value.empty()) { // AzaharFrame projdef: a note left of the switch
-                kit.TextMid(ctl.x1 - 52.0f - 16.0f, cy, Type::Tooltip, Tok::kOnSurfaceVariant,
-                            r.value, 2, enabled ? 1.0f : kDisabledContent);
+                kit.TextMid((kOneColumn ? ctl.x0 : ctl.x1 - kSwitchW) - 16.0f, cy, Type::Tooltip,
+                            Tok::kOnSurfaceVariant, r.value, 2, enabled ? 1.0f : kDisabledContent);
             }
             break;
         case RowKind::Segmented: {
             const std::vector<std::string> own_opts =
                 r.id == Id::RefreshRate       ? RefreshRateOptions(model.refresh_rates)
+                : r.id == Id::BottomScreenReticle
+                    ? BottomScreenReticleOptions(model.gaze_available)
                 : r.id == Id::SecondScreen    ? SecondScreenOptions(model.core)
                 : r.id == Id::TextureFilter   ? TextureFilterOptions(model.core)
                 : r.id == Id::ColorCorrection ? ColorCorrectionOptions(model.core)
@@ -4947,12 +6124,30 @@ float TabMenu::DrawRowItems(Kit& kit, const MenuModel& model, const MenuView& vi
                     ? BackgroundOptions(model.passthrough_ok)
                     : std::vector<std::string>();
             const auto& opts = r.id == Id::SecondScreen || r.id == Id::Background ||
-                                       r.id == Id::RefreshRate || r.id == Id::TextureFilter ||
+                                       r.id == Id::RefreshRate ||
+                                       r.id == Id::BottomScreenReticle ||
+                                       r.id == Id::TextureFilter ||
                                        r.id == Id::ColorCorrection
                                    ? own_opts
                                : r.id == Id::DepthOn ? DepthOnOptions(model.depth_by_slot)
                                                      : OptionsFor(r.id);
-            const float w = kit.SegmentedWidth(opts, ctl.x1 - own_x0);
+            if (!ChoicesFit(kit, opts, ctl.x1 - own_x0)) {
+                const Target open{r.id, kOpenMenuIndex};
+                const std::size_t sel =
+                    std::min(static_cast<std::size_t>(std::max(r.selected, 0)), opts.size() - 1);
+                kit.MenuButton(ctl, opts[sel], view.open_menu == r.id,
+                               StateOf(view, open, enabled));
+                if (enabled) {
+                    AddHit(ctl, open, list);
+                }
+                if (view.open_menu == r.id) {
+                    open_anchor = ctl;
+                    open_selected = r.selected;
+                    open_choices = opts;
+                }
+                break;
+            }
+            const float w = ChoicesWidth(kit.SegmentedWidth(opts, ctl.x1 - own_x0), ctl.x1, ctl.x0);
             const Rect seg{ctl.x1 - w, ctl.y0, ctl.x1, ctl.y1};
             const int hover = view.hover.id == r.id ? view.hover.index : -1;
             const int pressed = view.pressed.id == r.id ? view.pressed.index : -1;
@@ -4970,14 +6165,16 @@ float TabMenu::DrawRowItems(Kit& kit, const MenuModel& model, const MenuView& vi
                                            (e[static_cast<std::size_t>(i)] +
                                             e[static_cast<std::size_t>(i + 1)]) *
                                                0.5f,
-                                           ExplainOption(r.id, i)});
+                                           r.id == Id::Background
+                                               ? BackgroundOptionTip(model.passthrough_ok, i)
+                                               : ExplainOption(r.id, i)});
                     }
                 }
             }
             break;
         }
         case RowKind::Slider: {
-            const Rect sl{std::max(ctl.x0, ctl.x1 - 420.0f), row.y0, ctl.x1, row.y1};
+            const Rect sl{std::max(ctl.x0, ctl.x1 - kControlW), row.y0, ctl.x1, row.y1};
             float t = r.t;
             std::string value = r.value;
             if (view.dragging == r.id) {
@@ -4989,16 +6186,31 @@ float TabMenu::DrawRowItems(Kit& kit, const MenuModel& model, const MenuView& vi
                 value = SliderText(r.id, v);
             }
             const Target held{r.id};
+            // AzaharVR: held, Reticle Size's knob is the game's own reticle, drawn over the rows
+            const bool own_knob =
+                r.id == Id::KiuReticleSize && view.dragging == r.id && model.reticle;
+            kit.HideKnob(own_knob);
             kit.Slider(sl, t, value,
                        view.dragging == r.id ? State::Pressed : StateOf(view, held, enabled),
                        r.stops);
-            layout.sliders.push_back({r.id, sl.x0, sl.x1 - 80.0f});
+            const SliderEnds ends = kit.SliderTrack(sl);
+            layout.sliders.push_back({r.id, ends.x0, ends.x1, ends.inset, t});
+            kit.HideKnob(false);
+            if (own_knob) {
+                const SliderRange range = SliderFor(r.id);
+                const float x0 = ends.x0 + ends.inset, x1 = ends.x1 - ends.inset;
+                const float size =
+                    kReticleKnobR * (range.min + t * (range.max - range.min)) / 100.0f;
+                // It reaches the number at the largest sizes: it stops before it.
+                const float stop = sl.x1 - kit.TextWidth(Type::Value, value) - 8.0f - size;
+                reticle_at = {std::min(x0 + (x1 - x0) * t, stop), cy, size};
+            }
             if (enabled) {
                 AddHit(sl, whole, list);
             }
-            if (r.id == Id::AutosaveEvery) {
+            if (r.id == Id::AutosaveEvery && !kOneColumn) { // a bar has no room for them
                 // AzaharFrame autosave: the stops' minutes under the track (they are uneven).
-                const float x0 = sl.x0 + 2.0f, x1 = sl.x1 - 80.0f - 2.0f;
+                const float x0 = ends.x0 + ends.inset, x1 = ends.x1 - ends.inset;
                 for (std::size_t i = 0; i < kAutosaveEvery.size(); i++) {
                     const float sx = x0 + (x1 - x0) * static_cast<float>(i) / 4.0f;
                     kit.TextSized(sx, cy + 31.0f, 12.0f, false, Tok::kOnSurfaceVariant,
@@ -5012,10 +6224,13 @@ float TabMenu::DrawRowItems(Kit& kit, const MenuModel& model, const MenuView& vi
             const std::vector<std::string> own_opts =
                 r.id == Id::InternalResolution ? ResolutionOptions(model.core)
                 : r.id == Id::Shader           ? ShaderOptions(model.core)
+                : r.id == Id::ScreenShape      ? ShapeOptions()
                                                : std::vector<std::string>();
             const auto& opts =
-                (r.id == Id::InternalResolution || r.id == Id::Shader) ? own_opts : OptionsFor(r.id);
-            const Rect mb{std::max(ctl.x0, ctl.x1 - 420.0f), ctl.y0, ctl.x1, ctl.y1};
+                (r.id == Id::InternalResolution || r.id == Id::Shader || r.id == Id::ScreenShape)
+                    ? own_opts
+                    : OptionsFor(r.id);
+            const Rect mb{std::max(ctl.x0, ctl.x1 - kControlW), ctl.y0, ctl.x1, ctl.y1};
             const std::size_t sel =
                 std::min(static_cast<std::size_t>(std::max(r.selected, 0)), opts.size() - 1);
             kit.MenuButton(mb, r.value.empty() ? opts[sel] : r.value, view.open_menu == r.id,
@@ -5040,7 +6255,9 @@ float TabMenu::DrawRowItems(Kit& kit, const MenuModel& model, const MenuView& vi
             const Rect rb{ctl.x1 - rw, ctl.y0, ctl.x1, ctl.y1};
             const bool can = enabled && r.on;
             const State rs = StateOf(view, reset, can);
-            kit.Stroke(rb, rb.H() * 0.5f, 1.0f, Tok::kOutline, can ? 1.0f : kDisabledContainer);
+            if (!CurrentLook().parts.button) {
+                kit.Stroke(rb, rb.H() * 0.5f, 1.0f, Tok::kOutline, can ? 1.0f : kDisabledContainer);
+            }
             kit.Button(rb, ButtonStyle::Text, 0, reset_label, rs);
             if (can) {
                 AddHit(rb, reset, list);
@@ -5058,7 +6275,12 @@ float TabMenu::DrawRowItems(Kit& kit, const MenuModel& model, const MenuView& vi
             }
             // AzaharFrame kiuaim: the Angel's Aim page is in the menu, as its rows' chevrons say
             kit.Icon(c.x1 - 12.0f, cy, 24.0f,
-                     (r.id == Id::AngelsAimLink || r.id == Id::BrowseShader) ? Sym::kChevronRight
+                     (r.id == Id::AngelsAimLink || r.id == Id::BrowseShader ||
+                      r.id == Id::ImportLosslessDll || r.id == Id::CoversRomM ||
+                      r.id == Id::CoversGridKey ||
+                      (r.id == Id::AboutApp && CurrentAppMenu().about_page) ||
+                      PageOf(r.id) != Page::Tabs)
+                         ? Sym::kChevronRight
                                                                              : Sym::kOpenInNew,
                      false, Tok::kOnSurfaceVariant);
             break;
@@ -5066,7 +6288,12 @@ float TabMenu::DrawRowItems(Kit& kit, const MenuModel& model, const MenuView& vi
         case RowKind::Header:
             break;
         }
-        y += kRowH;
+        y += row_h;
+    }
+    if (reticle_at.size > 0.0f) {
+        kit.Image(model.reticle->rgba.data(), model.reticle->w, model.reticle->h,
+                  {reticle_at.x - reticle_at.size, reticle_at.y - reticle_at.size,
+                   reticle_at.x + reticle_at.size, reticle_at.y + reticle_at.size});
     }
     return y;
 }
@@ -5078,14 +6305,16 @@ void TabMenu::DrawOpenMenu(Kit& kit, const MenuModel& model, const MenuView& vie
     if (view.open_menu != Id::None && open_anchor.W() > 0.0f) {
         const bool resolution = view.open_menu == Id::InternalResolution;
         const bool shader_menu = view.open_menu == Id::Shader;
-        const std::vector<std::string> own_opts =
-            resolution ? ResolutionOptions(model.core)
-            : shader_menu ? ShaderOptions(model.core)
-                          : std::vector<std::string>();
-        const std::vector<std::string>& opts =
-            (resolution || shader_menu) ? own_opts : OptionsFor(view.open_menu);
-        const float item = Kit::MenuItemHeight();
-        const float h = item * static_cast<float>(opts.size()) + 16.0f;
+        const bool shapes = view.open_menu == Id::ScreenShape;
+        const std::vector<std::string> own_opts = resolution    ? ResolutionOptions(model.core)
+                                                  : shader_menu ? ShaderOptions(model.core)
+                                                  : shapes      ? ShapeOptions()
+                                                                : std::vector<std::string>();
+        const std::vector<std::string>& opts = !open_choices.empty() ? open_choices
+                                               : (resolution || shader_menu || shapes)
+                                                   ? own_opts
+                                                   : OptionsFor(view.open_menu);
+        const float h = Kit::MenuHeight(opts.size());
         float y0 = open_anchor.y1 + 4.0f;
         if (y0 + h > pane.y1) {
             y0 = std::max(pane.y0, open_anchor.y0 - 4.0f - h);
@@ -5098,10 +6327,14 @@ void TabMenu::DrawOpenMenu(Kit& kit, const MenuModel& model, const MenuView& vie
                                       : -1); // AzaharFrame kiurec
         const Rect everything{0, 0, kPanelW, kPanelH};
         AddHit(box, {Id::None, kMenuAreaIndex}, everything); // the menu's own area eats clicks
+        layout.chosen = {view.open_menu, open_selected};
         for (int i = 0; i < static_cast<int>(opts.size()); i++) {
-            AddHit({box.x0, box.y0 + 8.0f + item * static_cast<float>(i), box.x1,
-                    box.y0 + 8.0f + item * static_cast<float>(i + 1)},
-                   {view.open_menu, i}, everything);
+            const Rect at = Kit::MenuItem(box, static_cast<std::size_t>(i));
+            AddHit(at, {view.open_menu, i}, everything);
+            if (HasOptionTips(view.open_menu)) { // a choice's own tooltip, over its item
+                anchors.push_back({view.open_menu, box.x0, at.y0 + 6.0f, Lock::None, i,
+                                   (box.x0 + box.x1) * 0.5f, ExplainOption(view.open_menu, i)});
+            }
         }
     }
 }
@@ -5110,26 +6343,30 @@ void TabMenu::DrawOpenMenu(Kit& kit, const MenuModel& model, const MenuView& vie
 // and RowFor are this file's own).
 float TabMenu::DrawAimRows(Kit& kit, const MenuModel& model, const MenuView& view,
                            const std::vector<Id>& ids, const Rect& c, const Rect& list, float y,
-                           Rect& open_anchor, int& open_selected) {
+                           Rect& open_anchor, int& open_selected, float row_h) {
     std::vector<Row> rows;
     float label_w = 0.0f;
     for (const Id id : ids) {
         rows.push_back(RowFor(id, model));
-        if (rows.back().kind == RowKind::Slider || rows.back().kind == RowKind::MenuButton) {
+        if (rows.back().kind == RowKind::Slider || rows.back().kind == RowKind::MenuButton ||
+            kOneColumn) {
             label_w = std::max(label_w, LabelRoom(kit, model, id, view.tab));
         }
     }
-    return DrawRowItems(kit, model, view, rows, c, list, y, c.x0 + label_w + kLabelGap,
-                        open_anchor, open_selected);
+    return DrawRowItems(kit, model, view, rows, c, list, y, ControlsFrom(c, label_w), open_anchor,
+                        open_selected, row_h);
 }
 
 // The tooltip (owner option A: after the beam rests on a row) over the row's label.
 // AzaharFrame scroll: one scrollbar for every list (it was a thin indicator only).
 void TabMenu::DrawScrollbar(Kit& kit, const MenuView& view, const Rect& list, float right,
-                            float content_h, float max_scroll, float scroll) {
+                            float content_h, float max_scroll, float scroll, bool cut) {
     const Scrolling::Bar bar{list, right, content_h, max_scroll};
     if (!bar.Valid()) {
         return;
+    }
+    if (const auto part = CurrentLook().parts.list_ends) {
+        part(kit, list, cut && scroll > 0.5f, cut && scroll < max_scroll - 0.5f);
     }
     layout.bar = bar;
     const bool held = view.pressed.id == Id::Scrollbar;
@@ -5142,12 +6379,19 @@ void TabMenu::DrawScrollbar(Kit& kit, const MenuView& view, const Rect& list, fl
     kit.Fill(thumb, thumb.W() * 0.5f, held ? Tok::kPrimary : Tok::kOnSurfaceVariant,
              held ? 1.0f : wide ? 0.72f : 0.38f);
     const Rect everything{0.0f, 0.0f, kPanelW, kPanelH};
-    AddHit(Scrolling::HitRect(bar), {Id::Scrollbar}, everything);
+    Rect hit = Scrolling::HitRect(bar);
+    if (Dim::kOneColumn) { // the buttons in the list end later there (Wide)
+        hit.x0 = std::max(hit.x0, Wide({0.0f, 0.0f, right - kPad, 0.0f}).x1);
+    }
+    AddHit(hit, {Id::Scrollbar}, everything);
 }
 
 void TabMenu::DrawTooltip(Kit& kit, const MenuModel& model, const MenuView& view,
                           const Rect& pane) {
-    if (view.tooltip == Id::None || view.open_menu != Id::None) {
+    // An open menu covers the rows: only its own items' tooltips (HasOptionTips) show then.
+    if (view.tooltip == Id::None ||
+        (view.open_menu != Id::None &&
+         (view.tooltip != view.open_menu || view.tooltip_index < 0))) {
         return;
     }
     // AzaharFrame xfergpu: the anchor of the index the beam rests on (a segment's own tooltip)
@@ -5168,7 +6412,15 @@ void TabMenu::DrawTooltip(Kit& kit, const MenuModel& model, const MenuView& view
     if (found) {
         const Anchor& a = *found;
         const std::string text = !a.text.empty()       ? a.text
+                                 : a.lock == Lock::AppSays && AppRowOf(a.id) // AzaharVR
+                                     ? AppRowOf(a.id)->why_not()
+                                 : a.lock == Lock::AppSays && CurrentAppMenu().why_not
+                                     ? CurrentAppMenu().why_not(a.id, model)
                                  : a.lock != Lock::None ? ExplainLock(a.lock)
+                                 : a.id == Id::DownloadGameCovers // the sites it asks
+                                     ? Common::CoverText::SettingTip(
+                                           Common::CoverText::Usable(model.games.romm),
+                                           Common::CoverText::Usable(model.games.grid_key))
                                                         : ExplainFor(a.id, model.core);
         if (text.empty()) {
             return;

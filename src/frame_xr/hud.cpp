@@ -20,6 +20,7 @@
 #include "frame_xr/toast_depth.h" // AzaharFrame kiu2
 #include "frame_xr/toast_fit.h" // AzaharFrame menuux
 #include "frame_xr/ui/ui_canvas.h"
+#include "frame_xr/window_menu.h" // AzaharVR windowmenu: ToastName
 #include "frame_xr/vis/autosave_label.h" // AzaharFrame autosave
 #include "frame_xr/vis/shader_badge.h"   // AzaharFrame shaderbadge
 #include "video_core/vr_see_through.h"      // AzaharVR passthrough: the key colours
@@ -152,8 +153,9 @@ ToastFit::Box DrawRow(frame_xr::ui::Canvas& canvas, int row, const std::string& 
               canvas.px.begin() + (top_px + static_cast<int>(kToastHeight)) * canvas.w, 0u);
     const float top = static_cast<float>(top_px);
     const float w = static_cast<float>(box.box_px);
-    canvas.RoundRect(2, top + 2, w - 2, top + kToastHeight - 2, 36, ui::rgb(28, 28, 34, 0.92f));
-    const ui::Color white = ui::rgb(240, 240, 245);
+    canvas.RoundRect(2, top + 2, w - 2, top + kToastHeight - 2, 36,
+                     Menu::Rgb(Menu::CurrentLook().toasts.ground, 0.92f));
+    const ui::Color white = Menu::Rgb(Menu::CurrentLook().toasts.text);
     if (!box.two_lines) {
         DrawToastLine(canvas, ui::kFontLarge, w / 2.0f, top + 62, text, white);
     } else if (lines.size() == 1) {
@@ -231,8 +233,8 @@ void DrawHintRow(frame_xr::ui::Canvas& canvas, const std::string& text) {
               canvas.px.begin() + (top_px + static_cast<int>(kToastHeight)) * canvas.w, 0u);
     const float top = static_cast<float>(top_px);
     canvas.RoundRect(2, top + 2, kHintWidth - 2, top + kToastHeight - 2, 30,
-                     ui::rgb(28, 28, 34, 0.88f));
-    const ui::Color white = ui::rgb(240, 240, 245);
+                     Menu::Rgb(Menu::CurrentLook().toasts.ground, 0.88f));
+    const ui::Color white = Menu::Rgb(Menu::CurrentLook().toasts.text);
     const std::size_t nl = text.find('\n');
     if (nl == std::string::npos) {
         DrawHintLine(canvas, top + 58, text, white);
@@ -289,11 +291,13 @@ int DrawBadge(frame_xr::ui::Canvas& one, frame_xr::ui::TtfFont& font, const std:
     const float tw = font.Ok() ? font.Width(kTextPx, line) : 0.0f;
     const float w = std::min(static_cast<float>(kBadgePxW) - 2.0f, std::ceil(text_x + tw + kPadR));
     one.Clear(ui::rgb(0, 0, 0, 0.0f));
-    one.RoundRect(1.0f, 1.0f, w, kH - 1.0f, (kH - 2.0f) * 0.5f, color(0x1C1C22, 0.88f));
+    one.RoundRect(1.0f, 1.0f, w, kH - 1.0f, (kH - 2.0f) * 0.5f,
+                  color(Menu::CurrentLook().toasts.ground, 0.88f));
     // The ring: its track, and the arc clockwise from the top for `progress`.
     const float cx = kPadL + kRing * 0.5f, cy = kH * 0.5f, r = (kRing - kRingW) * 0.5f;
     const float sweep = std::clamp(progress, 0.0f, 1.0f) * 6.2831853f;
-    const ui::Color track = color(Tok::kSecondaryContainer), arc = color(Tok::kPrimary);
+    const ui::Color track = color(Menu::CurrentLook().toasts.track),
+                    arc = color(Menu::CurrentLook().toasts.mark);
     for (int y = static_cast<int>(cy - kRing); y <= static_cast<int>(cy + kRing); y++) {
         for (int x = static_cast<int>(cx - kRing); x <= static_cast<int>(cx + kRing); x++) {
             const float dx = static_cast<float>(x) + 0.5f - cx,
@@ -311,7 +315,8 @@ int DrawBadge(frame_xr::ui::Canvas& one, frame_xr::ui::TtfFont& font, const std:
         }
     }
     if (font.Ok()) {
-        font.Draw(one, text_x, cy + font.CapHeight(kTextPx) * 0.5f, kTextPx, color(0xF0F0F5), line);
+        font.Draw(one, text_x, cy + font.CapHeight(kTextPx) * 0.5f, kTextPx,
+                  color(Menu::CurrentLook().toasts.text), line);
     }
     return static_cast<int>(w) + 1;
 }
@@ -349,6 +354,10 @@ XrPosef ToXrPose(const Input::Posef& p) {
 }
 
 } // namespace
+
+const char* ToastName(Toast kind) { // AzaharVR windowmenu
+    return ToastText(static_cast<int>(kind));
+}
 
 void Hud::Create(Runtime& rt) {
     logged_unsupported = false;
@@ -417,7 +426,8 @@ bool Hud::PassthroughActive(const Runtime& rt) {
     if (rt.ExtensionPassthroughAvailable()) {
         return false; // handled via XR_FB_passthrough / XR_HTC_passthrough layer
     }
-    if (!rt.alpha_blend_supported || !toast_chain.HasImage()) {
+    // AzaharVR pcpt: or, with the test switch, under the opaque blend mode (the picture's alpha).
+    if (!(rt.alpha_blend_supported || rt.OpaqueAlphaPassthrough()) || !toast_chain.HasImage()) {
         if (!logged_unsupported && !rt.PassthroughSupported()) {
             logged_unsupported = true;
             LOG_WARNING(Frontend,

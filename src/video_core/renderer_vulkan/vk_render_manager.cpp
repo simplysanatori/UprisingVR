@@ -1,11 +1,15 @@
 // Copyright 2024-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the misc/licenses/gplv2.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
+#include <chrono> // AzaharFrame flushpass
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <string_view> // AzaharFrame passbarrier
 #include <utility>
+#include <limits>
+#include <boost/container/static_vector.hpp>
 #include "common/assert.h"
 #include "common/settings.h"
 #include "video_core/rasterizer_cache/pixel_format.h"
@@ -28,39 +32,81 @@ using VideoCore::PixelFormat;
 using VideoCore::SurfaceType;
 
 namespace {
-/// Records a pass's end and the barrier after it, for up to four images (empty ones skipped):
+constexpr std::size_t kPassImages = 4; ///< Framebuffer::Images
+
+/// The images (or aspects) of the ending pass, then those of the next framebuffer.
+template <typename T>
+std::array<T, 2 * kPassImages> PassPair(const std::array<T, kPassImages>& open,
+                                        const std::array<T, kPassImages>& next) {
+    std::array<T, 2 * kPassImages> both{};
+    std::copy(open.begin(), open.end(), both.begin());
+    std::copy(next.begin(), next.end(), both.begin() + kPassImages);
+    return both;
+}
+
+/// Records a pass's end and the barrier after it, for the ending pass's images and the next
+/// framebuffer's (kPassImages each: colour, depth and their multisampled ones; empty ones skipped):
 /// what the next pass on any of them, or a read of them, waits for.
-void RecordPassEnd(Scheduler& scheduler, const std::array<vk::Image, 4>& images,
-                   const std::array<vk::ImageAspectFlags, 4>& aspects, bool shadow_rendering) {
-    scheduler.Record([images, aspects, shadow_rendering](vk::CommandBuffer cmdbuf) {
+// AzaharFrame passbarrier: true (the default) puts the plain path's pass-end barrier on the next
+// framebuffer's images as well as the ending pass's; AZAHARFRAME_PASS_BARRIER=open only on the
+// ending pass's (the 12-07 behaviour). Read once, logged once.
+bool PassBarrierNextToo() {
+    static const bool next_too = [] {
+        const char* v = std::getenv("AZAHARFRAME_PASS_BARRIER");
+        const bool both = !(v && std::string_view{v} == "open");
+        LOG_INFO(Render_Vulkan, "passbarrier: a pass end waits on {}",
+                 both ? "its own images and the next pass's" : "its own images only");
+        return both;
+    }();
+    return next_too;
+}
+
+void RecordPassEnd(Scheduler& scheduler, const std::array<vk::Image, 2 * kPassImages>& images,
+                   const std::array<vk::ImageAspectFlags, 2 * kPassImages>& aspects,
+                   bool open_shadow,
+                   bool next_shadow, bool use_density_offset = false,
+                   vk::Offset2D density_offset = {}) {
+    scheduler.Record([images, aspects, open_shadow, next_shadow, use_density_offset,
+                      density_offset](vk::CommandBuffer cmdbuf) {
         u32 num_barriers = 0;
         vk::PipelineStageFlags pipeline_flags{};
-        vk::AccessFlags src_access_flags{};
-        std::array<vk::ImageMemoryBarrier, 4> barriers;
+        std::array<vk::ImageMemoryBarrier, 2 * kPassImages> barriers;
         for (u32 i = 0; i < images.size(); i++) {
             if (!images[i]) {
                 continue;
             }
+            bool duplicate = false;
+            for (u32 j = 0; j < num_barriers; j++) {
+                if (barriers[j].image == images[i] &&
+                    barriers[j].subresourceRange.aspectMask == aspects[i]) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) {
+                continue;
+            }
             const bool is_color = static_cast<bool>(aspects[i] & vk::ImageAspectFlagBits::eColor);
+            const bool is_shadow = i < kPassImages ? open_shadow : next_shadow;
             // The next pass may draw into the same image: the render passes have no dependencies of
             // their own, so without the attachment accesses here it could start from old contents
             // (Kid Icarus: Uprising's ground, in one eye, once nothing waited for the GPU between).
+            vk::AccessFlags src_access_flags{};
             vk::AccessFlags dst_access_flags =
                 vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eTransferRead;
             if (is_color) {
                 dst_access_flags |= vk::AccessFlagBits::eColorAttachmentRead |
                                     vk::AccessFlagBits::eColorAttachmentWrite;
-                pipeline_flags |= shadow_rendering
-                                      ? vk::PipelineStageFlagBits::eFragmentShader
-                                      : vk::PipelineStageFlagBits::eColorAttachmentOutput;
-                src_access_flags |= shadow_rendering ? vk::AccessFlagBits::eShaderWrite
-                                                     : vk::AccessFlagBits::eColorAttachmentWrite;
+                pipeline_flags |= is_shadow ? vk::PipelineStageFlagBits::eFragmentShader
+                                            : vk::PipelineStageFlagBits::eColorAttachmentOutput;
+                src_access_flags = is_shadow ? vk::AccessFlagBits::eShaderWrite
+                                             : vk::AccessFlagBits::eColorAttachmentWrite;
             } else {
                 dst_access_flags |= vk::AccessFlagBits::eDepthStencilAttachmentRead |
                                     vk::AccessFlagBits::eDepthStencilAttachmentWrite;
                 pipeline_flags |= vk::PipelineStageFlagBits::eEarlyFragmentTests |
                                   vk::PipelineStageFlagBits::eLateFragmentTests;
-                src_access_flags |= vk::AccessFlagBits::eDepthStencilAttachmentWrite;
+                src_access_flags = vk::AccessFlagBits::eDepthStencilAttachmentWrite;
             }
             barriers[num_barriers++] = vk::ImageMemoryBarrier{
                 .srcAccessMask = src_access_flags,
@@ -79,7 +125,16 @@ void RecordPassEnd(Scheduler& scheduler, const std::array<vk::Image, 4>& images,
                 },
             };
         }
-        cmdbuf.endRenderPass();
+        if (use_density_offset) {
+            const vk::SubpassFragmentDensityMapOffsetEndInfoQCOM offset_info{
+                .fragmentDensityOffsetCount = 1u,
+                .pFragmentDensityOffsets = &density_offset,
+            };
+            const vk::SubpassEndInfo end_info{.pNext = &offset_info};
+            cmdbuf.endRenderPass2KHR(end_info);
+        } else {
+            cmdbuf.endRenderPass();
+        }
         if (num_barriers == 0) {
             return;
         }
@@ -165,18 +220,23 @@ void RenderManager::BeginRendering(const Framebuffer* framebuffer,
         !(merge.fov && pass.render_pass && (run || pass.framebuffer == framebuffer->Handle()))) {
         RefreshShadingRate(framebuffer->RateWidth(), framebuffer->RateHeight(), draw_rect);
     }
-    const vk::ImageView density = Density(framebuffer); // AzaharVR foveation
+    std::array<u32, 4> density_rect{};
+    const vk::ImageView density = DensityFor(framebuffer, density_rect); // AzaharVR foveation
     const vk::RenderPass density_pass =
         density ? GetRenderpassDensity(framebuffer->Format(SurfaceType::Color),
                                        framebuffer->Format(SurfaceType::Depth))
                 : vk::RenderPass{};
+    const bool use_density_offset =
+        static_cast<bool>(density) && instance.IsFragmentDensityMapOffsetSupported();
     const RenderPass new_pass = {
         .framebuffer = density ? framebuffer->DensityHandle(density, density_pass)
                                : framebuffer->Handle(),
         .render_pass = density ? density_pass : framebuffer->RenderPass(),
         .render_area = render_area,
-        .clear = {},
+        .clears = {},
         .do_clear = false,
+        .density_offset = use_density_offset,
+        .density_rect = density_rect,
     };
     const auto new_images = framebuffer->Images();
     if (timing && pass.render_pass && open_images[0] && open_images[0] == new_images[0] &&
@@ -235,17 +295,22 @@ void RenderManager::BeginRendering(const RenderPass& new_pass) {
             .renderPass = info.render_pass,
             .framebuffer = info.framebuffer,
             .renderArea = info.render_area,
-            .clearValueCount = info.do_clear ? 1u : 0u,
-            .pClearValues = &info.clear,
+            .clearValueCount = info.do_clear ? 2u : 0u,
+            .pClearValues = info.clears.data(),
         };
-        cmdbuf.beginRenderPass(renderpass_begin_info, vk::SubpassContents::eInline);
+        if (info.density_offset) {
+            const vk::SubpassBeginInfo subpass_begin{.contents = vk::SubpassContents::eInline};
+            cmdbuf.beginRenderPass2KHR(renderpass_begin_info, subpass_begin);
+        } else {
+            cmdbuf.beginRenderPass(renderpass_begin_info, vk::SubpassContents::eInline);
+        }
     });
 
     pass = new_pass;
     // AzaharFrame gpumerge: the open pass's attachments (`images` is emptied when a pass ends, so
     // it holds them again only from the pass's second draw).
-    open_images = framebuffer ? framebuffer->Images() : std::array<vk::Image, 2>{};
-    open_aspects = framebuffer ? framebuffer->Aspects() : std::array<vk::ImageAspectFlags, 2>{};
+    open_images = framebuffer ? framebuffer->Images() : std::array<vk::Image, 4>{};
+    open_aspects = framebuffer ? framebuffer->Aspects() : std::array<vk::ImageAspectFlags, 4>{};
     open_shadow = framebuffer && framebuffer->shadow_rendering;
     open_key = KeyOf(new_pass, framebuffer);
 }
@@ -312,10 +377,15 @@ void RenderManager::StartRun(const RenderPass& new_pass, const Framebuffer* fram
             .renderPass = info.render_pass,
             .framebuffer = info.framebuffer,
             .renderArea = info.render_area,
-            .clearValueCount = info.do_clear ? 1u : 0u,
-            .pClearValues = &info.clear,
+            .clearValueCount = info.do_clear ? 2u : 0u,
+            .pClearValues = info.clears.data(),
         };
-        cmdbuf.beginRenderPass(renderpass_begin_info, vk::SubpassContents::eInline);
+        if (info.density_offset) {
+            const vk::SubpassBeginInfo subpass_begin{.contents = vk::SubpassContents::eInline};
+            cmdbuf.beginRenderPass2KHR(renderpass_begin_info, subpass_begin);
+        } else {
+            cmdbuf.beginRenderPass(renderpass_begin_info, vk::SubpassContents::eInline);
+        }
     });
     pass = new_pass;
     open_images = framebuffer->Images();
@@ -326,9 +396,13 @@ void RenderManager::StartRun(const RenderPass& new_pass, const Framebuffer* fram
 
 void RenderManager::EndOpen(VideoCore::GpuPasses::Why why) {
     // Its own images, and those of the framebuffer asked for next (as the plain path's barrier).
-    RecordPassEnd(scheduler, {open_images[0], open_images[1], images[0], images[1]},
-                  {open_aspects[0], open_aspects[1], aspects[0], aspects[1]}, open_shadow);
+    const vk::Offset2D fdm_offset =
+        pass.density_offset ? ComputePassDensityOffset(pass.density_rect) : vk::Offset2D{};
+    RecordPassEnd(scheduler, PassPair(open_images, images), PassPair(open_aspects, aspects),
+                  open_shadow,
+                  shadow_rendering, pass.density_offset, fdm_offset);
     pass.render_pass = VK_NULL_HANDLE;
+    pass.density_offset = false;
     open_images = {};
     open_aspects = {};
     open_shadow = false;
@@ -381,71 +455,29 @@ void RenderManager::EndRendering(VideoCore::GpuPasses::Why why) {
         return;
     }
 
-    scheduler.Record([images = images, aspects = aspects,
-                      shadow_rendering = shadow_rendering](vk::CommandBuffer cmdbuf) {
-        u32 num_barriers = 0;
-        vk::PipelineStageFlags pipeline_flags{};
-        vk::AccessFlags src_access_flags{};
-        std::array<vk::ImageMemoryBarrier, 2> barriers;
-        for (u32 i = 0; i < images.size(); i++) {
-            if (!images[i]) {
-                continue;
-            }
-            const bool is_color = static_cast<bool>(aspects[i] & vk::ImageAspectFlagBits::eColor);
-            // The next pass may draw into the same image: the render passes have no dependencies of
-            // their own, so without the attachment accesses here it could start from old contents
-            // (Kid Icarus: Uprising's ground, in one eye, once nothing waited for the GPU between).
-            vk::AccessFlags dst_access_flags =
-                vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eTransferRead;
-            if (is_color) {
-                dst_access_flags |= vk::AccessFlagBits::eColorAttachmentRead |
-                                    vk::AccessFlagBits::eColorAttachmentWrite;
-                pipeline_flags |= shadow_rendering
-                                      ? vk::PipelineStageFlagBits::eFragmentShader
-                                      : vk::PipelineStageFlagBits::eColorAttachmentOutput;
-                src_access_flags = shadow_rendering ? vk::AccessFlagBits::eShaderWrite
-                                                    : vk::AccessFlagBits::eColorAttachmentWrite;
-            } else {
-                dst_access_flags |= vk::AccessFlagBits::eDepthStencilAttachmentRead |
-                                    vk::AccessFlagBits::eDepthStencilAttachmentWrite;
-                pipeline_flags |= vk::PipelineStageFlagBits::eEarlyFragmentTests |
-                                  vk::PipelineStageFlagBits::eLateFragmentTests;
-                src_access_flags = vk::AccessFlagBits::eDepthStencilAttachmentWrite;
-            }
-            barriers[num_barriers++] = vk::ImageMemoryBarrier{
-                .srcAccessMask = src_access_flags,
-                .dstAccessMask = dst_access_flags,
-                .oldLayout = vk::ImageLayout::eGeneral,
-                .newLayout = vk::ImageLayout::eGeneral,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = images[i],
-                .subresourceRange{
-                    .aspectMask = aspects[i],
-                    .baseMipLevel = 0,
-                    .levelCount = 1,
-                    .baseArrayLayer = 0,
-                    .layerCount = VK_REMAINING_ARRAY_LAYERS,
-                },
-            };
-        }
-        cmdbuf.endRenderPass();
-        if (num_barriers == 0) {
-            return;
-        }
-        cmdbuf.pipelineBarrier(pipeline_flags,
-                               vk::PipelineStageFlagBits::eFragmentShader |
-                                   vk::PipelineStageFlagBits::eTransfer |
-                                   vk::PipelineStageFlagBits::eColorAttachmentOutput |
-                                   vk::PipelineStageFlagBits::eEarlyFragmentTests |
-                                   vk::PipelineStageFlagBits::eLateFragmentTests,
-                               vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr,
-                               num_barriers, barriers.data());
-    });
+    const bool use_density_offset = pass.density_offset;
+    const vk::Offset2D density_offset =
+        use_density_offset ? ComputePassDensityOffset(pass.density_rect) : vk::Offset2D{};
+    // The ending pass's own attachments (`open_images`) and, as upstream and 1.6.0 did, those of
+    // the framebuffer asked for next (`images`, already the next one on a target switch): the
+    // next pass may draw into an image a pass before it drew into, and without these accesses it
+    // can start from old contents (Kid Icarus: Uprising's grass and ground blinking in one eye;
+    // 280e321ea). The 12-07 change to the ending pass's images only brought the blink back.
+    // AZAHARFRAME_PASS_BARRIER=open keeps that one for comparison. Duplicates are dropped.
+    const bool have_open = static_cast<bool>(open_images[0]) || static_cast<bool>(open_images[1]);
+    const bool next_too = PassBarrierNextToo();
+    const auto end_images =
+        have_open ? PassPair(open_images, next_too ? images : std::array<vk::Image, kPassImages>{})
+                  : PassPair(images, {});
+    const auto end_aspects = have_open ? PassPair(open_aspects, aspects) : PassPair(aspects, {});
+    RecordPassEnd(scheduler, end_images, end_aspects, have_open ? open_shadow : shadow_rendering,
+                  shadow_rendering, use_density_offset, density_offset);
 
     // Reset state.
     pass.render_pass = VK_NULL_HANDLE;
+    pass.density_offset = false;
     open_images = {}; // AzaharFrame gpumerge
+    open_aspects = {};
     open_shadow = false;
     images = {};
     aspects = {};
@@ -460,6 +492,17 @@ void RenderManager::EndRendering(VideoCore::GpuPasses::Why why) {
     if (num_draws > MinDrawsToFlush && instance.ShouldFlush()) {
         scheduler.Flush();
         num_draws = 0;
+        // AzaharFrame flushpass: how many extra submits it made, every 10 s at most.
+        static u64 flushes = 0;
+        static auto since = std::chrono::steady_clock::now();
+        ++flushes;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - since >= std::chrono::seconds(10)) {
+            LOG_INFO(Render_Vulkan, "flushpass: {} submits after a render pass in {:.1f} s",
+                     flushes, std::chrono::duration<double>(now - since).count());
+            flushes = 0;
+            since = now;
+        }
     }
     if (timed_pass) {
         ExpectWork(next); // the work outside passes after it (in the new buffer after a flush)
@@ -641,7 +684,8 @@ void RenderManager::NoteDraw(bool world, u32 viewport_width, u32 viewport_height
 }
 
 vk::RenderPass RenderManager::GetRenderpass(VideoCore::PixelFormat color,
-                                            VideoCore::PixelFormat depth, bool is_clear) {
+                                            VideoCore::PixelFormat depth, bool is_clear,
+                                            u8 sample_count) {
     std::scoped_lock lock{cache_mutex};
 
     const u32 color_index =
@@ -654,13 +698,23 @@ vk::RenderPass RenderManager::GetRenderpass(VideoCore::PixelFormat color,
     ASSERT_MSG(color_index <= NumColorFormats && depth_index <= NumDepthFormats,
                "Invalid color index {} and/or depth_index {}", color_index, depth_index);
 
-    vk::UniqueRenderPass& renderpass = cached_renderpasses[color_index][depth_index][is_clear];
+    ASSERT_MSG(sample_count && std::has_single_bit(sample_count) && sample_count <= MaxSamples,
+               "Invalid sample count {}", static_cast<u32>(sample_count));
+
+    const u32 samples_index = static_cast<u32>(std::bit_width(sample_count) - 1);
+
+    vk::UniqueRenderPass& renderpass =
+        cached_renderpasses[color_index][depth_index][samples_index][is_clear];
     if (!renderpass) {
         const vk::Format color_format = instance.GetTraits(color).native;
         const vk::Format depth_format = instance.GetTraits(depth).native;
         const vk::AttachmentLoadOp load_op =
             is_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
-        renderpass = CreateRenderPass(color_format, depth_format, load_op);
+
+        renderpass = (sample_count > 1)
+                         ? CreateRenderPassMSAA(color_format, depth_format, load_op,
+                                                static_cast<vk::SampleCountFlagBits>(sample_count))
+                         : CreateRenderPass(color_format, depth_format, load_op);
     }
 
     return *renderpass;
@@ -676,8 +730,16 @@ void CentreFor(u32 width, u32 height, float& cx, float& cy) {
         const auto v = Common::FrameTestSwitches::Value("AZAHARFRAME_XR_FOVEATION_FLIP");
         flip = v ? std::atoi(v->c_str()) & 3 : 0;
     }
-    float u, v;
-    VideoCore::Gaze::Centre(u, v);
+    float u = 0.5f, v = 0.5f;
+    if (Settings::values.vr_immersive_mode.GetValue() < 2) {
+        // Floating-screen / Wide / Synthetic True 3D: use 3D gaze-ray intersection on the top
+        // screen quad (falls back to (0.5, 0.5) when gaze is off-screen or unavailable).
+        if (VideoCore::Gaze::g_wanted.load(std::memory_order_relaxed)) {
+            VideoCore::Gaze::TopScreenPoint(u, v);
+        }
+    } else {
+        VideoCore::Gaze::Centre(u, v);
+    }
     VideoCore::Gaze::PictureToImage(u, v, width, height, flip, cx, cy);
 }
 
@@ -687,12 +749,9 @@ u32 CentreKey(float cx, float cy, u32 w, u32 h) {
     return (x << 16) | (y & 0xFFFF);
 }
 
-// Eye-tracked foveation applies only in head-locked Full modes (vr_immersive_mode >= 2);
-// Off (0) and Wide (1) use floating panels where view-space gaze does not match screen UVs.
+// Eye-tracked / fixed foveation works in both head-locked Full modes (view-space gaze) and
+// floating-screen / Wide / Synthetic True 3D modes (3D gaze-ray top-screen intersection).
 VideoCore::Foveation::Params CurrentFoveationParams() {
-    if (Settings::values.vr_immersive_mode.GetValue() < 2) {
-        return VideoCore::Foveation::Params{};
-    }
     return VideoCore::Foveation::EffectiveParams(
         Settings::values.vr_foveated_rendering.GetValue(),
         VideoCore::Gaze::g_available.load(std::memory_order_relaxed) ||
@@ -705,7 +764,11 @@ VideoCore::Foveation::Params CurrentFoveationParams() {
 } // namespace
 
 vk::RenderPass RenderManager::GetDrawRenderpass(VideoCore::PixelFormat color,
-                                                VideoCore::PixelFormat depth, bool density) {
+                                                VideoCore::PixelFormat depth, bool density,
+                                                u8 sample_count) {
+    if (sample_count > 1) { // no rate or density attachment: not foveated
+        return GetRenderpass(color, depth, false, sample_count);
+    }
     if (density) {
         return GetRenderpassDensity(color, depth);
     }
@@ -968,7 +1031,7 @@ void RenderManager::RecordRateUpload(const RateImage& r, std::vector<u8> data, b
             .subresourceRange = range,
         };
         cmdbuf.pipelineBarrier(
-            first ? vk::PipelineStageFlags{vk::PipelineStageFlagBits::eTopOfPipe}
+            first ? vk::PipelineStageFlags{vk::PipelineStageFlagBits::eTransfer}
                   : (vk::PipelineStageFlagBits::eFragmentShadingRateAttachmentKHR |
                      vk::PipelineStageFlagBits::eTransfer),
             vk::PipelineStageFlagBits::eTransfer, {}, transfer_barrier, {}, to_copy);
@@ -1064,17 +1127,37 @@ void RenderManager::RefreshShadingRate(u32 width, u32 height, Common::Rectangle<
     RecordRateUpload(found, std::move(data), false);
 }
 
-// AzaharVR foveation: the fragment density map of the standalone headsets.
+// AzaharVR foveation: the fragment density map of the standalone headsets (and zero-stall FDM
+// offset on Turnip/Adreno).
 vk::ImageView RenderManager::Density(const Framebuffer* framebuffer) const {
+    std::array<u32, 4> unused{};
+    return DensityFor(framebuffer, unused);
+}
+
+vk::ImageView RenderManager::DensityFor(const Framebuffer* framebuffer,
+                                        std::array<u32, 4>& rect_out) const {
     if (!framebuffer->density_picture) {
         return {};
     }
     for (const DensityImage& d : density_now) {
         if (d.width == framebuffer->RateWidth() && d.height == framebuffer->RateHeight()) {
+            rect_out = d.rect;
             return d.view;
         }
     }
     return {};
+}
+
+vk::Offset2D RenderManager::ComputePassDensityOffset(const std::array<u32, 4>& rect) const {
+    if (rect[2] == 0 || rect[3] == 0) {
+        return {};
+    }
+    float cx = 0.5f, cy = 0.5f;
+    CentreFor(rect[2], rect[3], cx, cy);
+    const vk::Extent2D gran = instance.DensityOffsetGranularity();
+    const VideoCore::Foveation::DensityOffset off = VideoCore::Foveation::ComputeDensityOffset(
+        cx, cy, rect[2], rect[3], gran.width, gran.height);
+    return vk::Offset2D{off.x, off.y};
 }
 
 void RenderManager::PrepareDensity(const Framebuffer* framebuffer,
@@ -1121,14 +1204,23 @@ vk::ImageView RenderManager::MakeDensity(u32 width, u32 height, const std::array
     const u32 texel = instance.DensityTexelSize();
     const u32 w = (width + texel - 1) / texel;
     const u32 h = (height + texel - 1) / texel;
-    float cx, cy;
-    CentreFor(rect[2], rect[3], cx, cy);
+    float cx = 0.5f, cy = 0.5f;
+    // With VK_QCOM_fragment_density_map_offset, bake one centered density map once and shift its
+    // foveation center in hardware via per-pass 2D offsets (zero texture re-uploads).
+    if (!instance.IsFragmentDensityMapOffsetSupported()) {
+        CentreFor(rect[2], rect[3], cx, cy);
+    }
     const std::vector<u8> rates = VideoCore::Foveation::MakeRateImage(
         params, width, height, texel, cy, cx, rect[0], rect[1], rect[2], rect[3]);
     const std::vector<u8> data = VideoCore::Foveation::DensityFromRates(rates);
 
     DensityImage made{.width = width, .height = height, .rect = rect, .params = params};
+    const vk::ImageCreateFlags fdm_flags =
+        instance.IsFragmentDensityMapOffsetSupported()
+            ? vk::ImageCreateFlags{vk::ImageCreateFlagBits::eFragmentDensityMapOffsetQCOM}
+            : vk::ImageCreateFlags{};
     const VkImageCreateInfo image_info = static_cast<VkImageCreateInfo>(vk::ImageCreateInfo{
+        .flags = fdm_flags,
         .imageType = vk::ImageType::e2D,
         .format = vk::Format::eR8G8Unorm,
         .extent = {w, h, 1},
@@ -1239,6 +1331,68 @@ vk::RenderPass RenderManager::GetRenderpassDensity(VideoCore::PixelFormat color,
     }
     const vk::Format color_format = instance.GetTraits(color).native;
     const vk::Format depth_format = instance.GetTraits(depth).native;
+    if (instance.IsFragmentDensityMapOffsetSupported()) {
+        u32 count = 0;
+        std::array<vk::AttachmentDescription2, 3> attachments;
+        vk::AttachmentReference2 color_ref{};
+        vk::AttachmentReference2 depth_ref{};
+        const bool use_color = color_format != vk::Format::eUndefined;
+        const bool use_depth = depth_format != vk::Format::eUndefined;
+        if (use_color) {
+            attachments[count] = vk::AttachmentDescription2{
+                .format = color_format,
+                .loadOp = vk::AttachmentLoadOp::eLoad,
+                .storeOp = vk::AttachmentStoreOp::eStore,
+                .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
+                .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+                .initialLayout = vk::ImageLayout::eGeneral,
+                .finalLayout = vk::ImageLayout::eGeneral,
+            };
+            color_ref = vk::AttachmentReference2{.attachment = count++,
+                                                 .layout = vk::ImageLayout::eGeneral};
+        }
+        if (use_depth) {
+            attachments[count] = vk::AttachmentDescription2{
+                .format = depth_format,
+                .loadOp = vk::AttachmentLoadOp::eLoad,
+                .storeOp = vk::AttachmentStoreOp::eStore,
+                .stencilLoadOp = vk::AttachmentLoadOp::eLoad,
+                .stencilStoreOp = vk::AttachmentStoreOp::eStore,
+                .initialLayout = vk::ImageLayout::eGeneral,
+                .finalLayout = vk::ImageLayout::eGeneral,
+            };
+            depth_ref = vk::AttachmentReference2{.attachment = count++,
+                                                 .layout = vk::ImageLayout::eGeneral};
+        }
+        attachments[count] = vk::AttachmentDescription2{
+            .format = vk::Format::eR8G8Unorm,
+            .loadOp = vk::AttachmentLoadOp::eLoad,
+            .storeOp = vk::AttachmentStoreOp::eDontCare,
+            .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
+            .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+            .initialLayout = vk::ImageLayout::eFragmentDensityMapOptimalEXT,
+            .finalLayout = vk::ImageLayout::eFragmentDensityMapOptimalEXT,
+        };
+        const vk::RenderPassFragmentDensityMapCreateInfoEXT density_info{
+            .fragmentDensityMapAttachment = {.attachment = count++,
+                                             .layout =
+                                                 vk::ImageLayout::eFragmentDensityMapOptimalEXT},
+        };
+        const vk::SubpassDescription2 subpass{
+            .pipelineBindPoint = vk::PipelineBindPoint::eGraphics,
+            .colorAttachmentCount = use_color ? 1u : 0u,
+            .pColorAttachments = &color_ref,
+            .pDepthStencilAttachment = use_depth ? &depth_ref : nullptr,
+        };
+        renderpass = instance.GetDevice().createRenderPass2KHRUnique({
+            .pNext = &density_info,
+            .attachmentCount = count,
+            .pAttachments = attachments.data(),
+            .subpassCount = 1,
+            .pSubpasses = &subpass,
+        });
+        return *renderpass;
+    }
     u32 count = 0;
     std::array<vk::AttachmentDescription, 3> attachments;
     vk::AttachmentReference color_ref{};
@@ -1301,27 +1455,27 @@ vk::RenderPass RenderManager::GetRenderpassDensity(VideoCore::PixelFormat color,
 
 vk::UniqueRenderPass RenderManager::CreateRenderPass(vk::Format color, vk::Format depth,
                                                      vk::AttachmentLoadOp load_op) const {
-    u32 attachment_count = 0;
-    std::array<vk::AttachmentDescription, 2> attachments;
 
+    boost::container::static_vector<vk::AttachmentDescription, 2> attachments{};
     bool use_color = false;
     vk::AttachmentReference color_attachment_ref{};
     bool use_depth = false;
     vk::AttachmentReference depth_attachment_ref{};
 
     if (color != vk::Format::eUndefined) {
-        attachments[attachment_count] = vk::AttachmentDescription{
+        attachments.emplace_back(vk::AttachmentDescription{
             .format = color,
+            .samples = vk::SampleCountFlagBits::e1,
             .loadOp = load_op,
             .storeOp = vk::AttachmentStoreOp::eStore,
             .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
             .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
             .initialLayout = vk::ImageLayout::eGeneral,
             .finalLayout = vk::ImageLayout::eGeneral,
-        };
+        });
 
         color_attachment_ref = vk::AttachmentReference{
-            .attachment = attachment_count++,
+            .attachment = static_cast<u32>(attachments.size() - 1),
             .layout = vk::ImageLayout::eGeneral,
         };
 
@@ -1329,18 +1483,19 @@ vk::UniqueRenderPass RenderManager::CreateRenderPass(vk::Format color, vk::Forma
     }
 
     if (depth != vk::Format::eUndefined) {
-        attachments[attachment_count] = vk::AttachmentDescription{
+        attachments.emplace_back(vk::AttachmentDescription{
             .format = depth,
+            .samples = vk::SampleCountFlagBits::e1,
             .loadOp = load_op,
             .storeOp = vk::AttachmentStoreOp::eStore,
             .stencilLoadOp = load_op,
             .stencilStoreOp = vk::AttachmentStoreOp::eStore,
             .initialLayout = vk::ImageLayout::eGeneral,
             .finalLayout = vk::ImageLayout::eGeneral,
-        };
+        });
 
         depth_attachment_ref = vk::AttachmentReference{
-            .attachment = attachment_count++,
+            .attachment = static_cast<u32>(attachments.size() - 1),
             .layout = vk::ImageLayout::eGeneral,
         };
 
@@ -1353,12 +1508,11 @@ vk::UniqueRenderPass RenderManager::CreateRenderPass(vk::Format color, vk::Forma
         .pInputAttachments = nullptr,
         .colorAttachmentCount = use_color ? 1u : 0u,
         .pColorAttachments = &color_attachment_ref,
-        .pResolveAttachments = 0,
         .pDepthStencilAttachment = use_depth ? &depth_attachment_ref : nullptr,
     };
 
     const vk::RenderPassCreateInfo renderpass_info = {
-        .attachmentCount = attachment_count,
+        .attachmentCount = static_cast<u32>(attachments.size()),
         .pAttachments = attachments.data(),
         .subpassCount = 1,
         .pSubpasses = &subpass,
@@ -1367,6 +1521,134 @@ vk::UniqueRenderPass RenderManager::CreateRenderPass(vk::Format color, vk::Forma
     };
 
     return instance.GetDevice().createRenderPassUnique(renderpass_info);
+}
+
+vk::UniqueRenderPass RenderManager::CreateRenderPassMSAA(
+    vk::Format color, vk::Format depth, vk::AttachmentLoadOp load_op,
+    vk::SampleCountFlagBits sample_count) const {
+    boost::container::static_vector<vk::AttachmentDescription2, 4> attachments{};
+
+    vk::AttachmentReference2 color_resolve_attachment = {.attachment = VK_ATTACHMENT_UNUSED};
+    vk::AttachmentReference2 depth_resolve_attachment = {.attachment = VK_ATTACHMENT_UNUSED};
+
+    bool use_color = false;
+    vk::AttachmentReference2 color_attachment_ref{};
+    bool use_depth = false;
+    vk::AttachmentReference2 depth_attachment_ref{};
+
+    if (color != vk::Format::eUndefined) {
+        attachments.emplace_back(vk::AttachmentDescription2{
+            .format = color,
+            .samples = vk::SampleCountFlagBits::e1,
+            .loadOp = load_op,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+            .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
+            .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+            .initialLayout = vk::ImageLayout::eGeneral,
+            .finalLayout = vk::ImageLayout::eGeneral,
+        });
+
+        color_attachment_ref = vk::AttachmentReference2{
+            .attachment = static_cast<u32>(attachments.size() - 1),
+            .layout = vk::ImageLayout::eGeneral,
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+        };
+
+        use_color = true;
+    }
+
+    if (depth != vk::Format::eUndefined) {
+        attachments.emplace_back(vk::AttachmentDescription2{
+            .format = depth,
+            .samples = vk::SampleCountFlagBits::e1,
+            .loadOp = load_op,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+            .stencilLoadOp = load_op,
+            .stencilStoreOp = vk::AttachmentStoreOp::eStore,
+            .initialLayout = vk::ImageLayout::eGeneral,
+            .finalLayout = vk::ImageLayout::eGeneral,
+        });
+
+        depth_attachment_ref = vk::AttachmentReference2{
+            .attachment = static_cast<u32>(attachments.size() - 1),
+            .layout = vk::ImageLayout::eGeneral,
+            .aspectMask = vk::ImageAspectFlagBits::eDepth,
+        };
+
+        use_depth = true;
+    }
+
+    // In the case of MSAA, each attachment gets an additional MSAA attachment that now becomes the
+    // main attachment and the original attachments now get resolved into
+    if (sample_count > vk::SampleCountFlagBits::e1) {
+        if (color != vk::Format::eUndefined) {
+            attachments.emplace_back(vk::AttachmentDescription2{
+                .format = color,
+                .samples = sample_count,
+                .loadOp = load_op,
+                .storeOp = vk::AttachmentStoreOp::eStore,
+                .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
+                .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+                .initialLayout = vk::ImageLayout::eGeneral,
+                .finalLayout = vk::ImageLayout::eGeneral,
+            });
+
+            color_resolve_attachment = color_attachment_ref;
+
+            color_attachment_ref = vk::AttachmentReference2{
+                .attachment = static_cast<u32>(attachments.size() - 1),
+                .layout = vk::ImageLayout::eGeneral,
+            };
+        }
+
+        if (depth != vk::Format::eUndefined) {
+            attachments.emplace_back(vk::AttachmentDescription2{
+                .format = depth,
+                .samples = sample_count,
+                .loadOp = load_op,
+                .storeOp = vk::AttachmentStoreOp::eStore,
+                .stencilLoadOp = load_op,
+                .stencilStoreOp = vk::AttachmentStoreOp::eStore,
+                .initialLayout = vk::ImageLayout::eGeneral,
+                .finalLayout = vk::ImageLayout::eGeneral,
+            });
+
+            depth_resolve_attachment = depth_attachment_ref;
+
+            depth_attachment_ref = vk::AttachmentReference2{
+                .attachment = static_cast<u32>(attachments.size() - 1),
+                .layout = vk::ImageLayout::eGeneral,
+            };
+        }
+    }
+
+    const vk::StructureChain<vk::SubpassDescription2, vk::SubpassDescriptionDepthStencilResolve>
+        subpass = {
+            vk::SubpassDescription2{
+                .pipelineBindPoint = vk::PipelineBindPoint::eGraphics,
+                .inputAttachmentCount = 0,
+                .pInputAttachments = nullptr,
+                .colorAttachmentCount = use_color ? 1u : 0u,
+                .pColorAttachments = &color_attachment_ref,
+                .pResolveAttachments = &color_resolve_attachment,
+                .pDepthStencilAttachment = use_depth ? &depth_attachment_ref : nullptr,
+            },
+            vk::SubpassDescriptionDepthStencilResolve{
+                .depthResolveMode = vk::ResolveModeFlagBits::eSampleZero,
+                .stencilResolveMode = vk::ResolveModeFlagBits::eSampleZero,
+                .pDepthStencilResolveAttachment = &depth_resolve_attachment},
+        };
+
+    const vk::RenderPassCreateInfo2 renderpass_info = {
+        .attachmentCount = static_cast<u32>(attachments.size()),
+        .pAttachments = attachments.data(),
+        .subpassCount = 1,
+        .pSubpasses = &subpass.get(),
+        .dependencyCount = 0,
+        .pDependencies = nullptr,
+    };
+
+    return instance.GetDevice().createRenderPass2KHRUnique(renderpass_info);
 }
 
 } // namespace Vulkan

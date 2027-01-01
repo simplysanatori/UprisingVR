@@ -1,9 +1,10 @@
 // Copyright 2022-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the misc/licenses/gplv2.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #pragma once
 
+#include <cstdlib>
 #include <span>
 
 #include "video_core/pica/regs_pipeline.h"
@@ -116,13 +117,38 @@ public:
         return !features.logicOp;
     }
 
+    /// AzaharVR: how a lit draw's fragments get the rotation of their normal. A vertex's quaternion
+    /// may have the other sign than its neighbour's, which is the same rotation but can't be
+    /// interpolated.
+    enum class LightRotation {
+        Exact,  ///< the signs are made alike: in the fragment shader (barycentrics) or a geometry one
+        Matrix, ///< as a matrix, where the sign cancels out: no other stage
+        Raw,    ///< left as they are (a test's comparison)
+    };
+
+    /// Turnip takes Matrix: on the Steam Frame's Adreno 750 the geometry shader makes the GPU
+    /// raise about 190,000 interrupts a second in some scenes (Kid Icarus: Uprising, Chapter 1 over
+    /// the water). They all go to core 0, which also serves the headset's sensors: SteamVR stands
+    /// still and dies. AZAHARFRAME_LIGHT_ROTATION=exact|matrix|raw overrides it.
+    LightRotation LightingRotation() const {
+        static const char* const asked = std::getenv("AZAHARFRAME_LIGHT_ROTATION");
+        if (asked && *asked) {
+            return *asked == 'm'   ? LightRotation::Matrix
+                   : *asked == 'r' ? LightRotation::Raw
+                                   : LightRotation::Exact;
+        }
+        return GetDriverID() == vk::DriverIdKHR::eMesaTurnip && !fragment_shader_barycentric
+                   ? LightRotation::Matrix
+                   : LightRotation::Exact;
+    }
+
     bool UseGeometryShaders() const {
 #ifdef __ANDROID__
         // Geometry shaders are extremely expensive on tilers to avoid them at all
         // cost even if it hurts accuracy somewhat. TODO: Make this an option
         return false;
 #else
-        return features.geometryShader;
+        return features.geometryShader && LightingRotation() == LightRotation::Exact;
 #endif
     }
 
@@ -168,6 +194,17 @@ public:
         return fragment_density_map;
     }
 
+    /// AzaharVR foveation: true when VK_QCOM_fragment_density_map_offset (or EXT) is enabled so
+    /// one centered density map shifts in hardware per render pass with zero texture re-uploads.
+    bool IsFragmentDensityMapOffsetSupported() const {
+        return fragment_density_map_offset;
+    }
+
+    /// AzaharVR foveation: required granularity (in framebuffer pixels) for FDM offsets.
+    vk::Extent2D DensityOffsetGranularity() const {
+        return density_offset_granularity;
+    }
+
     /// AzaharVR foveation: the density map's texel size (square).
     u32 DensityTexelSize() const {
         return density_texel;
@@ -198,6 +235,11 @@ public:
         return pipeline_creation_cache_control;
     }
 
+    /// AzaharVR: pipelines are put together from parts (g_shaders_apart)
+    bool IsPipelineLibraryUsed() const {
+        return pipeline_library;
+    }
+
     /// Returns true when VK_EXT_shader_stencil_export is supported
     bool IsShaderStencilExportSupported() const {
         return shader_stencil_export;
@@ -210,7 +252,12 @@ public:
 
     /// Returns true when VK_KHR_fragment_shader_barycentric is supported
     bool IsFragmentShaderBarycentricSupported() const {
-        return fragment_shader_barycentric;
+        return fragment_shader_barycentric && LightingRotation() == LightRotation::Exact;
+    }
+
+    /// Returns true when VK_KHR_shader_float16_int8 is supported
+    bool IsShaderFloat16Supported() const {
+        return shader_float16;
     }
 
     /// Returns the vendor ID of the physical device
@@ -283,6 +330,13 @@ public:
         return triangle_fan_supported;
     }
 
+    // Returns true when shaderStorageImageMultisample, sampleRateShading,
+    // VK_KHR_create_renderpass2, VK_KHR_depth_stencil_resolve
+    bool IsMultiSampleSupported() const {
+        return features.shaderStorageImageMultisample && features.sampleRateShading &&
+               create_renderpass2 && depth_stencil_resolve;
+    }
+
     /// Returns true if dynamic indices can be used inside shaders.
     bool IsImageArrayDynamicIndexSupported() const {
         return features.shaderSampledImageArrayDynamicIndexing;
@@ -304,9 +358,11 @@ public:
     }
 
     /// Returns true if commands should be flushed at the end of each major renderpass
+    /// AzaharFrame flushpass: Turnip (the Frame) too, so a 5x game frame goes to the GPU as one
+    /// submit per pass instead of about two big ones. AZAHARFRAME_FLUSH_PASSES=0/1 overrides it
+    /// on any driver.
     bool ShouldFlush() const {
-        return driver_id == vk::DriverIdKHR::eArmProprietary ||
-               driver_id == vk::DriverIdKHR::eQualcommProprietary;
+        return flush_passes;
     }
 
 protected:
@@ -341,6 +397,8 @@ protected:
     vk::PhysicalDeviceProperties properties;
     vk::PhysicalDeviceFeatures features;
     vk::DriverIdKHR driver_id;
+    bool flush_passes = false; ///< AzaharFrame flushpass: see ShouldFlush
+    void SetFlushPasses();
     DebugCallback debug_callback;
     std::string vendor_name;
     VmaAllocator allocator{};
@@ -363,14 +421,20 @@ protected:
     bool null_descriptor{};
     bool fragment_shader_interlock{};
     bool image_format_list{};
+    bool create_renderpass2{};
+    bool depth_stencil_resolve{};
     bool pipeline_creation_cache_control{};
+    bool pipeline_library{}; ///< AzaharVR
     bool fragment_shader_barycentric{};
     bool fragment_shading_rate{}; // AzaharVR foveation
     int foveation_level{};
     bool fragment_density_map{};
+    bool fragment_density_map_offset{};
+    vk::Extent2D density_offset_granularity{8u, 8u};
     u32 density_texel{32};
     u32 fsr_texel_min{};
     u32 fsr_texel_max{};
+    bool shader_float16{};
     bool shader_stencil_export{};
     bool external_memory_host{};
     u64 min_imported_host_pointer_alignment{};

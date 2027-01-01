@@ -13,6 +13,7 @@
 #include "common/frame_emu_poll.h" // AzaharFrame kiuguns
 #include "common/frame_flat.h" // AzaharFrame
 #include "common/frame_vr_depth.h" // AzaharFrame vrsize
+#include "common/frame_way.h" // AzaharVR
 #include "core/frontend/frame_desktop_pads.h" // AzaharFrame qtfit
 #include "core/3ds.h"
 #include "core/core.h"
@@ -234,12 +235,22 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
         state.debug.Assign(buttons[Debug - BUTTON_HID_BEGIN]->GetStatus());
         state.gpio14.Assign(buttons[Gpio14 - BUTTON_HID_BEGIN]->GetStatus());
 
-        const InputOverride input = GetInputOverride();
-        state.hex |= input.buttons;
+        // AzaharVR: an app's menu over the running game has it all
+        const bool menu = Common::FrameWay::g_menu_open.load(std::memory_order_relaxed);
+        const InputOverride input = menu ? InputOverride{} : GetInputOverride();
+        state.hex = menu ? 0 : state.hex | input.buttons;
+        if (const auto app = Common::FrameWay::g_hooks.buttons.load(std::memory_order_acquire)) {
+            u32 buttons = state.hex;
+            app(buttons); // AzaharVR
+            state.hex = buttons;
+        }
 
         // Get current circle pad position and update circle pad direction
         float circle_pad_x_f, circle_pad_y_f;
         std::tie(circle_pad_x_f, circle_pad_y_f) = circle_pad->GetStatus();
+        if (menu) {
+            circle_pad_x_f = circle_pad_y_f = 0.0f;
+        }
 
         // xperia64: 0x9A seems to be the calibrated limit of the circle pad
         // Verified by using Input Redirector with very large-value digital inputs
@@ -315,6 +326,10 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
         if (!pressed && controller_touch_device) {
             std::tie(x, y, pressed) = controller_touch_device->GetStatus();
         }
+        if (const auto app = Common::FrameWay::g_hooks.touch.load(std::memory_order_acquire)) {
+            app(x, y, pressed); // AzaharVR
+        }
+        pressed = pressed && !menu;
         touch_entry.x = static_cast<u16>(x * Core::kScreenBottomWidth);
         touch_entry.y = static_cast<u16>(y * Core::kScreenBottomHeight);
         if (!pressed && input.touch_pressed) {
@@ -344,7 +359,8 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
     // TODO(xperia64): How the 3D Slider is updated by the HID module needs to be RE'd
     // and possibly moved to its own Core::Timing event.
     // AzaharFrame stereo: in mode 2 at most the stereo cap (common/frame_vr_depth.h).
-    mem->pad.sliderstate_3d = Settings::frame_flat_mono ? 0.0f : // AzaharFrame: flat, one eye
+    mem->pad.sliderstate_3d = Settings::frame_flat_both_eyes ? Settings::values.factor_3d.GetValue() / 100.0f : // AzaharVR
+            Settings::frame_flat_mono ? 0.0f : // AzaharFrame: flat, one eye
             Settings::values.vr_immersive_mode.GetValue() < 3 ?
             Settings::FrameVrSlider(
                 Settings::values.factor_3d.GetValue() / 100.0f,

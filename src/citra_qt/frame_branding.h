@@ -13,6 +13,7 @@
 #include <QFileInfo>
 #include <QIcon>
 #include <QString>
+#include "common/frame_app.h"
 
 namespace FrameBranding {
 
@@ -35,6 +36,9 @@ inline QString ArtFile(const QString& name) {
 
 /// The Azahar for Frame icon, or `fallback` when art/icon.png is not found.
 inline QIcon AppIcon(const QIcon& fallback) {
+    if (const char* own = Common::FrameApp::Get().icon; *own) { // AzaharVR appnames
+        return QIcon(QString::fromUtf8(own));
+    }
     const QString path = ArtFile(QStringLiteral("icon.png"));
     return path.isEmpty() ? fallback : QIcon(path);
 }

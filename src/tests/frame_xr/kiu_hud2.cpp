@@ -13,6 +13,7 @@
 #include "video_core/kiu_hud2.h"
 #include "video_core/kiu_powers.h"
 #include "video_core/kiu_talk.h"
+#include "video_core/xr_layer_limit.h"
 
 using namespace FrameXr::Kiu;
 namespace K2 = VideoCore::KiuHud2;
@@ -32,6 +33,9 @@ struct Memory {
     }
     void Float(uint32_t addr, float f) {
         words[addr] = std::bit_cast<uint32_t>(f);
+    }
+    void WriteData(uint32_t addr, uint32_t value) {
+        words[addr] = value;
     }
 };
 constexpr uint32_t kCtx = 0x14155330, kList = 0x14200000, kVerts0 = 0x14300000,
@@ -304,6 +308,13 @@ TEST_CASE("Kid Icarus bottom HUD: the part in the bottom screen's image", "[fram
     }
     CHECK(K2::ImageHeight(picture, s, false) == picture);
     CHECK(K2::ImageHeight(4000, s, true) == 4000); // too high: none
+    // Across every 1x..8x scale, the stacked bottom swapchain stays under SteamVR's 3458 px limit.
+    for (uint32_t k = 1; k <= 8; ++k) {
+        const uint32_t p = VideoCore::KiuPowers::ImageHeight(k, true);
+        const uint32_t t = VideoCore::KiuTalk::ImageHeight(p, k, true);
+        const uint32_t h = K2::ImageHeight(t, k, true);
+        CHECK(h <= 3456u);
+    }
 }
 
 TEST_CASE("Kid Icarus bottom HUD: the pieces' places with the HUD", "[frame_xr][kiuhud2]") {
@@ -374,6 +385,92 @@ TEST_CASE("Kid Icarus bottom HUD: the pieces' places with the HUD", "[frame_xr][
     }
 }
 
+TEST_CASE("Kid Icarus bottom HUD: what is at work beside the pieces", "[frame_xr][kiuhud2]") {
+    namespace KE = VideoCore::KiuEffects;
+    for (const int size : {40, 100, 200}) {
+        VideoCore::KiuHud::Wanted wanted;
+        wanted.size = size;
+        const VideoCore::KiuHud::Place hud =
+            VideoCore::KiuHud::PlaceFor(wanted, std::tan(1.1f), std::tan(0.98f), 0.0f);
+        const float foot = hud.score_up + hud.half_up * K2::kGroupBottom;
+        const K2::ScreenRect powers{-0.1f, 0.1f, foot - 0.2f, foot + 0.05f};
+        for (const K2::ScreenRect& p : {K2::ScreenRect{}, powers}) {
+            const K2::Layout without = K2::LayoutFor(hud, p, 1.0f);
+            CHECK(without.effects.Empty());
+            CHECK(without == K2::LayoutFor(hud, p, 1.0f, K2::Boss::None, {.item = true}));
+            for (const std::size_t count : {1u, 2u, 3u, 6u}) {
+                for (int with_what = 0; with_what < 8; ++with_what) {
+                    const bool item = with_what & 1, held = with_what & 2, popup = with_what & 4;
+                    INFO("size " << size << " powers " << !p.Empty() << " count " << count
+                                 << " item " << item << " held " << held << " popup " << popup);
+                    const K2::Layout with =
+                        K2::LayoutFor(hud, p, 1.0f, K2::Boss::None,
+                                      {.count = count, .item = item, .held = held, .popup = popup});
+                    const auto on_screen = [](const K2::Layout& l, const K2::Box& b) {
+                        const float pw = l.part.right - l.part.left;
+                        const float ph = l.part.up - l.part.down;
+                        return K2::ScreenRect{l.part.left + b.x0 * pw, l.part.left + b.x1 * pw,
+                                              l.part.up - b.y1 * ph, l.part.up - b.y0 * ph};
+                    };
+                    const K2::ScreenRect at = on_screen(with, with.effects);
+                    const float px_x = hud.half_across / 200.0f, px_y = hud.half_up / 120.0f;
+                    REQUIRE(with.effects_columns != 0);
+                    const std::size_t rows = KE::RowsOf(count, with.effects_columns);
+                    // Never small, however many, and not stretched.
+                    const float k = (at.right - at.left) /
+                                    (px_x * K2::kScale * KE::Wide(with.effects_columns));
+                    CHECK(k >= K2::kEffectsLeast - 1e-3f);
+                    CHECK(k <= 1.0f + 1e-3f);
+                    CHECK((at.up - at.down) / (px_y * K2::kScale * KE::High(rows)) ==
+                          Approx(k).epsilon(0.001));
+                    CHECK(rows <= 2);
+                    if (count == 1) {
+                        CHECK(rows == 1);
+                    }
+                    // Within the HUD's sides, right under the bar with nothing else there.
+                    CHECK(at.left >= hud.bar_across - hud.half_across - 1e-5f);
+                    CHECK(at.right <=
+                          hud.score_across + hud.half_across * VideoCore::KiuHud::kScoreRight + 1e-5f);
+                    CHECK(at.up < foot);
+                    if (p.Empty() && !item && !held && !popup && count <= 3) {
+                        CHECK(at.up ==
+                              Approx(hud.bar_up + hud.half_up * K2::kGroupBottom - K2::kGap * px_y)
+                                  .margin(1e-5f));
+                    }
+                    for (std::size_t i = 0; i < K2::kPieces; ++i) {
+                        if (without.room[i].box.Empty()) {
+                            continue; // the boss's card: none here
+                        }
+                        // Every piece is where it is without it.
+                        const K2::ScreenRect a = on_screen(without, without.room[i].box);
+                        const K2::ScreenRect b = on_screen(with, with.room[i].box);
+                        CHECK(b.left == Approx(a.left).margin(1e-5f));
+                        CHECK(b.right == Approx(a.right).margin(1e-5f));
+                        CHECK(b.up == Approx(a.up).margin(1e-5f));
+                        CHECK(b.down == Approx(a.down).margin(1e-5f));
+                        const auto piece = static_cast<K2::Piece>(i);
+                        const bool there =
+                            piece == K2::Piece::Hearts || (piece == K2::Piece::Popup && popup) ||
+                            ((piece == K2::Piece::Item || piece == K2::Piece::Power) && item) ||
+                            (piece == K2::Piece::Held && held);
+                        const bool meet = at.left < b.right - 1e-5f && b.left < at.right - 1e-5f &&
+                                          at.down < b.up - 1e-5f && b.down < at.up - 1e-5f;
+                        CHECK_FALSE((there && meet));
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("Kid Icarus bottom HUD: what is at work also with the bottom screen on view",
+          "[frame_xr][kiuhud2]") {
+    CHECK(Hud2::ForEffectsAlone(nullptr, true, true));
+    CHECK_FALSE(Hud2::ForEffectsAlone(nullptr, true, false)); // Azahar VR
+    CHECK_FALSE(Hud2::ForEffectsAlone(nullptr, false, true));
+    CHECK_FALSE(Hud2::ForEffectsAlone("0", true, true));
+}
+
 TEST_CASE("Kid Icarus bottom HUD: its settings ask for the pieces", "[frame_xr][kiuhud2]") {
     using K2::Piece;
     const auto at = [](Piece p) { return static_cast<std::size_t>(p); };
@@ -391,6 +488,112 @@ TEST_CASE("Kid Icarus bottom HUD: its settings ask for the pieces", "[frame_xr][
     CHECK_FALSE(two_off[at(Piece::Hearts)]);
     CHECK(two_off[at(Piece::Held)]);
     CHECK_FALSE(two_off[at(Piece::Popup)]);
+    CHECK(two_off[at(Piece::Boss)]); // with any of them
+    CHECK_FALSE(Hud2::PiecesWanted(false, false, false)[at(Piece::Boss)]);
+}
+
+TEST_CASE("Kid Icarus bottom HUD: a boss's card", "[frame_xr][kiuhud2]") {
+    using K2::Region;
+    // The runs of the Chapter 1 boss (EUR): the art's two tiles, then an effect over all of it.
+    CHECK(K2::RegionOf(0, 0, 256, 240) == Region::Boss);
+    CHECK(K2::RegionOf(256, 0, 320, 240) == Region::Boss);
+    CHECK(K2::RegionOf(0, 0, 320, 240) == Region::None);
+    CHECK(K2::RegionOf(77, 0, 333, 256) == Region::None); // a portrait
+    CHECK(K2::RegionFor(K2::Piece::Boss) == Region::Boss);
+
+    const auto boss = static_cast<std::size_t>(K2::Piece::Boss);
+    const auto hearts = static_cast<std::size_t>(K2::Piece::Hearts);
+    Memory m = Fields(0x10800000, true, 0.0f, 0, 0.0f);
+    const uint32_t ui = kCtx + Ui::kBottom;
+    m.words[ui + Hud2::kUiBossArt] = 0;
+    m.Float(ui + Hud2::kUiBossShare, 0.8f);
+    const Hud2::Fields f = Hud2::ReadFields(m, kCtx);
+    REQUIRE(f.boss);
+    std::vector<Hud2::Run> runs(2);
+    runs[0].rect = {0, 0, 256, 240};
+    runs[0].texture = 22;
+    runs[1].rect = {256, 0, 320, 240};
+    runs[1].texture = 26;
+    Hud2::Asked asked;
+    asked.on = true;
+    Hud2::Tracker t;
+    Ui::State state = Shown();
+    state.raw_parts = 0xFFFFFFF8; // as they are shown: no health bar
+    const K2::Pieces reveal = t.Update(asked, true, state, f, runs, true);
+    CHECK(reveal.boss == K2::Boss::Shown);
+    CHECK(reveal.alpha[boss] == 0.8f);
+    CHECK(reveal.at[boss] == K2::Box{0, 0, 320, 240});
+    CHECK(reveal.alpha[hearts] == 0.0f);
+    state.raw_parts = 0xFFFFFFFB; // the fight: their name
+    const K2::Pieces fight = t.Update(asked, true, state, f, runs, true);
+    CHECK(fight.boss == K2::Boss::Fight);
+    CHECK(fight.at[boss] == K2::Box{0, 0, 320, 64});
+    asked.piece[boss] = false;
+    CHECK(t.Update(asked, true, state, f, runs, true).boss == K2::Boss::None);
+    // What is at work goes by the game, not by the pieces asked for: away in the film.
+    CHECK(Hud2::InTheFight(true, state, f));
+    state.raw_parts = 0xFFFFFFF8;
+    CHECK_FALSE(Hud2::InTheFight(true, state, f));
+    state.raw_parts = 0xFFFFFFFB;
+    CHECK_FALSE(Hud2::InTheFight(false, state, f));
+    for (bool Ui::State::*const not_with : {&Ui::State::page, &Ui::State::paused}) {
+        Ui::State other = state;
+        other.*not_with = true;
+        CHECK_FALSE(Hud2::InTheFight(true, other, f));
+    }
+    CHECK_FALSE(Hud2::InTheFight(true, {}, f));
+    CHECK_FALSE(Hud2::InTheFight(true, state, {}));
+    CHECK(t.Update(asked, true, state, f, runs, true).alpha[boss] == 0.0f);
+
+    VideoCore::KiuHud::Wanted wanted;
+    const VideoCore::KiuHud::Place hud =
+        VideoCore::KiuHud::PlaceFor(wanted, std::tan(1.1f), std::tan(0.98f), 0.0f);
+    const float px_x = hud.half_across / 200.0f, px_y = hud.half_up / 120.0f;
+    const float foot = hud.score_up + hud.half_up * K2::kGroupBottom;
+    const K2::ScreenRect powers{-0.1f, 0.1f, foot - 0.2f, foot + 0.05f};
+    for (const K2::ScreenRect& p : {K2::ScreenRect{}, powers}) {
+        const K2::Layout without = K2::LayoutFor(hud, p, 1.0f);
+        CHECK(without == K2::LayoutFor(hud, p, 1.0f, K2::Boss::None));
+        CHECK(without.room[boss].box.Empty()); // nothing for it, and nothing drawn
+        CHECK(K2::CutFor(without, K2::Piece::Boss, reveal.at[boss]).dst.Empty());
+        const float row_top = hud.score_up + hud.half_up;
+        for (const K2::Boss when : {K2::Boss::Shown, K2::Boss::Fight}) {
+            const bool shown = when == K2::Boss::Shown;
+            const K2::Layout with = K2::LayoutFor(hud, p, 1.0f, when);
+            const float pw = with.part.right - with.part.left, ph = with.part.up - with.part.down;
+            const auto up_at = [&](float y) { return with.part.up - y * ph; };
+            const K2::Cut c = K2::CutFor(with, K2::Piece::Boss, shown ? reveal.at[boss] : fight.at[boss]);
+            CHECK(c.src.Width() == Approx(320.0f)); // whole
+            CHECK(c.src.Height() == Approx(shown ? 240.0f : 64.0f));
+            CHECK(c.dst.Width() * pw == Approx((shown ? 128.0f : 160.0f) * px_x));
+            CHECK(c.dst.Height() * ph == Approx((shown ? 96.0f : 32.0f) * px_y));
+            if (shown) { // under the row, which is not on view then
+                CHECK(up_at(c.dst.y0) < foot);
+            } else { // above it
+                CHECK(up_at(c.dst.y1) > row_top);
+            }
+            // Every other piece is where it is without it.
+            for (std::size_t i = 0; i < K2::kPieces; ++i) {
+                if (i == boss) {
+                    continue;
+                }
+                const K2::Box& a = without.room[i].box;
+                const K2::Box& b = with.room[i].box;
+                CHECK(with.part.left + b.x0 * pw ==
+                      Approx(without.part.left + a.x0 * (without.part.right - without.part.left))
+                          .margin(1e-5));
+                CHECK(up_at(b.y1) ==
+                      Approx(without.part.up - a.y1 * (without.part.up - without.part.down))
+                          .margin(1e-5));
+            }
+            for (const K2::Room& r : with.room) {
+                CHECK(r.box.x0 >= -1e-5f);
+                CHECK(r.box.x1 <= 1.0f + 1e-5f);
+                CHECK(r.box.y0 >= -1e-5f);
+                CHECK(r.box.y1 <= 1.0f + 1e-5f);
+            }
+        }
+    }
 }
 
 TEST_CASE("Kid Icarus bottom HUD: drawn with the Bottom Screen Off", "[frame_xr][kiuhud2]") {
@@ -409,6 +612,177 @@ TEST_CASE("Kid Icarus bottom HUD: drawn with the Bottom Screen Off", "[frame_xr]
     CHECK(Hud2::OnFor("1", false, B::Off));
 }
 
+TEST_CASE("Kid Icarus bottom HUD: whether the bottom screen has more", "[frame_xr][kiuhud2]") {
+    Ui::State ui;
+    ui.known = ui.shown = true;
+    ui.quads = 100;
+    Hud2::Fields f;
+    f.known = true;
+    CHECK(Hud2::OnlyPieces(ui, f, true));
+    CHECK(Hud2::OnlyPieces(ui, f, false));
+    const auto with = [&](auto change) {
+        Ui::State other = ui;
+        change(other);
+        return Hud2::OnlyPieces(other, f, true);
+    };
+    CHECK_FALSE(with([](Ui::State& s) { s.known = false; }));
+    CHECK_FALSE(with([](Ui::State& s) { s.shown = false; }));
+    CHECK_FALSE(with([](Ui::State& s) { s.quads = 0; }));
+    CHECK_FALSE(with([](Ui::State& s) { s.page = true; }));
+    CHECK_FALSE(with([](Ui::State& s) { s.paused = true; }));
+    CHECK_FALSE(with([](Ui::State& s) { s.menu = Ui::kMenuHub; }));
+    CHECK_FALSE(with([](Ui::State& s) { s.raw_flags = Ui::kFlagOtherBottom; }));
+    // A line of the talk on the bottom screen: fine only where the top screen has it as well.
+    CHECK(with([](Ui::State& s) { s.talk = s.talk_below = true; }));
+    ui.talk = ui.talk_below = true;
+    CHECK_FALSE(Hud2::OnlyPieces(ui, f, false));
+    ui.talk_below = false;
+    f.flags = Ui::kBottomOther;
+    CHECK_FALSE(Hud2::OnlyPieces(ui, f, true));
+    CHECK_FALSE(Hud2::OnlyPieces(ui, {}, true));
+    // Battle Results need nothing of it.
+    CHECK_FALSE(Hud2::OnlyResults(ui, true));
+    ui.page = ui.results = true;
+    CHECK(Hud2::OnlyResults(ui, false));
+    ui.talk_below = true;
+    CHECK(Hud2::OnlyResults(ui, true));
+    CHECK_FALSE(Hud2::OnlyResults(ui, false));
+    ui.paused = true;
+    CHECK_FALSE(Hud2::OnlyResults(ui, true));
+}
+
+TEST_CASE("Kid Icarus bottom HUD: where the bottom screen is known", "[frame_xr][kiuhud2]") {
+    const auto knows = [](uint32_t stage, bool room, uint32_t top, uint32_t bottom) {
+        Ui::State ui;
+        ui.known = ui.shown = true;
+        ui.raw_flags = top;
+        Hud2::Fields f;
+        f.known = true;
+        f.flags = bottom;
+        return Hud2::KnowsBelow(stage, room, ui, f);
+    };
+    // Chapters, in the air and on land, as read in the game: the 1st, 2nd, 9th, 18th and 22nd.
+    CHECK(knows(0, false, 1, 0x10004000));
+    CHECK(knows(0x100, false, 1, 0x8000000));
+    CHECK(knows(0x101, false, 1, 0x8000000));
+    CHECK(knows(8, false, 1, 0x18004000));
+    CHECK(knows(0x111, false, 1, 0x10000000));
+    CHECK(knows(0x15, false, 1, 0x10004000));
+    CHECK(knows(0x100, false, 0x101, 0x18800000)); // Battle Results
+    // A room has no chapter's number: its arena, its match, its end.
+    CHECK(knows(Hud2::kNoStage, true, 1, 0x18002800));
+    CHECK(knows(Hud2::kNoStage, true, 1, 0x18000800));
+    CHECK(knows(Hud2::kNoStage, true, 1, 0x18900800));
+    CHECK(knows(Hud2::kNoStage, false, 0x41, 0x10000020)); // the How to Play film
+    // Reticle/Camera. The Practice Range and Try It!, with nothing else that isn't known.
+    CHECK_FALSE(knows(Hud2::kNoStage, false, 0x21, 0x18000000));
+    CHECK(knows(Hud2::kNoStage, false, 1, 0x18004004));
+    CHECK(knows(Hud2::kNoStage, false, 1, 0x18000004));
+    CHECK(knows(Hud2::kNoStage, false, 1, 0x1880000E));
+    CHECK_FALSE(knows(Hud2::kNoStage, false, 0x21, 0x18000004));
+    CHECK_FALSE(knows(Hud2::kNoStage, false, 1, 0x18000804));
+    CHECK_FALSE(knows(Hud2::kNoStage, false, 1, 0x18000024));
+    CHECK_FALSE(knows(Hud2::kNoStage, true, 1, 0x18000004));
+    // And if a chapter's number were left from before.
+    CHECK_FALSE(knows(0x100, false, 1, 0x18000004));
+    CHECK_FALSE(knows(0x100, false, 0x21, 0x18000000));
+    // An unknown page: nothing of it is known, though it looks like a chapter's battle.
+    CHECK_FALSE(knows(Hud2::kNoStage, false, 1, 0x10000000));
+    CHECK_FALSE(knows(0x19, false, 1, 0x10000000));
+    CHECK_FALSE(knows(0x200, false, 1, 0x10000000));
+    CHECK_FALSE(knows(0xFFFFFFFF, false, 1, 0x10000000));
+}
+
+TEST_CASE("Kid Icarus bottom HUD: the pause's pages that are known", "[frame_xr][kiuhud2]") {
+    // The runs that tell them, as the game drew them in the first chapter, land and air, and in a
+    // room's arena.
+    const auto here = [](std::initializer_list<Hud2::Rect> rects) {
+        std::vector<Hud2::Run> runs(1); // the backdrop
+        runs[0].rect = Hud2::kScreen;
+        for (const Hud2::Rect& rect : rects) {
+            runs.push_back({.count = 1, .rect = rect});
+        }
+        return Hud2::PauseHere(runs);
+    };
+    using Shows = Hud2::PauseShows;
+    constexpr Hud2::Rect kDim{0, 0, 320, 240}, kBack{2, 197, 49, 238};
+    CHECK(here({kDim, {0, 55, 148, 111}, {35, 124, 285, 144}, {26, 119, 294, 149}}) == Shows::Own);
+    CHECK(here({{35, 52, 285, 72}, {35, 79, 285, 99}, {35, 106, 285, 126}, {35, 133, 285, 153}}) ==
+          Shows::Own);
+    CHECK(here({kBack, {187, -20, 335, 36}, {35, 124, 285, 144}}) == Shows::Own); // the arena's
+    CHECK(here({{35, 66, 285, 86}, {35, 93, 285, 113}, {35, 120, 285, 140}}) == Shows::Own);
+
+    CHECK(here({kDim, {0, 34, 320, 172}, {35, 39, 285, 59}, {35, 66, 285, 86}, kBack}) ==
+          Shows::More);
+    CHECK(here({{35, 39, 285, 59}, {35, 66, 285, 86}}) == Shows::Other);
+    CHECK(here({{35, 39, 285, 59}, kBack, kDim}) == Shows::Other); // something over it
+    CHECK(here({kDim, {21, 36, 301, 78}, {21, 87, 301, 129}, {16, 177, 63, 218}}) == Shows::Volume);
+    CHECK(here({kDim, {31, 39, 139, 215}, {175, 39, 283, 215}, {0, 216, 28, 240}}) ==
+          Shows::Config);
+    CHECK(here({kDim, {0, 39, 109, 215}, {106, 39, 214, 215}, {0, 216, 28, 240}}) == Shows::Config);
+    CHECK(here({kDim, {14, 2, 162, 33}, {158, 2, 306, 33}, {214, 206, 321, 241}, {0, 216, 28, 240}}) ==
+          Shows::Buttons);
+    CHECK(here({kDim, {14, 2, 162, 33}, {0, 216, 28, 240}, kDim}) == Shows::Other);
+    // Reticle/Camera (land, air), and nothing.
+    CHECK(here({{42, 82, 278, 188}, {2, 0, 318, 66}, {218, 185, 320, 240}}) == Shows::Adjust);
+    CHECK(here({{42, 90, 278, 180}, {2, 0, 318, 66}, {218, 185, 320, 240}, {4, 171, 216, 211}}) ==
+          Shows::Adjust);
+    CHECK(here({{2, 0, 318, 66}, {218, 185, 320, 240}, kDim}) == Shows::Other);
+    CHECK(here({kDim, {42, 82, 278, 188}, {4, 171, 216, 211}}) == Shows::Other);
+    CHECK(here({}) == Shows::Other);
+}
+
+TEST_CASE("Kid Icarus bottom HUD: a room's bottom screens", "[frame_xr][kiuhud2]") {
+    using K2::Together;
+    Ui::State ui;
+    ui.known = ui.shown = true;
+    ui.quads = 100;
+    Hud2::Fields f;
+    f.known = true;
+    // The flags seen in the European game.
+    f.flags = 0x18002800;
+    CHECK(Hud2::RoomOf(true, ui, f) == Together::Arena);
+    CHECK(Hud2::RoomOf(false, ui, f) == Together::None);
+    f.flags = 0x18000800;
+    CHECK(Hud2::RoomOf(true, ui, f) == Together::Match);
+    CHECK(Hud2::OnlyPieces(ui, f, true, Together::Match));
+    CHECK(Hud2::OnlyPieces(ui, f, true, Together::Arena));
+    CHECK_FALSE(Hud2::OnlyPieces(ui, f, true));
+    f.flags = 0x18900800;
+    CHECK(Hud2::RoomOf(true, ui, f) == Together::Over);
+    CHECK_FALSE(Hud2::OnlyPieces(ui, f, true, Together::Over));
+    f.flags = 0; // a chapter's
+    CHECK(Hud2::RoomOf(true, ui, f) == Together::None);
+
+    const auto run = [](float x0, float y0, float x1, float y1) {
+        Hud2::Run r;
+        r.rect = {x0, y0, x1, y1};
+        return r;
+    };
+    CHECK(Hud2::OptionsButton({run(0, 0, 320, 240), run(35, 124, 285, 144)}));
+    CHECK(Hud2::OptionsButton({run(26, 119, 294, 149)}));                           // outlined
+    CHECK_FALSE(Hud2::OptionsButton({run(0, 0, 320, 240), run(23, 77, 297, 129)})); // the names
+
+    // Quads of a match: the clock, a row and its bubble on both sides, the powers and the frame.
+    using K2::Region;
+    const auto of = [](Together room, float x0, float y0, float x1, float y1) {
+        return K2::RegionInRoom(room, x0, y0, x1, y1);
+    };
+    CHECK(of(Together::Match, 85, 5, 110, 24) == Region::Clock);
+    CHECK(of(Together::Match, 133, 25, 188, 41) == Region::Clock);
+    CHECK(of(Together::Match, -1, 69, 102, 93) == Region::Team);
+    CHECK(of(Together::Match, 25, 74, 57, 113) == Region::Team);
+    CHECK(of(Together::Match, 231, 71, 299, 78) == Region::Others);
+    CHECK(of(Together::Match, 299, 72, 318, 91) == Region::Others);
+    CHECK(of(Together::Match, 0, 198, 136, 240) == Region::None);
+    CHECK(of(Together::Match, 0, 0, 320, 240) == Region::None);
+    CHECK(of(Together::Match, 0, 60, 8, 180) == Region::None);
+    CHECK(of(Together::Arena, 33, 0, 129, 29) == Region::Tabs);
+    CHECK(of(Together::Arena, 128, 0, 222, 29) == Region::Tabs);
+    CHECK(of(Together::Arena, 7, 33, 35, 47) == Region::None);
+    CHECK(of(Together::Over, 33, 0, 129, 29) == Region::None);
+}
+
 TEST_CASE("Kid Icarus bottom HUD: whose a draw of the bottom pass is", "[frame_xr][kiuhud2]") {
     using K2::Region;
     // The owner's states and census c1 (EUR): each draw's bounds.
@@ -419,6 +793,9 @@ TEST_CASE("Kid Icarus bottom HUD: whose a draw of the bottom pass is", "[frame_x
     CHECK(K2::RegionOf(5, 192, 93, 240) == Region::Corner);   // the special attack
     CHECK(K2::RegionOf(286, 206, 320, 240) == Region::Held);  // the item held's tab
     CHECK(K2::RegionOf(289, 209, 321, 241) == Region::Held);  // and its icon
+    CHECK_FALSE(K2::IsHeldIcon(0, 1));                        // the tab alone, as one is picked up
+    CHECK_FALSE(K2::IsHeldIcon(0, 2));
+    CHECK(K2::IsHeldIcon(1, 2));
     CHECK(K2::RegionOf(23, 118, 301, 191) == Region::Popup);  // the pop-up's card
     CHECK(K2::RegionOf(-94, 118, 184, 191) == Region::Popup); // sliding in
     CHECK(K2::RegionOf(175, 133, 284, 149) == Region::Popup); // its words
@@ -439,4 +816,147 @@ TEST_CASE("Kid Icarus bottom HUD: the hearts' card's colour", "[frame_xr][kiuhud
     // Census (the owner's states): the card's two quads white at 0xCC alpha, its marks opaque.
     CHECK((K2::kHeartsCard >> 24) == 0xCCu);
     CHECK((K2::kHeartsCard & 0xFFFFFFu) == 0xFFFFFFu);
+}
+
+TEST_CASE("XR images: never higher than SteamVR on the Frame takes, no strip lost",
+          "[frame_xr][kiuhud2][xrlimit]") {
+    namespace L = VideoCore::XrLayerLimit;
+    // The crash (2026-12-07): the game at 5x, every strip on, bottom 1600x3624.
+    CHECK(L::BottomHeight(5, true, true, true) == 3624u);
+    for (uint32_t s = 1; s <= 8; ++s) {
+        for (int bits = 0; bits < 8; ++bits) {
+            const bool p = bits & 1, t = bits & 2, h = bits & 4;
+            const uint32_t b = L::BottomScale(s, p, t, h);
+            CHECK(b >= 1);
+            CHECK(b <= s);
+            CHECK(L::BottomHeight(b, p, t, h) <= L::kMostHigh);
+            // The image the renderer asks for at that scale has every strip that is on.
+            const uint32_t asked = K2::ImageHeight(
+                VideoCore::KiuTalk::ImageHeight(VideoCore::KiuPowers::ImageHeight(b, p), b, t), b,
+                h);
+            CHECK(asked == L::BottomHeight(b, p, t, h));
+            // The highest such scale: one step more would be too high (or is the game's).
+            CHECK((b == s || L::BottomHeight(b + 1, p, t, h) > L::kMostHigh));
+        }
+        CHECK(L::TopHeight(L::TopScale(s, true), true) <= L::kMostHigh);
+        CHECK(L::TopScale(s, false) == s); // one eye: 1920 px at 8x
+    }
+    CHECK(L::TopScale(8, true) == 7); // both eyes at 8x: 3848 px; at 7x: 3368
+    CHECK(L::MostTopScale(true) == 7); // AzaharVR Optimize: no higher than the image takes
+    CHECK(L::MostTopScale(false) == 8);
+    CHECK(L::BottomScale(8, true, true, true) == 4);
+    CHECK(L::BottomScale(4, true, true, true) == 4);
+}
+
+TEST_CASE("Kid Icarus HUD: the How to Play film's Quit has the game's five seconds",
+          "[frame_xr][kiuhud2]") {
+    constexpr uint32_t ui = kCtx + Ui::kBottom;
+    Memory m;
+    CHECK(Hud2::FilmQuit(m, kCtx, true) == 0.0f); // not readable: nothing written
+    CHECK(m.words.empty());
+    m.words[ui] = Hud2::kFlagFilm;
+    CHECK(Hud2::OnFilm(m, kCtx));
+    m.words[ui + Hud2::kUiMoves] = 0x11 | Hud2::kMoveQuitOut;
+    m.Float(ui + Hud2::kUiQuitFade, 0.25f);
+    m.Float(ui + Hud2::kUiQuitTime, 5.0f);
+    const auto before = m.words;
+    CHECK(Hud2::FilmQuit(m, kCtx, false) == 0.25f); // on its way out, left alone
+    CHECK(m.words == before);
+    CHECK(Hud2::FilmQuit(m, kCtx, true) == 1.0f);
+    CHECK(m.words[ui + Hud2::kUiMoves] == 0x11);
+    CHECK(m.words[ui + Hud2::kUiQuitTime] == 0);
+    CHECK(Hud2::FilmQuit(m, kCtx, false) == 1.0f);
+    m.Float(ui + Hud2::kUiQuitFade, -0.1f);
+    CHECK(Hud2::FilmQuit(m, kCtx, false) == 0.0f);
+}
+
+// AzaharVR: a program's rows for the pieces' places (K2::Moves).
+TEST_CASE("Kid Icarus bottom HUD: pieces the player moved", "[frame_xr][kiuhud2]") {
+    constexpr float kDeg = 3.14159265f / 180.0f;
+    const float tan_x = std::tan(1.1f), tan_y = std::tan(0.98f);
+    const auto on_screen = [](const K2::Layout& l, const K2::Box& b) {
+        const float pw = l.part.right - l.part.left, ph = l.part.up - l.part.down;
+        return K2::ScreenRect{l.part.left + b.x0 * pw, l.part.left + b.x1 * pw,
+                              l.part.up - b.y1 * ph, l.part.up - b.y0 * ph};
+    };
+    const auto of = [&](const K2::Layout& l, K2::Piece p) {
+        return on_screen(l, l.room[static_cast<std::size_t>(p)].box);
+    };
+    const auto over = [](const K2::ScreenRect& a, const K2::ScreenRect& b) {
+        constexpr float kIn = 1e-4f;
+        return a.left < b.right - kIn && b.left < a.right - kIn && a.down < b.up - kIn &&
+               b.down < a.up - kIn;
+    };
+    const K2::EffectsAsk ask{.count = 3, .item = true, .held = true, .popup = true};
+    int crowded = 0, cases = 0;
+    for (const int size : {40, 100, 200}) {
+        VideoCore::KiuHud::Wanted wanted;
+        wanted.size = size;
+        const VideoCore::KiuHud::Place hud =
+            VideoCore::KiuHud::PlaceFor(wanted, tan_x, tan_y, 0.0f);
+        const K2::Layout usual = K2::LayoutFor(hud, {}, 1.0f, K2::Boss::None, ask);
+        K2::Moves none;
+        none.tan_x = tan_x;
+        none.tan_y = tan_y;
+        CHECK(usual == K2::LayoutFor(hud, {}, 1.0f, K2::Boss::None, ask, none));
+        for (const float across : {-40.0f, -10.0f, 0.0f, 25.0f}) {
+            for (const float up : {-40.0f, -15.0f, 0.0f, 40.0f}) {
+                if (across == 0.0f && up == 0.0f) {
+                    continue;
+                }
+                for (int which = 1; which < 8; ++which) {
+                    INFO("size " << size << " across " << across << " up " << up << " which "
+                                 << which);
+                    K2::Moves moves = none;
+                    const K2::Moves::By by{across, up};
+                    (which & 1) != 0 ? void(moves.hearts = by) : void();
+                    (which & 2) != 0 ? void(moves.held = by) : void();
+                    (which & 4) != 0 ? void(moves.effects = by) : void();
+                    const K2::Layout l = K2::LayoutFor(hud, {}, 1.0f, K2::Boss::None, ask, moves);
+                    REQUIRE(l.on);
+                    if (which == 1) { // that many degrees from its place, or at the edge
+                        const K2::ScreenRect a = of(usual, K2::Piece::Hearts),
+                                             b = of(l, K2::Piece::Hearts);
+                        const auto middle = [&](const K2::ScreenRect& r) {
+                            return std::atan(0.5f * (r.left + r.right) * tan_x) / kDeg;
+                        };
+                        CHECK(b.right - b.left == Approx(a.right - a.left).margin(1e-4f));
+                        CHECK(b.up - b.down == Approx(a.up - a.down).margin(1e-4f));
+                        if (b.left > -0.999f && b.right < 0.999f) {
+                            CHECK(middle(b) - middle(a) == Approx(across).margin(0.05f));
+                        }
+                    }
+                    std::vector<K2::ScreenRect> all{
+                        of(l, K2::Piece::Hearts), of(l, K2::Piece::Item), of(l, K2::Piece::Held),
+                        of(l, K2::Piece::Popup), on_screen(l, l.effects)};
+                    const bool moved[]{(which & 1) != 0, false, (which & 2) != 0, false,
+                                       (which & 4) != 0};
+                    const float ring = K2::kReticleTan;
+                    const K2::ScreenRect reticle{-ring / tan_x, ring / tan_x, -ring / tan_y,
+                                                 ring / tan_y};
+                    const std::vector<K2::ScreenRect> before{
+                        of(usual, K2::Piece::Hearts), of(usual, K2::Piece::Item),
+                        of(usual, K2::Piece::Held), of(usual, K2::Piece::Popup),
+                        on_screen(usual, usual.effects)};
+                    for (std::size_t i = 0; i < all.size(); ++i) {
+                        for (std::size_t j = i + 1; j < all.size(); ++j) {
+                            if (!moved[i] || !moved[j]) { // two he put there: his choice
+                                ++cases;
+                                // Rooms over each other at their places: the pictures aren't.
+                                crowded += over(all[i], all[j]) && !over(before[i], before[j]);
+                            }
+                        }
+                        if (moved[i]) {
+                            CHECK((all[i].left > -1.001f && all[i].right < 1.001f &&
+                                   all[i].down > -1.001f && all[i].up < 1.001f));
+                        } else if (!over(before[i], reticle)) {
+                            CHECK_FALSE(over(all[i], reticle));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    INFO(crowded << " of " << cases);
+    CHECK(crowded * 100 < cases);
 }

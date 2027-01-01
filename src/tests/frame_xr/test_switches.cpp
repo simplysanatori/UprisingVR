@@ -143,6 +143,19 @@ TEST_CASE("Test switches: the values of the A/B switches", "[frame_xr][test_swit
     CHECK_FALSE(TS::CStickEdgeOn(std::string("1"), false));
     CHECK(TS::ApplyFor(TS::kCStickEdgeSwitch) == TS::Apply::Live);
 
+    // AzaharVR pcpt: Passthrough by the picture's alpha under the opaque blend mode: PC only,
+    // with the switch, and only where neither alpha blending nor an extension shows the room.
+    const std::optional<std::string> on = std::string("1");
+    CHECK(TS::OpaqueAlphaPassthroughOn(true, false, false, on));
+    CHECK_FALSE(TS::OpaqueAlphaPassthroughOn(true, false, false, std::nullopt));
+    CHECK_FALSE(TS::OpaqueAlphaPassthroughOn(true, false, false, std::string("0")));
+    CHECK_FALSE(TS::OpaqueAlphaPassthroughOn(false, false, false, on)); // the Frame, standalone
+    CHECK_FALSE(TS::OpaqueAlphaPassthroughOn(true, true, false, on));   // SteamVR on the Frame
+    CHECK_FALSE(TS::OpaqueAlphaPassthroughOn(true, false, true, on));   // a working extension
+    CHECK(TS::ApplyFor(TS::kPassthroughAlphaSwitch) == TS::Apply::Live);
+    // AzaharVR: DS frames left out unseen (frame_cores/nds_skip_unseen.h), read every frame
+    CHECK(TS::ApplyFor("AZAHARFRAME_DS_SKIP_UNSEEN") == TS::Apply::Live);
+
     // AzaharFrame heldquad: HOLD is warp unless it says rigid.
     CHECK(TS::HoldWarpFrom(std::nullopt));
     CHECK(TS::HoldWarpFrom(std::string("warp")));
@@ -190,6 +203,12 @@ TEST_CASE("Test switches: what applies live, the log and the toast", "[frame_xr]
     CHECK(TS::ToastText({tag, gone}) == "Test Switches: AZAHARFRAME_IMMERSIVE_TAG_OFFSET=+1 · "
                                         "AZAHARFRAME_XR_SINGLE_FLASH Cleared");
     CHECK(TS::ToastText({tag, gone, dist}) == "Test Switches: 3 Changed");
+    // AzaharVR: the way to play and 3D change on view: no toast, nor counted in one.
+    const FTS::Change way{"AZAHARFRAME_UPRISING_WAY", "screen", false, false};
+    const FTS::Change play{"AZAHARFRAME_UPRISING_PLAY", "", true, false};
+    CHECK(TS::LogLine(way) == "test switch AZAHARFRAME_UPRISING_WAY=screen (live)");
+    CHECK(TS::ToastText({way, play}).empty());
+    CHECK(TS::ToastText({way, tag}) == "Test Switch: AZAHARFRAME_IMMERSIVE_TAG_OFFSET=+1");
 }
 
 TEST_CASE("Test switches: the file read again while running", "[frame_xr][test_switches]") {

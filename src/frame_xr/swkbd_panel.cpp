@@ -20,6 +20,7 @@
 #include "frame_xr/menu/md3.h"
 #include "frame_xr/menu/swkbd_view.h"
 #include "frame_xr/vis/async_overlay.h"
+#include "frame_xr/window_menu.h"
 
 namespace FrameXr {
 
@@ -111,10 +112,53 @@ std::function<void(const SwkbdOutcome&)> TakeDone(uint64_t seq) {
     return std::move(r.done);
 }
 
+std::optional<Swkbd::Result> Type(Swkbd::Model& model, const std::deque<KeyEvent>& keys) {
+    std::optional<Swkbd::Result> result;
+    for (const KeyEvent& k : keys) {
+        if (k.is_text) {
+            model.InsertText(k.text);
+            continue;
+        }
+        switch (k.key) {
+        case GameKeyboardKey::Backspace:
+            model.Backspace();
+            break;
+        case GameKeyboardKey::Delete:
+            model.DeleteForward();
+            break;
+        case GameKeyboardKey::Left:
+            model.MoveCaret(-1);
+            break;
+        case GameKeyboardKey::Right:
+            model.MoveCaret(1);
+            break;
+        case GameKeyboardKey::Home:
+            model.CaretHome();
+            break;
+        case GameKeyboardKey::End:
+            model.CaretEnd();
+            break;
+        case GameKeyboardKey::Enter:
+            result = model.Enter();
+            break;
+        case GameKeyboardKey::NewLine: // AzaharFrame input2
+            model.NewLine();
+            break;
+        case GameKeyboardKey::Escape:
+            result = model.Escape();
+            break;
+        }
+        if (result) {
+            break;
+        }
+    }
+    return result;
+}
+
 } // namespace
 
 bool OpenGameKeyboard(Swkbd::Spec spec, std::function<void(const SwkbdOutcome&)> done) {
-    if (!VrShowing()) {
+    if (!GameKeyboardShows()) {
         return false;
     }
     const uint8_t cancel_id = Swkbd::Model(spec).CancelId();
@@ -138,7 +182,16 @@ bool OpenGameKeyboard(Swkbd::Spec spec, std::function<void(const SwkbdOutcome&)>
         old({});
     }
     LOG_INFO(Frontend, "xr: game keyboard: asked for");
+    // VR can end since the check above, and Azahar VR sets no keyboard for the window: then the
+    // caller takes the request back.
+    if (const auto& keyboard = GetWindowMenu().keyboard; !VrShowing() && keyboard) {
+        keyboard();
+    }
     return true;
+}
+
+bool GameKeyboardShows() {
+    return VrShowing() || (MenuInWindow() && GetWindowMenu().keyboard);
 }
 
 bool GameKeyboardReadsKeyboards() {
@@ -190,6 +243,34 @@ void CancelGameKeyboard(bool fallback) {
     o.shown = !fallback;
     o.button = cancel_id;
     done(o);
+}
+
+uint64_t OpenKeyboardRequest(std::optional<Swkbd::Spec>* spec) {
+    Requests& r = Req();
+    std::scoped_lock lock{r.mutex};
+    if (!r.open) {
+        return 0;
+    }
+    if (spec) {
+        *spec = r.spec;
+    }
+    return r.seq;
+}
+
+std::optional<Swkbd::Result> TypeQueuedKeys(Swkbd::Model& model) {
+    std::deque<KeyEvent> keys;
+    {
+        Requests& r = Req();
+        std::scoped_lock lock{r.mutex};
+        keys.swap(r.keys);
+    }
+    return Type(model, keys);
+}
+
+void AnswerGameKeyboard(uint64_t request, const Swkbd::Result& result) {
+    if (auto done = TakeDone(request)) {
+        done({true, result.text, result.button});
+    }
 }
 
 bool CancelMenuKeyboard() { // AzaharFrame ui2
@@ -333,46 +414,7 @@ bool SwkbdPanel::Poll() {
         }
         g_reads_keyboards.store(keyboards.Active());
     }
-    std::optional<Swkbd::Result> result;
-    for (const KeyEvent& k : keys) {
-        if (k.is_text) {
-            model->InsertText(k.text);
-            continue;
-        }
-        switch (k.key) {
-        case GameKeyboardKey::Backspace:
-            model->Backspace();
-            break;
-        case GameKeyboardKey::Delete:
-            model->DeleteForward();
-            break;
-        case GameKeyboardKey::Left:
-            model->MoveCaret(-1);
-            break;
-        case GameKeyboardKey::Right:
-            model->MoveCaret(1);
-            break;
-        case GameKeyboardKey::Home:
-            model->CaretHome();
-            break;
-        case GameKeyboardKey::End:
-            model->CaretEnd();
-            break;
-        case GameKeyboardKey::Enter:
-            result = model->Enter();
-            break;
-        case GameKeyboardKey::NewLine: // AzaharFrame input2
-            model->NewLine();
-            break;
-        case GameKeyboardKey::Escape:
-            result = model->Escape();
-            break;
-        }
-        if (result) {
-            break;
-        }
-    }
-    if (result) {
+    if (const auto result = Type(*model, keys)) {
         Finish(*result);
         return false;
     }

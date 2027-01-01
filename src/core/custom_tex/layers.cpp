@@ -521,7 +521,11 @@ std::string StatePath(const std::string& load_dir, u64 title_id) {
 }
 
 std::optional<State> ReadSaved(const std::string& load_dir, u64 title_id) {
-    const fs::path path = StatePath(load_dir, title_id);
+    return ReadSavedAt(StatePath(load_dir, title_id));
+}
+
+std::optional<State> ReadSavedAt(const std::string& file) {
+    const fs::path path = file;
     std::error_code ec;
     if (!fs::is_regular_file(path, ec)) {
         return std::nullopt;

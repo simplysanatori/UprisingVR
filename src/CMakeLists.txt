@@ -230,6 +230,11 @@ if (ENABLE_QT AND NOT ANDROID) # Desktop CLI/launcher wrappers (Android loads ci
     add_subdirectory(citra_meta)
 endif()
 
+option(ENABLE_UPRISING_VR "Build Uprising VR, the app for Kid Icarus: Uprising only (needs ENABLE_QT and ENABLE_FRAME_XR)" OFF)
+if (ENABLE_UPRISING_VR)
+    add_subdirectory(uprising_vr)
+endif()
+
 if (ENABLE_LIBRETRO)
     add_subdirectory(citra_libretro)
 endif()

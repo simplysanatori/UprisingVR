@@ -27,6 +27,7 @@
 #include "core/frontend/emu_window.h"
 #include "core/frontend/image_interface.h"
 #include "core/memory.h"
+#include "tests/video_core/custom_tex_access.h"
 #include "video_core/custom_textures/custom_tex_manager.h"
 #include "video_core/custom_textures/material.h"
 #include "video_core/pica/regs_internal.h"
@@ -37,25 +38,6 @@
 #include "video_core/rasterizer_cache/utils.h"
 #include "video_core/renderer_base.h"
 #include "video_core/texture/texture_decode.h"
-
-namespace VideoCore {
-/// Gives the manager a material without a pack on disk (a friend of CustomTexManager)
-struct CustomTexManagerTestAccess {
-    static void Setup(CustomTexManager& manager, bool async, bool skip_mipmap) {
-        manager.textures_loaded = true;
-        manager.async_custom_loading = async;
-        manager.skip_mipmap = skip_mipmap;
-        manager.use_new_hash = true;
-    }
-    static Material& Add(CustomTexManager& manager, u64 hash) {
-        auto& material = manager.material_map[hash];
-        material = std::make_unique<Material>();
-        material->hash = hash;
-        material->per_level_files = !manager.skip_mipmap;
-        return *material;
-    }
-};
-} // namespace VideoCore
 
 namespace {
 
@@ -141,7 +123,7 @@ struct FakeSurface : SurfaceBase {
         image.generated[level] = false;
     }
     void Download(const BufferTextureCopy&, const StagingData&) {}
-    void ScaleUp(u32 new_scale) {
+    void ScaleUp(u32 new_scale, u8 = 1) {
         if (res_scale == new_scale || new_scale == 1) {
             return;
         }
@@ -169,6 +151,9 @@ struct FakeRuntime {
     std::vector<u8> staging = std::vector<u8>(1 << 20);
     u64 GetResourceTick() {
         return tick;
+    }
+    u64 GetResourceRecycleTick() {
+        return GetResourceFreeTick();
     }
     u64 GetResourceFreeTick() {
         return tick + 1;

@@ -17,12 +17,21 @@ class QtConfig {
 public:
     enum class ConfigType : u32 { GlobalConfig, PerGameConfig };
 
+    /// AzaharFrame: what a game's own file sets when it's read (always, on construction).
+    /// Everything: at its start. WhileRunning: not the settings the in-game menu writes, they
+    /// stay as they are at every moment, for the threads that act on them (per_game_keys.h).
+    enum class Reads : u32 { Everything, WhileRunning };
+
     explicit QtConfig(const std::string& config_name = "qt-config",
-                      ConfigType config_type = ConfigType::GlobalConfig);
+                      ConfigType config_type = ConfigType::GlobalConfig,
+                      Reads reads_ = Reads::Everything);
     ~QtConfig();
 
     void Reload();
     void Save();
+
+    /// For tests: called at every setting of a game's own file, once it is read or left alone.
+    static inline void (*s_at_setting)(const std::string& label) = nullptr;
 
     static const std::array<int, Settings::NativeButton::NumButtons> default_buttons;
     static std::string DefaultButtonParam(int button); ///< the keyboard's; "" for none
@@ -146,6 +155,7 @@ private:
                            const std::vector<Type>& value);
 
     ConfigType type;
+    Reads reads; // AzaharFrame
     std::unique_ptr<QSettings> qt_config;
     std::string qt_config_loc;
     bool global;

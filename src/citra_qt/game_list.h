@@ -41,6 +41,11 @@ class QTreeView;
 class QToolButton;
 class QVBoxLayout;
 
+#ifdef ENABLE_VULKAN
+/// AzaharVR: the game's saved Vulkan shaders, as the list's Delete Vulkan Shader Cache.
+void DeleteVulkanShaderCache(u64 program_id);
+#endif
+
 enum class GameListOpenTarget {
     SAVE_DATA = 0,
     EXT_DATA = 1,
@@ -178,6 +183,7 @@ private:
     GameListTreeView* tree_view = nullptr;
     QStandardItemModel* item_model = nullptr;
     GameListWorker* current_worker = nullptr;
+    u32 populate_generation = 0; ///< PopulateAsync run; a replaced worker's signals are dropped
     QFileSystemWatcher* watcher = nullptr;
     CompatibilityList compatibility_list;
 

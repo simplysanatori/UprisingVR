@@ -1,15 +1,18 @@
 #!/bin/bash
-# Puts Igor Pavlov's official 7-Zip command line (7zz, the static linux-arm64 build) into a release's
-# tools folder. The program uses it, after bsdtar, for archives bsdtar cannot read (Deflate64 zips,
+# Puts Igor Pavlov's official 7-Zip command line (7zz, the static linux-arm64 build, or linux-x64 when
+# the third argument is x86_64) into a release's tools folder. The program uses it, after bsdtar, for archives bsdtar cannot read (Deflate64 zips,
 # solid RAR4, RAR5 with a 1 GB dictionary). Pinned version and sha256; the download is cached.
-#   steam-frame/tools/fetch-7zip.sh <dest tools dir> [<dest licenses dir>]
+#   steam-frame/tools/fetch-7zip.sh <dest tools dir> [<dest licenses dir> [aarch64|x86_64]]
 # Writes <tools>/7zz (the statically linked 7zzs of the package: no libraries, nothing for
 # check-bundle.sh to resolve) and <licenses>/7zip-License.txt (default <tools>/../licenses).
 set -euo pipefail
 VERSION=26.06
-FILE=7z2606-linux-arm64.tar.xz
+case "${3:-aarch64}" in
+  aarch64) FILE=7z2606-linux-arm64.tar.xz SHA256=edcc408aacce77da5223728f2eceb5e9f6dc713b8a9df934ad21e2a7f7560627 ;;
+  x86_64) FILE=7z2606-linux-x64.tar.xz SHA256=2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e ;;
+  *) echo "fetch-7zip: no 7-Zip for $3" >&2; exit 1 ;;
+esac
 URL=https://github.com/ip7z/7zip/releases/download/$VERSION/$FILE
-SHA256=edcc408aacce77da5223728f2eceb5e9f6dc713b8a9df934ad21e2a7f7560627
 DEST=${1:?usage: fetch-7zip.sh <tools dir> [<licenses dir>]}
 LIC=${2:-$DEST/../licenses}
 CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/azaharframe/7zip

@@ -145,6 +145,30 @@ TEST_CASE("Kiu turn: the guards", "[frame_xr][kiuturn]") {
         m.Set8(kCam + kCamMode, 1);
         REQUIRE(FindCamera(m).Ok());
     }
+    SECTION("the game places the reticle: only Chapter 18's others and a vehicle turn") {
+        constexpr uint32_t kWho = 0x14300000, kThem = 0x14301000;
+        m.Set8(kAim + kAimGamePlaces, 1);
+        CHECK(FindCamera(m).guard == Guard::AimBusy);
+        CHECK(FindCamera(m, kBuildEur, true).guard == Guard::AimBusy);
+        m.Set32(kCam + kCamWho, kWho);
+        m.Set32(kCam + kCamTarget, kThem);
+        m.Set32(kThem + kTargetAim, kAim);
+        for (const uint32_t number : {1u, 799u, 800u, 801u, 802u, 803u}) {
+            INFO(number);
+            m.Set32(kWho + kWhoNumber, 0x00010000u | number);
+            CHECK(FindCamera(m).guard == Guard::AimBusy);
+            CHECK(FindCamera(m, kBuildEur, true).Ok() == (number >= 800 && number <= 802));
+        }
+        m.Set32(kWho + kWhoNumber, 1); // Pit in a vehicle
+        m.Set32(kVehicle, 0x51F50000);
+        CHECK(FindCamera(m, kBuildEur, true).Ok());
+        CHECK(FindCamera(m).guard == Guard::AimBusy);
+        m.Set32(kVehicle, 0);
+        CHECK(FindCamera(m, kBuildEur, true).guard == Guard::AimBusy);
+        m.Set32(kWho + kWhoNumber, 801);
+        m.Set32(kThem + kTargetAim, kAim + 0x100); // the one before
+        CHECK(FindCamera(m, kBuildEur, true).guard == Guard::AimBusy);
+    }
     SECTION("not playing") {
         m.Set8(kPlaying, 0);
         REQUIRE(FindCamera(m).guard == Guard::NotPlaying);

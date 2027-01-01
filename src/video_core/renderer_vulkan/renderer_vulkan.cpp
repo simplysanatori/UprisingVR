@@ -6,18 +6,21 @@
 #include <string_view> // AzaharFrame
 #include "common/assert.h"
 #include "common/frame_flat.h" // AzaharFrame
+#include "common/frame_way.h"
 #include "common/logging/log.h"
 #include "common/memory_detect.h"
 #include "common/microprofile.h"
 #include "common/settings.h"
+#include "common/xr_pacer.h" // AzaharVR timing
 #include "core/core.h"
 #include "core/frontend/emu_window.h"
 #include "video_core/gpu.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
-#include "video_core/vr_depth_shift.h" // Next-gen 3D
 #include "video_core/renderer_vulkan/vk_memory_util.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/vr_depth_shift.h" // Next-gen 3D
+#include "video_core/window_overlay.h" // AzaharVR overlay
 
 #include "video_core/host_shaders/vulkan_present_anaglyph_frag.h"
 #include "video_core/host_shaders/vulkan_present_frag.h"
@@ -117,7 +120,8 @@ RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
     : RendererBase{system, window, secondary_window}, memory{system.Memory()}, pica{pica_},
       instance{window, Settings::values.physical_device.GetValue()}, scheduler{instance},
       renderpass_cache{instance, scheduler},
-      main_present_window{window, instance, scheduler, IsLowRefreshRate()},
+      main_present_window{window, instance, scheduler, IsLowRefreshRate(),
+                          VideoCore::GetWindowOverlay()}, // AzaharVR overlay: null in Azahar VR
       vertex_buffer{instance, scheduler, vk::BufferUsageFlagBits::eVertexBuffer,
                     VERTEX_BUFFER_SIZE},
       update_queue{instance}, rasterizer{memory,
@@ -141,7 +145,8 @@ RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
 #else
     const bool xr_active = false;
 #endif
-    if (secondary_window && !xr_active) {
+    if (secondary_window && !xr_active &&
+        Settings::frame_second_window == Settings::SecondWindow::ByLayout) { // AzaharVR
         secondary_present_window_ptr = std::make_unique<PresentWindow>(
             *secondary_window, instance, scheduler, IsLowRefreshRate());
     }
@@ -151,6 +156,7 @@ RendererVulkan::~RendererVulkan() {
     vk::Device device = instance.GetDevice();
     scheduler.Finish();
     main_present_window.WaitPresent();
+    Settings::frame_second_window_drawn = false; // AzaharVR
 #ifndef HAVE_LIBRETRO
     xr_target.reset(); // AzaharFrame: releases what is in flight, then the XR images
     {
@@ -176,17 +182,19 @@ RendererVulkan::~RendererVulkan() {
         device.destroyImageView(info.texture.image_view);
         vmaDestroyImage(instance.GetAllocator(), info.texture.image, info.texture.allocation);
     }
-    for (auto& pt : post_targets) {
-        if (pt.framebuffer) {
-            device.destroyFramebuffer(pt.framebuffer);
+    for (auto* group : {&sr_targets, &post_targets}) {
+        for (auto& pt : *group) {
+            if (pt.framebuffer) {
+                device.destroyFramebuffer(pt.framebuffer);
+            }
+            if (pt.view) {
+                device.destroyImageView(pt.view);
+            }
+            if (pt.image) {
+                vmaDestroyImage(instance.GetAllocator(), pt.image, pt.alloc);
+            }
+            pt = {};
         }
-        if (pt.view) {
-            device.destroyImageView(pt.view);
-        }
-        if (pt.image) {
-            vmaDestroyImage(instance.GetAllocator(), pt.image, pt.alloc);
-        }
-        pt = {};
     }
     post_process.reset();
 
@@ -198,6 +206,9 @@ RendererVulkan::~RendererVulkan() {
 void RendererVulkan::PrepareRendertarget() {
     const auto& framebuffer_config = pica.regs.framebuffer_config;
     const auto& regs_lcd = pica.regs_lcd;
+    // AzaharVR: 3D is off: the left eye's picture for both, also of a film in 3D, which has two
+    // whatever the slider says. Nothing is made of the other (RenderToXr).
+    top_one_eye = Common::FrameWay::g_now.one_eye.load(std::memory_order_relaxed);
     for (u32 i = 0; i < 3; i++) {
         const u32 fb_id = i == 2 ? 1 : 0;
         const auto& framebuffer = framebuffer_config[fb_id];
@@ -217,7 +228,7 @@ void RendererVulkan::PrepareRendertarget() {
             ConfigureFramebufferTexture(texture, framebuffer);
         }
 
-        LoadFBToScreenInfo(framebuffer, screen_infos[i], i == 1);
+        LoadFBToScreenInfo(framebuffer, screen_infos[i], i == 1 && !top_one_eye);
     }
 
     // Next-gen 3D: Synthetic 3D. A top screen that shows one picture to both eyes shows each eye
@@ -225,7 +236,7 @@ void RendererVulkan::PrepareRendertarget() {
     const auto& top = framebuffer_config[0];
     const PAddr left = top.active_fb == 0 ? top.address_left1 : top.address_left2;
     const PAddr right = top.active_fb == 0 ? top.address_right1 : top.address_right2;
-    const bool mono = top.address_right1 == 0 || top.address_right2 == 0 ||
+    const bool mono = top_one_eye || top.address_right1 == 0 || top.address_right2 == 0 ||
                       VideoCore::DepthShift::IsMono(left, right);
     VideoCore::DepthShift::g_top_mono.store(mono, std::memory_order_relaxed);
     VideoCore::DepthShift::g_top_left1.store(top.address_left1, std::memory_order_relaxed);
@@ -246,112 +257,162 @@ void RendererVulkan::PrepareRendertarget() {
         screen_infos[1].image_view = eyes[1];
     }
 
-    // Post-processing shader pass for 3DS screens (curated 1-pass shaders or custom .slang/.slangp)
+    const auto sr_mode = static_cast<SuperResMode>(Settings::values.vr_super_resolution.GetValue());
     const auto shader_id = static_cast<PostShaderId>(Settings::values.vr_shader.GetValue());
-    if (shader_id != PostShaderId::Off) {
-        const std::string custom_path = shader_id == PostShaderId::Custom
-                                            ? Settings::values.vr_custom_shader.GetValue()
-                                            : std::string{};
+    if (sr_mode != SuperResMode::Off || shader_id != PostShaderId::Off) {
         if (!post_process) {
             post_process = std::make_unique<PostProcess>(instance, scheduler, update_queue);
         }
-        ++post_frame_count;
         const vk::Device device = instance.GetDevice();
         const u32 res_scale = std::max(1u, Settings::values.resolution_factor.GetValue());
-        const vk::ImageView orig_top_left = screen_infos[0].image_view;
-        const bool shader_secondary = Settings::values.vr_shader_secondary.GetValue();
-        for (u32 i = 0; i < 3; ++i) {
-            if (i == 2 && !shader_secondary) {
-                continue;
+        const auto ensure_target = [&](PostTarget& pt, u32 dst_w, u32 dst_h) {
+            if (pt.image && pt.width == dst_w && pt.height == dst_h) {
+                return;
             }
-            if (!screen_infos[i].image_view) {
-                continue;
-            }
-            if (i == 1 && screen_infos[1].image_view == orig_top_left && post_targets[0].view) {
-                screen_infos[1].image_view = post_targets[0].view;
-                screen_infos[1].texcoords = screen_infos[0].texcoords;
-                continue;
-            }
-            const u32 base_w = 240u;
-            const u32 base_h = i < 2 ? 400u : 320u;
-            const u32 src_w = base_w * res_scale;
-            const u32 src_h = base_h * res_scale;
-            const auto [dst_w, dst_h] =
-                PostProcessOutputSize(base_w, base_h, src_w, src_h, shader_id);
-            auto& pt = post_targets[i];
-            if (!pt.image || pt.width != dst_w || pt.height != dst_h) {
-                if (pt.image) {
-                    scheduler.Finish();
-                    if (pt.framebuffer) {
-                        device.destroyFramebuffer(pt.framebuffer);
-                    }
-                    if (pt.view) {
-                        device.destroyImageView(pt.view);
-                    }
-                    vmaDestroyImage(instance.GetAllocator(), pt.image, pt.alloc);
-                    pt = {};
+            if (pt.image) {
+                scheduler.Finish();
+                if (pt.framebuffer) {
+                    device.destroyFramebuffer(pt.framebuffer);
                 }
-                const vk::ImageCreateInfo ci{
-                    .imageType = vk::ImageType::e2D,
+                if (pt.view) {
+                    device.destroyImageView(pt.view);
+                }
+                vmaDestroyImage(instance.GetAllocator(), pt.image, pt.alloc);
+                pt = {};
+            }
+            const vk::ImageCreateInfo ci{
+                .imageType = vk::ImageType::e2D,
+                .format = vk::Format::eR8G8B8A8Unorm,
+                .extent = {dst_w, dst_h, 1},
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = vk::SampleCountFlagBits::e1,
+                .tiling = vk::ImageTiling::eOptimal,
+                .usage = vk::ImageUsageFlagBits::eColorAttachment |
+                         vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc,
+                .initialLayout = vk::ImageLayout::eUndefined,
+            };
+            const VmaAllocationCreateInfo ai{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+            VkImage raw{};
+            const VkImageCreateInfo raw_ci = static_cast<VkImageCreateInfo>(ci);
+            if (vmaCreateImage(instance.GetAllocator(), &raw_ci, &ai, &raw, &pt.alloc, nullptr) ==
+                VK_SUCCESS) {
+                pt.image = vk::Image{raw};
+                pt.view = device.createImageView({
+                    .image = pt.image,
+                    .viewType = vk::ImageViewType::e2D,
                     .format = vk::Format::eR8G8B8A8Unorm,
-                    .extent = {dst_w, dst_h, 1},
-                    .mipLevels = 1,
-                    .arrayLayers = 1,
-                    .samples = vk::SampleCountFlagBits::e1,
-                    .tiling = vk::ImageTiling::eOptimal,
-                    .usage = vk::ImageUsageFlagBits::eColorAttachment |
-                             vk::ImageUsageFlagBits::eSampled,
-                    .initialLayout = vk::ImageLayout::eUndefined,
+                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+                });
+                pt.framebuffer = post_process->MakeFramebuffer(pt.view, dst_w, dst_h);
+                pt.width = dst_w;
+                pt.height = dst_h;
+            }
+        };
+        const auto transition_to_general = [&](vk::Image img) {
+            scheduler.Record([img](vk::CommandBuffer cmdbuf) {
+                const vk::ImageMemoryBarrier b{
+                    .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+                    .dstAccessMask = vk::AccessFlagBits::eShaderRead,
+                    .oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                    .newLayout = vk::ImageLayout::eGeneral,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = img,
+                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
                 };
-                const VmaAllocationCreateInfo ai{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-                VkImage raw{};
-                const VkImageCreateInfo raw_ci = static_cast<VkImageCreateInfo>(ci);
-                if (vmaCreateImage(instance.GetAllocator(), &raw_ci, &ai, &raw, &pt.alloc,
-                                   nullptr) == VK_SUCCESS) {
-                    pt.image = vk::Image{raw};
-                    pt.view = device.createImageView({
-                        .image = pt.image,
-                        .viewType = vk::ImageViewType::e2D,
-                        .format = vk::Format::eR8G8B8A8Unorm,
-                        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-                    });
-                    pt.framebuffer = post_process->MakeFramebuffer(pt.view, dst_w, dst_h);
-                    pt.width = dst_w;
-                    pt.height = dst_h;
+                cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                                       vk::PipelineStageFlagBits::eFragmentShader, {}, {}, {}, b);
+            });
+        };
+
+        // Super Resolution pass (AMD FidelityFX CAS or Qualcomm SGSR 1.0)
+        if (sr_mode != SuperResMode::Off) {
+            const vk::ImageView orig_top_left = screen_infos[0].image_view;
+            const float sharpness =
+                static_cast<float>(Settings::values.vr_super_resolution_sharpness.GetValue()) /
+                100.0f;
+            for (u32 i = 0; i < 3; ++i) {
+                if (!screen_infos[i].image_view) {
+                    continue;
+                }
+                if (i == 1 && screen_infos[1].image_view == orig_top_left && sr_targets[0].view) {
+                    screen_infos[1].image_view = sr_targets[0].view;
+                    screen_infos[1].texcoords = screen_infos[0].texcoords;
+                    continue;
+                }
+                const u32 base_w = 240u;
+                const u32 base_h = i < 2 ? 400u : 320u;
+                const u32 src_w = base_w * res_scale;
+                const u32 src_h = base_h * res_scale;
+                const auto [dst_w, dst_h] =
+                    SuperResOutputSize(base_w, base_h, src_w, src_h, sr_mode);
+                auto& st = sr_targets[i];
+                ensure_target(st, dst_w, dst_h);
+                if (st.framebuffer) {
+                    renderpass_cache.EndRendering(VideoCore::GpuPasses::Why::Present);
+                    const auto& tc = screen_infos[i].texcoords;
+                    const std::array<float, 4> uv_rect{tc.left, tc.top, tc.right, tc.bottom};
+                    if (post_process->DrawSuperRes(sr_mode, ColorCorrectionMode::Off,
+                                                   screen_infos[i].image_view, st.framebuffer,
+                                                   src_w, src_h, base_w, base_h, dst_w, dst_h,
+                                                   vk::ImageLayout::eGeneral, sharpness, uv_rect,
+                                                   false, st.image, i)) {
+                        screen_infos[i].image_view = st.view;
+                        screen_infos[i].texcoords = Common::Rectangle<f32>{0.0f, 0.0f, 1.0f, 1.0f};
+                        transition_to_general(st.image);
+                    }
                 }
             }
-            if (pt.framebuffer) {
-                renderpass_cache.EndRendering(VideoCore::GpuPasses::Why::Present);
-                const float strength =
-                    static_cast<float>(Settings::values.vr_shader_strength.GetValue()) / 100.0f;
-                const float curvature =
-                    static_cast<float>(Settings::values.vr_crt_curvature.GetValue()) / 100.0f;
-                const auto& tc = screen_infos[i].texcoords;
-                const std::array<float, 4> uv_rect{tc.left, tc.top, tc.right, tc.bottom};
-                if (post_process->Draw(shader_id, ColorCorrectionMode::Off, custom_path,
-                                       screen_infos[i].image_view, pt.framebuffer, src_w, src_h,
-                                       base_w, base_h, dst_w, dst_h, post_frame_count,
-                                       vk::ImageLayout::eGeneral, strength, curvature, uv_rect,
-                                       false)) {
-                    screen_infos[i].image_view = pt.view;
-                    screen_infos[i].texcoords = Common::Rectangle<f32>{0.0f, 0.0f, 1.0f, 1.0f};
-                    // PostProcess leaves its output in eShaderReadOnlyOptimal; transition to
-                    // eGeneral so PrepareDraw / XrPresentTarget sample it cleanly.
-                    scheduler.Record([img = pt.image](vk::CommandBuffer cmdbuf) {
-                        const vk::ImageMemoryBarrier b{
-                            .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
-                            .dstAccessMask = vk::AccessFlagBits::eShaderRead,
-                            .oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-                            .newLayout = vk::ImageLayout::eGeneral,
-                            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                            .image = img,
-                            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-                        };
-                        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
-                                               vk::PipelineStageFlagBits::eFragmentShader, {}, {},
-                                               {}, b);
-                    });
+        }
+
+        // Post-processing shader pass (curated 1-pass shaders or custom .slang/.slangp)
+        if (shader_id != PostShaderId::Off) {
+            const std::string custom_path = shader_id == PostShaderId::Custom
+                                                ? Settings::values.vr_custom_shader.GetValue()
+                                                : std::string{};
+            ++post_frame_count;
+            const u32 cur_scale =
+                sr_mode != SuperResMode::Off ? SuperResScale(res_scale, sr_mode) : res_scale;
+            const vk::ImageView orig_top_left = screen_infos[0].image_view;
+            const bool shader_secondary = Settings::values.vr_shader_secondary.GetValue();
+            for (u32 i = 0; i < 3; ++i) {
+                if (i == 2 && !shader_secondary) {
+                    continue;
+                }
+                if (!screen_infos[i].image_view) {
+                    continue;
+                }
+                if (i == 1 && screen_infos[1].image_view == orig_top_left && post_targets[0].view) {
+                    screen_infos[1].image_view = post_targets[0].view;
+                    screen_infos[1].texcoords = screen_infos[0].texcoords;
+                    continue;
+                }
+                const u32 base_w = 240u;
+                const u32 base_h = i < 2 ? 400u : 320u;
+                const u32 src_w = base_w * cur_scale;
+                const u32 src_h = base_h * cur_scale;
+                const auto [dst_w, dst_h] =
+                    PostProcessOutputSize(base_w, base_h, src_w, src_h, shader_id);
+                auto& pt = post_targets[i];
+                ensure_target(pt, dst_w, dst_h);
+                if (pt.framebuffer) {
+                    renderpass_cache.EndRendering(VideoCore::GpuPasses::Why::Present);
+                    const float strength =
+                        static_cast<float>(Settings::values.vr_shader_strength.GetValue()) / 100.0f;
+                    const float curvature =
+                        static_cast<float>(Settings::values.vr_crt_curvature.GetValue()) / 100.0f;
+                    const auto& tc = screen_infos[i].texcoords;
+                    const std::array<float, 4> uv_rect{tc.left, tc.top, tc.right, tc.bottom};
+                    if (post_process->Draw(shader_id, ColorCorrectionMode::Off, custom_path,
+                                           screen_infos[i].image_view, pt.framebuffer, src_w, src_h,
+                                           base_w, base_h, dst_w, dst_h, post_frame_count,
+                                           vk::ImageLayout::eGeneral, strength, curvature, uv_rect,
+                                           false)) {
+                        screen_infos[i].image_view = pt.view;
+                        screen_infos[i].texcoords = Common::Rectangle<f32>{0.0f, 0.0f, 1.0f, 1.0f};
+                        transition_to_general(pt.image);
+                    }
                 }
             }
         }
@@ -373,15 +434,15 @@ void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout& 
         const vk::Viewport viewport = {
             .x = 0.0f,
             .y = 0.0f,
-            .width = static_cast<float>(layout.width),
-            .height = static_cast<float>(layout.height),
+            .width = static_cast<float>(layout.FrameWidth()),
+            .height = static_cast<float>(layout.FrameHeight()),
             .minDepth = 0.0f,
             .maxDepth = 1.0f,
         };
 
         const vk::Rect2D scissor = {
             .offset = {0, 0},
-            .extent = {layout.width, layout.height},
+            .extent = {layout.FrameWidth(), layout.FrameHeight()},
         };
 
         cmdbuf.setViewport(0, viewport);
@@ -413,10 +474,10 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
         Core::PerfStats::game_frames_updated) {
         Frame* frame = window.GetRenderFrame();
 
-        if (layout.width != frame->width || layout.height != frame->height) {
+        if (layout.FrameWidth() != frame->width || layout.FrameHeight() != frame->height) {
             window.WaitPresent();
             scheduler.Finish();
-            window.RecreateFrame(frame, layout.width, layout.height);
+            window.RecreateFrame(frame, layout.FrameWidth(), layout.FrameHeight());
         }
 
         clear_color.float32[0] = Settings::values.bg_red.GetValue();
@@ -1195,6 +1256,22 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
         ReloadPipeline(layout.render_3d_mode);
     }
 
+#ifndef HAVE_LIBRETRO
+    // AzaharVR: a battle's bottom screen parts, in the picture instead.
+    const bool one_screen = layout.top_screen_enabled && !layout.bottom_screen_enabled &&
+                            layout.is_rotated &&
+                            layout.render_3d_mode == Settings::StereoRenderOption::Off;
+    if (one_screen) {
+        PrepareKiuOneScreen(false);
+    }
+    if (!layout.view.Plain()) { // AzaharVR: a program's
+        PrepareView();
+        PrepareDraw(frame, layout);
+        DrawView(layout, one_screen);
+        scheduler.Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRenderPass(); });
+        return;
+    }
+#endif
     PrepareDraw(frame, layout);
 
     const auto& top_screen = layout.top_screen;
@@ -1231,6 +1308,15 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
         }
     }
 
+#ifndef HAVE_LIBRETRO
+    if (one_screen && !kiu_one_screen.draws.empty()) {
+        DrawKiuOneScreen(static_cast<int>(Settings::values.mono_render_option.GetValue()),
+                         {static_cast<float>(top_screen.left), static_cast<float>(top_screen.top),
+                          static_cast<float>(top_screen.right),
+                          static_cast<float>(top_screen.bottom)},
+                         static_cast<float>(layout.width), static_cast<float>(layout.height), 0.0f);
+    }
+#endif
     DrawCursor(layout);
 
     scheduler.Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRenderPass(); });
@@ -1300,7 +1386,8 @@ void RendererVulkan::SwapBuffers() {
     system.perf_stats->StartSwap();
     screenRendered = false;
 #ifndef ANDROID
-    if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows) {
+    const bool second_window = Settings::SecondWindowShown();
+    if (second_window) {
         ASSERT(secondary_window);
         secondaryWindowEnabled = true;
     } else {
@@ -1353,7 +1440,7 @@ void RendererVulkan::SwapBuffers() {
             cleared.additional_screen_enabled = false;
             window_timed(cleared);
         }
-        // The XR path paces itself (LimitFramesAheadOfGpu, the release thread): no Finish below.
+        // The XR path paces itself (LimitXrFramesAheadOfGpu, the release thread): no Finish below.
         Core::PerfStats::game_frames_updated = false;
         screenRendered = true;
     } else {
@@ -1363,16 +1450,34 @@ void RendererVulkan::SwapBuffers() {
     RenderToWindow(main_present_window, layout, false);
 #endif
 #ifndef ANDROID
-    if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows) {
+    if (second_window) {
         ASSERT(secondary_window);
         const auto& secondary_layout = secondary_window->GetFramebufferLayout();
         if (!secondary_present_window_ptr) {
+            // AzaharVR: a program's own never holds the game up (mailbox): it can lie hidden
+            // behind others while the first one is played in.
+            const bool own = Settings::frame_second_window != Settings::SecondWindow::ByLayout;
             secondary_present_window_ptr = std::make_unique<PresentWindow>(
-                *secondary_window, instance, scheduler, IsLowRefreshRate());
+                *secondary_window, instance, scheduler, own || IsLowRefreshRate());
         }
         isSecondaryWindow = true;
         RenderToWindow(*secondary_present_window_ptr, secondary_layout, false);
         secondary_window->PollEvents();
+    }
+    // AzaharVR: a program's own second window: another one the next time it shows.
+    if (Settings::frame_second_window != Settings::SecondWindow::ByLayout) {
+        if (!second_window && secondary_present_window_ptr) {
+            // Its last picture may still be on its way to the present thread, and WaitPresent only
+            // sees what has arrived there.
+            scheduler.Finish();
+            secondary_present_window_ptr->WaitPresent();
+            {
+                std::scoped_lock lock{scheduler.submit_mutex};
+                instance.GetGraphicsQueue().waitIdle();
+            }
+            secondary_present_window_ptr.reset();
+        }
+        Settings::frame_second_window_drawn = secondary_present_window_ptr != nullptr;
     }
 #endif
 
@@ -1388,10 +1493,15 @@ void RendererVulkan::SwapBuffers() {
         secondary_window->PollEvents();
     }
 #endif
+    // Submit the work of a skipped frame without waiting for the GPU.
     if (!screenRendered) {
-        scheduler.Finish();
+        scheduler.Flush();
     }
-    LimitFramesAheadOfGpu();
+#ifndef HAVE_LIBRETRO
+    if (XrShowsScreens()) {
+        LimitXrFramesAheadOfGpu();
+    }
+#endif
 
     system.perf_stats->EndSwap();
     renderpass_cache.NoteFrame(); // AzaharFrame gpupasses: a game frame ends
@@ -1408,13 +1518,30 @@ bool RendererVulkan::XrShowsScreens() const {
 #endif
 
 void RendererVulkan::LimitFramesAheadOfGpu() {
+    if (previous_game_frame_tick != 0) {
+        scheduler.Wait(previous_game_frame_tick);
+    }
+    previous_game_frame_tick = scheduler.CurrentTick() - 1;
+}
+
+void RendererVulkan::LimitXrFramesAheadOfGpu() {
     if (previous_frame_tick != 0) {
+        const auto start = std::chrono::steady_clock::now();
         scheduler.Wait(previous_frame_tick);
+        Common::XrPacer::NoteEmuWait( // AzaharVR timing
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count());
     }
     previous_frame_tick = scheduler.CurrentTick() - 1;
 }
 
 void RendererVulkan::RenderScreenshot() {
+#ifndef HAVE_LIBRETRO
+    if (KiuScreenshotWaits()) { // AzaharVR
+        return;
+    }
+#endif
     if (!settings.screenshot_requested.exchange(false)) {
         return;
     }

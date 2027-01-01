@@ -45,6 +45,9 @@ namespace FrameXr::Immersive {
 void Install();
 /// Before the frame loop stops (publishes "off", removes the callback).
 void Uninstall();
+/// AzaharVR: XR thread, the session has ended and the app plays on in the window: what first person
+/// put up for the headset (the HUD's place, its opacity, the lens) is taken down. Install stands.
+void LeftVr();
 /// AzaharFrame integ9: XR thread, after the test-switch file changed: reads the switches that
 /// apply live again (test_switches.h ApplyFor); the others keep the values of the start.
 void ReloadTestSwitches();
@@ -61,6 +64,11 @@ struct ScreenLayers {
     /// AzaharFrame heldquad: per eye too: a picture held on a later refresh is resized with the
     /// game camera's turn since it was drawn (Layout::HeldQuad), about each eye.
     XrExtent2Df top_size[2]{};
+    /// AzaharVR: Kiu::FirstPerson::HudLocked: the same screen in VIEW space, with the head where it
+    /// is, not where it was as the picture was drawn: what is with the head goes there.
+    bool hud_locked = false;
+    XrPosef lock_pose[2]{};
+    XrExtent2Df lock_size{};
     bool show_top = true;
     /// The top screen is in LOCAL space and is not the immersive screen: it can be aimed at and
     /// grabbed.
@@ -74,6 +82,11 @@ struct ScreenLayers {
     bool bottom_per_eye = false;
     XrPosef bottom_pose_right{};
     XrExtent2Df bottom_size_right{};
+    /// AzaharVR: these two are with the head (hud_locked): their places in VIEW space, for the
+    /// layers. Those above are where that is now in LOCAL, for all else.
+    bool bottom_locked = false;
+    XrPosef bottom_lock_pose[2]{};
+    XrExtent2Df bottom_lock_size[2]{};
     /// The bottom screen is farther away than the top one: submit it first. Quad layers are
     /// drawn in submission order, with no depth test, so the nearer one has to come last.
     bool bottom_first = false;
@@ -89,17 +102,30 @@ struct ScreenLayers {
     /// the wrist; 1 elsewhere).
     bool bottom_persistent = false;
     float bottom_alpha = 1.0f;
+    /// AzaharVR: its picture's own alpha counts (the pause panel, without a background on some of
+    /// its pages: video_core/kiu_menu.h Table::panel).
+    bool bottom_see_through = false;
     /// AzaharFrame kiu1s: the part of the bottom screen's picture that is shown (Angel's Aim's
     /// portraits), in its 320 x 240 pixels.
     Kiu::FirstPerson::Cut bottom_cut;
     /// AzaharFrame kiutalk: the characters alone instead, when the image has their strip
     /// (video_core/kiu_talk.h).
     bool bottom_talk = false;
+    /// AzaharFrame kiutalkplace: Portrait Side: Both Sides: a card's share of the talk quad's width,
+    /// one at each end (video_core/kiu_talk.h CellFor); 0: one card. And the off hand's side.
+    float bottom_talk_cell = 0.0f;
+    bool bottom_talk_right = false;
     /// AzaharFrame kiu1s: the bottom screen is Angel's Aim's pause panel, in front, to point at.
     bool pause_panel = false;
+    /// AzaharVR: it is the way out alone, while he plays (Kiu::Scene::kPracticeOut): what else the
+    /// bottom screen has is in the view, as with none of it shown.
+    bool bottom_out = false;
     /// AzaharFrame kiu1s: both screens are where the game's menu puts them (Angel's Aim's menu
     /// panel): the grips move neither.
     bool screens_fixed = false;
+    /// AzaharVR: where the top screen was placed from, for its distance: LOCAL's middle, or the
+    /// head as Angel's Aim's first menu came up.
+    XrVector3f top_from{0, 0, 0};
     /// AzaharFrame kiuaim: the bottom screen is Angel's Aim's Bottom Screen kept on view while
     /// the menu's Bottom Screen page is open (Layout::PlacePreviewFor): its layer goes after the
     /// menu's, it takes no beam, and its picture is the last one (the game is paused).
@@ -147,7 +173,9 @@ PathState ScreensPathState();
 /// AzaharVR: Screen Layout is Wrist, with the Secondary Screen in its own slot: Screens shows it
 /// there (SetWristScreen) and nowhere else. XR thread, each frame before SetWristScreen.
 void SetWristLayout(bool on);
-void SetWristScreen(bool shown, const XrPosef& pose, XrExtent2Df size, XrTime display_time);
+/// `hand`: the hand is there, shown or not (a menu of Angel's Aim's has it below without one).
+void SetWristScreen(bool shown, const XrPosef& pose, XrExtent2Df size, XrTime display_time,
+                    bool hand);
 
 /// AzaharFrame kiu1s: one of Kid Icarus's own menus is up in Angel's Aim and shows both screens
 /// instead of the view (AZAHARFRAME_KIU_MENU_SCREENS, _MENU_PANEL). XR thread.

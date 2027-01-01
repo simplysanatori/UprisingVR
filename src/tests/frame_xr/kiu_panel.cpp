@@ -163,6 +163,58 @@ TEST_CASE("kiupanel: a touch of the wrist screen ends when the wrist turns away"
     CHECK(up.touch_events[0].type == Input::TouchEventType::Released);
 }
 
+TEST_CASE("kiupanel: the pull that ends a pause on its panel is no shot, and a grip leaves it",
+          "[kiupanel]") {
+    namespace FP = Kiu::FirstPerson;
+    const FP::PanelInView in_view = FP::PersistentInView(
+        0.0f, FP::PanelDownDeg(FP::ButtonsPanel::Pause), FP::kPauseWidthDeg, 320.0f / 240.0f);
+    Input::PanelGeometry panels;
+    panels.top.visible = false;
+    panels.bottom = {
+        {{in_view.qx, in_view.qy, in_view.qz, in_view.qw}, {in_view.x, in_view.y, in_view.z}},
+        in_view.width,
+        in_view.height,
+        true};
+    panels.bottom_fixed = true;
+    Input::Mapper mapper;
+    int64_t now = 0;
+    const Vec3f hand_at{0.15f, -0.25f, -0.15f};
+    const auto frame = [&](Vec3f target, float trigger, float grip) {
+        Input::InputFrame f;
+        f.time_ns = now;
+        now += 8'333'333;
+        f.hand[1].active = true;
+        f.hand[1].aim = {Input::FaceViewer(target, hand_at, {0.0f, 1.0f, 0.0f}), hand_at};
+        f.hand[1].trigger = trigger;
+        f.hand[1].grip = grip;
+        return f;
+    };
+    const Vec3f resume = Input::PointOnQuad(panels.bottom, 0.25f, 0.25f);
+    mapper.Update(frame(resume, 0.0f, 0.0f), panels);
+    for (int i = 0; i < 30; i++) { // held and moved: it stays where it is
+        const Vec3f aside = Input::PointOnQuad(panels.bottom, 0.25f + 0.01f * i, 0.25f);
+        mapper.Update(frame(aside, 0.0f, 1.0f), panels);
+        REQUIRE_FALSE(mapper.DragActive());
+    }
+    mapper.Update(frame(resume, 0.0f, 0.0f), panels);
+    const Input::MapperOutput& pressed = mapper.Update(frame(resume, 1.0f, 0.0f), panels);
+    REQUIRE(pressed.touch_event_count == 1);
+    REQUIRE(pressed.touch_events[0].type == Input::TouchEventType::Pressed);
+    // The game goes on: no panel, the trigger still held.
+    panels.bottom_fixed = false;
+    panels.bottom.visible = false;
+    const Input::MapperOutput& gone = mapper.Update(frame(resume, 1.0f, 0.0f), panels);
+    REQUIRE(gone.touch_event_count == 1);
+    CHECK(gone.touch_events[0].type == Input::TouchEventType::Released);
+    CHECK_FALSE(gone.controls.Get(Input::Control::TriggerR));
+    for (int i = 0; i < 30; i++) {
+        REQUIRE_FALSE(mapper.Update(frame(resume, 1.0f, 0.0f), panels)
+                          .controls.Get(Input::Control::TriggerR));
+    }
+    mapper.Update(frame(resume, 0.0f, 0.0f), panels);
+    CHECK(mapper.Update(frame(resume, 1.0f, 0.0f), panels).controls.Get(Input::Control::TriggerR));
+}
+
 TEST_CASE("kiupanel: the talk panel stays off by default", "[kiupanel]") {
     namespace FP = Kiu::FirstPerson;
     CHECK_FALSE(FP::ParseTalk(nullptr, nullptr).on);

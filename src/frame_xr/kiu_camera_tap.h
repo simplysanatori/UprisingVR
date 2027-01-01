@@ -22,6 +22,7 @@ struct Now {
     bool first_person = false; ///< Angel's Aim plays the game (FirstPerson::On), not the flat mode
     bool battle = false;       ///< FirstPerson::Battle
     bool cutscene = false;
+    bool only_seen = false; ///< AzaharVR: FirstPerson::OnlySeen, there is no other camera
     bool paused = false;   ///< the game's own pause screen
     bool game_menu = false; ///< one of the game's menus
     bool swapped = false;  ///< the 3DS's bottom screen in focus: the tap swaps it back
@@ -29,13 +30,14 @@ struct Now {
 };
 /// The tap switches the camera; else it is Swap Screens, as everywhere.
 constexpr bool Switches(const Now& n) {
-    return n.setting == kSwitchCamera && n.first_person && n.battle && !n.cutscene && !n.paused &&
-           !n.game_menu && !n.swapped;
+    return n.setting == kSwitchCamera && n.first_person && n.battle && !n.cutscene &&
+           !n.only_seen && !n.paused && !n.game_menu && !n.swapped;
 }
 /// In a cutscene the tap does nothing (the owner, 2026-11-25): a swap there leaves the view for a
 /// small flat picture. With Swap Screens chosen it still swaps, and it always swaps back.
 constexpr bool Nothing(const Now& n) {
-    return n.setting == kSwitchCamera && n.first_person && n.cutscene && !n.swapped;
+    return n.setting == kSwitchCamera && n.first_person && !n.swapped &&
+           (n.cutscene || (n.only_seen && n.battle && !n.paused && !n.game_menu));
 }
 /// The PC schemes' tap is R3 here, else Select: where it switches the camera, with Swap Screens
 /// chosen in a battle, and always to swap back.

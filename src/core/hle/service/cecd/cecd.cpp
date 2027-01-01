@@ -158,8 +158,14 @@ void Module::Interface::Read(Kernel::HLERequestContext& ctx) {
         break;
     default: // If not directory, then it is a file
         std::vector<u8> buffer(write_buffer_size);
-        const u32 bytes_read = static_cast<u32>(
-            session_data->file->Read(0, write_buffer_size, buffer.data()).Unwrap());
+        const auto read = session_data->file->Read(0, write_buffer_size, buffer.data());
+        if (read.Failed()) { // AzaharVR: a save state had it open and it isn't here
+            rb.Push(Result(ErrorDescription::NoData, ErrorModule::CEC, ErrorSummary::NotFound,
+                           ErrorLevel::Status));
+            rb.Push<u32>(0); // No bytes read
+            break;
+        }
+        const u32 bytes_read = static_cast<u32>(*read);
 
         write_buffer.Write(buffer.data(), 0, write_buffer_size);
         session_data->file->Close();
@@ -373,8 +379,13 @@ void Module::Interface::Write(Kernel::HLERequestContext& ctx) {
                                      buffer);
         }
 
-        [[maybe_unused]] const u32 bytes_written = static_cast<u32>(
-            session_data->file->Write(0, buffer.size(), true, false, buffer.data()).Unwrap());
+        const auto written =
+            session_data->file->Write(0, buffer.size(), true, false, buffer.data());
+        if (written.Failed()) { // AzaharVR: a save state had it open and it isn't here
+            rb.Push(Result(ErrorDescription::NoData, ErrorModule::CEC, ErrorSummary::NotFound,
+                           ErrorLevel::Status));
+            break;
+        }
         session_data->file->Close();
 
         rb.Push(ResultSuccess);

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include "common/alignment.h"
+#include "common/frame_way.h" // AzaharVR
 #include "common/literals.h"
 #include "common/logging/log.h"
 #include "common/math_util.h"
@@ -15,6 +16,7 @@
 #include "core/loader/loader.h"
 #include "core/memory.h"
 #include "video_core/pica/pica_core.h"
+#include "video_core/draw_savings.h" // AzaharVR
 #include "video_core/kiu_view_tap.h" // AzaharFrame kiuvr
 #include "video_core/vr_immersive.h" // AzaharFrame oot
 #include "video_core/renderer_vulkan/pica_to_vk.h"
@@ -24,6 +26,7 @@
 #include "video_core/vr_depth_shift.h" // Next-gen 3D
 #include "video_core/vr_hud_spacing.h" // Next-gen 3D: HUD Depth
 #include "video_core/kiu_hud2.h" // AzaharFrame kiuhud2
+#include "video_core/kiu_hud_apart.h" // AzaharVR
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture/texture_decode.h"
 
@@ -157,10 +160,18 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
 RasterizerVulkan::~RasterizerVulkan() = default;
 
 void RasterizerVulkan::TickFrame() {
+    redrawn.Tick();        // AzaharVR
     kiu_hud_fade.Finish(); // AzaharFrame kiuhs3a
     ++powers_tick; // AzaharFrame kiupowers
     kiu_talk.Tick(); // AzaharFrame kiutalk
     kiu_hud2.Tick(); // AzaharFrame kiuhud2
+    if (!VideoCore::KiuMenu::g_live.On()) { // AzaharVR
+        kiu_menu.Reset();
+        kiu_question = VideoCore::KiuMenu::kLeave;
+        kiu_under = {};
+        kiu_dims = 0;
+        VideoCore::KiuMenu::g_live.darker.store(0.0f, std::memory_order_relaxed);
+    }
     scheduler.WaitWorker();
     res_cache.TickFrame();
 }
@@ -177,6 +188,12 @@ void RasterizerVulkan::LoadDefaultDiskResources(
     if (callback) {
         callback(VideoCore::LoadCallbackStage::Prepare, 0, 0, "");
     }
+    LOG_INFO(Render_Vulkan, "draw savings: vr_draw_skip_copy_blend {}, vr_draw_viewport_depth {}, "
+             "vr_draw_depth_only_shader {}, vr_draw_skip_black_lights {}",
+             VideoCore::DrawSavings::g_skip_copy_blend.load(),
+             VideoCore::DrawSavings::g_viewport_depth.load(),
+             VideoCore::DrawSavings::g_depth_only_shader.load(),
+             VideoCore::DrawSavings::g_skip_black_lights.load());
 
     pipeline_cache.SetAccurateMul(accurate_mul);
     if (pipeline_cache.LoadCacheCrashed(program_id)) {
@@ -467,8 +484,26 @@ bool RasterizerVulkan::SetupGeometryShader() {
 }
 
 bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed) {
+    if (IsKiuFilmPicture()) { // AzaharVR
+        return false;
+    }
+    if (VideoCore::KiuOneScreen::g_on.load(std::memory_order_relaxed) &&
+        (MayBeKiuFade() || IsKiuSubtitle())) { // both are noted
+        return false; // AzaharVR: a battle on one screen
+    }
+    if (VideoCore::KiuMenu::g_live.On()) { // AzaharVR: a menu on one screen
+        int part = 0;
+        const KiuMenuAs as = AsKiuMenu(part);
+        if (as != KiuMenuAs::Game) {
+            return as == KiuMenuAs::Drop;
+        }
+    }
+    if (AsKiuFilm() != KiuFilm::Game) { // AzaharVR
+        return false;
+    }
     // AzaharFrame kiu131: Reticle Size scales it on the CPU; kiu140: the HUD, the cloud sheets
-    if (ReticleDraw() || HudDraw() != VideoCore::KiuHud::As::Not || HudCensusDraw() ||
+    if (ReticleDraw() || ScopeMaskDraw() || HudDraw() != VideoCore::KiuHud::As::Not ||
+        HudCensusDraw() ||
         (is_indexed && SheetDraw())) {
         return false;
     }
@@ -508,13 +543,26 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed) {
     return Draw(true, is_indexed);
 }
 
+bool RasterizerVulkan::MayLeaveOut() const {
+    const auto& fb = regs.framebuffer.framebuffer;
+    return VideoCore::Redrawn::g_on.load(std::memory_order_relaxed) &&
+           redrawn.DrawnAgain(fb.GetColorBufferPhysicalAddress(),
+                              fb.GetWidth() * fb.GetHeight() *
+                                  Pica::FramebufferRegs::BytesPerColorPixel(fb.color_format));
+}
+
 bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
     draw_recorded = false; // AzaharVR: kiu_sky.h
     if (is_indexed) {
         SetupIndexArray();
     }
 
-    const bool wait_built = !async_shaders || regs.pipeline.num_vertices <= 6;
+    const auto side = [](u32 half) { return Pica::f24::FromRaw(half).ToFloat32() * 2.0f; };
+    const bool text = VideoCore::KiuHud::g_text_waits.load(std::memory_order_relaxed) && // AzaharVR
+                      VideoCore::KiuHud::IsTextTarget(side(regs.rasterizer.viewport_size_x),
+                                                      side(regs.rasterizer.viewport_size_y));
+    const bool wait_built =
+        !async_shaders || text || (regs.pipeline.num_vertices <= 6 && !MayLeaveOut());
     if (!pipeline_cache.BindPipeline(pipeline_info, wait_built)) {
         // AzaharFrame flash3: counted for the XR thread's per-second line
         Common::StallTelemetry::Get().draws_skipped.fetch_add(1, std::memory_order_relaxed);
@@ -595,8 +643,725 @@ void RasterizerVulkan::DrawTriangles() {
     pipeline_cache.UseTrivialVertexShader();
     pipeline_cache.UseTrivialGeometryShader();
 
+    if (IsKiuFilmPicture()) { // AzaharVR
+        CutKiuFilmPicture();
+    }
+    if (VideoCore::KiuOneScreen::g_on.load(std::memory_order_relaxed)) { // AzaharVR
+        NoteKiuFade();
+    }
+    if (VideoCore::KiuMenu::g_live.On()) { // AzaharVR
+        DrawKiuMenu();
+        if (vertex_batch.empty()) {
+            return;
+        }
+    }
+    if (const KiuFilm film = AsKiuFilm(); film == KiuFilm::Words) { // AzaharVR
+        EdgeKiuFilmWords();
+    } else if (film == KiuFilm::Title) {
+        FadeKiuFilmTitle();
+    }
     TurnSoftwareVertices(); // AzaharFrame kiu2d
+    kiu_words_put = VideoCore::KiuOneScreen::g_on.load(std::memory_order_relaxed) && // AzaharVR
+                    !VideoCore::KiuHud2::g_live.film.load(std::memory_order_relaxed) &&
+                    IsKiuSubtitle();
     Draw(false, false);
+    kiu_words_put = false;
+}
+
+void RasterizerVulkan::NoteKiuWords(const Surface& color) {
+    const int eye = runtime.GetTrueStereo().EyeOf(color);
+    KiuWords& words = kiu_words[eye == 1 ? 1 : 0];
+    if (eye < 0) {
+        kiu_words[1].texture.reset();
+    }
+    words.texture.reset();
+    if (vertex_batch.size() != words.vertices.size()) {
+        return;
+    }
+    for (std::size_t i = 0; i < vertex_batch.size(); ++i) {
+        const HardwareVertex& v = vertex_batch[i];
+        if (!(v.position.w > 1e-4f)) {
+            return;
+        }
+        // The top screen's picture lies on its side: x is up, y to the left.
+        words.vertices[i] = {-v.position.y / v.position.w,
+                             -v.position.x / v.position.w,
+                             v.tex_coord0.x,
+                             v.tex_coord0.y,
+                             {v.color.x, v.color.y, v.color.z, v.color.w}};
+    }
+    words.texture.emplace(regs.texturing.GetTextures()[0]);
+    words.drawn = powers_tick;
+}
+
+VideoCore::KiuHud::Draw RasterizerVulkan::KiuTopDraw() const {
+    const auto side = [](u32 half) { return Pica::f24::FromRaw(half).ToFloat32() * 2.0f; };
+    const auto& om = regs.framebuffer.output_merger;
+    const auto& texture = regs.texturing.texture0;
+    return {.top_viewport = side(regs.rasterizer.viewport_size_x) == VideoCore::KiuMenu::kHigh &&
+                            side(regs.rasterizer.viewport_size_y) == VideoCore::KiuMenu::kTopWide,
+            .depth_test = om.depth_test_enable != 0,
+            .blended = om.alphablend_enable != 0,
+            .textured = regs.texturing.main_config.texture0_enable != 0,
+            .texture = texture.GetPhysicalAddress(),
+            .vertices = regs.pipeline.num_vertices,
+            .width = texture.width,
+            .height = texture.height,
+            .format = static_cast<u32>(regs.texturing.texture0_format.Value())};
+}
+
+bool RasterizerVulkan::IsKiuSubtitle() const {
+    return VideoCore::KiuHud::IsSubtitle(KiuTopDraw());
+}
+
+bool RasterizerVulkan::IsKiuFilmPicture() const {
+    return Common::FrameWay::HasWays() && VideoCore::KiuHud::IsFilmPicture(KiuTopDraw());
+}
+
+void RasterizerVulkan::CutKiuFilmPicture() {
+    namespace KM = VideoCore::KiuMenu;
+    const auto& picture = regs.texturing.texture0;
+    std::vector<KM::Point> uv;
+    uv.reserve(vertex_batch.size());
+    for (const HardwareVertex& v : vertex_batch) {
+        uv.push_back({v.tex_coord0.x, v.tex_coord0.y});
+    }
+    KM::InTile(uv, static_cast<float>(picture.width), static_cast<float>(picture.height), 1.0f);
+    for (std::size_t i = 0; i < uv.size(); ++i) {
+        vertex_batch[i].tex_coord0 = {uv[i].x, uv[i].y};
+    }
+}
+
+RasterizerVulkan::KiuFilm RasterizerVulkan::AsKiuFilm() const {
+    if (!VideoCore::KiuHud2::g_live.film.load(std::memory_order_relaxed)) {
+        return KiuFilm::Game;
+    }
+    const VideoCore::KiuHud::Draw d = KiuTopDraw();
+    return VideoCore::KiuHud::IsSubtitle(d)       ? KiuFilm::Words
+           : VideoCore::KiuHud::MayBeFilmTitle(d) ? KiuFilm::Title
+                                                  : KiuFilm::Game;
+}
+
+RasterizerVulkan::KiuMenuAs RasterizerVulkan::AsKiuMenu(int& part) const {
+    namespace KM = VideoCore::KiuMenu;
+    const float high = Pica::f24::FromRaw(regs.rasterizer.viewport_size_y).ToFloat32() * 2.0f;
+    if (Pica::f24::FromRaw(regs.rasterizer.viewport_size_x).ToFloat32() * 2.0f != KM::kHigh ||
+        (high != KM::kTopWide && high != KM::kBottomWide)) {
+        return KiuMenuAs::Game;
+    }
+    const std::shared_ptr<const KM::Table> table = KM::g_live.Get();
+    if (!table) {
+        return KiuMenuAs::Game;
+    }
+    if (MayBeKiuFade()) { // before the words, which may take or drop what is as large
+        return KiuMenuAs::Fade;
+    }
+    const KM::Side& side = high == KM::kTopWide ? table->top : table->bottom;
+    const auto& va = regs.pipeline.vertex_attributes;
+    const u32 vertices = va.GetPhysicalBaseAddress() + va.attribute_loaders[0].data_offset;
+    if (side.Knows(vertices)) {
+        part = side.PartOf(vertices);
+        return part == KM::kLeave  ? KiuMenuAs::Game
+               : part == KM::kDrop ? KiuMenuAs::Drop
+                                   : KiuMenuAs::Parts;
+    }
+    // Words: quads of no model, over everything. (Flat too: DrawKiuMenu.)
+    const auto& om = regs.framebuffer.output_merger;
+    if (side.words.empty() || om.depth_test_enable != 0 || om.alphablend_enable == 0 ||
+        regs.pipeline.num_vertices % 6 != 0) {
+        return KiuMenuAs::Game;
+    }
+    part = KM::kLeave;
+    return KiuMenuAs::Parts;
+}
+
+bool RasterizerVulkan::IsKiuVeil() const {
+    const auto& om = regs.framebuffer.output_merger;
+    if (vertex_batch.size() != 6 || regs.texturing.main_config.texture0_enable != 0 ||
+        om.depth_test_enable != 0 || om.alphablend_enable == 0 ||
+        std::bit_cast<u32>(om.alpha_blending) != VideoCore::KiuHudApart::kVeilBlend) {
+        return false;
+    }
+    int plain = 0;
+    for (const auto& stage : regs.texturing.GetTevStages()) {
+        if (stage.modifiers_raw != 0 || stage.ops_raw != 0) {
+            return false;
+        }
+        if (stage.sources_raw == VideoCore::KiuHudApart::kVeilSources) {
+            ++plain;
+        } else if (stage.sources_raw != VideoCore::KiuHudApart::kStagePasses) {
+            return false;
+        }
+    }
+    const auto& c = vertex_batch.front().color;
+    return plain == 1 &&
+           std::all_of(vertex_batch.begin(), vertex_batch.end(), [&](const HardwareVertex& v) {
+               return v.color.x == c.x && v.color.y == c.y && v.color.z == c.z &&
+                      v.color.w == c.w &&
+                      VideoCore::Immersive::IsWholePassCorner(v.position.x, v.position.y,
+                                                              v.position.w);
+           });
+}
+
+bool RasterizerVulkan::MayBeKiuFade() const {
+    const auto& om = regs.framebuffer.output_merger;
+    return VideoCore::KiuMenu::MayBeFade(
+        {.vertices = regs.pipeline.num_vertices,
+         .textured = regs.texturing.main_config.texture0_enable != 0,
+         .depth_test = om.depth_test_enable != 0,
+         .blended = om.alphablend_enable != 0,
+         .blend = std::bit_cast<u32>(om.alpha_blending),
+         .sources = regs.texturing.tev_stage0.sources_raw});
+}
+
+namespace {
+/// Where some vertices are on a screen this wide.
+template <class Vertex>
+VideoCore::KiuMenu::Box BoxOf(const Vertex* from, std::size_t count, float screen) {
+    namespace KM = VideoCore::KiuMenu;
+    KM::Box b{1e9f, 1e9f, -1e9f, -1e9f};
+    for (std::size_t k = 0; k < count; ++k) {
+        const auto& v = from[k].position;
+        const KM::Point p = KM::PixelOf({v.x, v.y, v.w}, screen);
+        b = {std::min(b.x0, p.x), std::min(b.y0, p.y), std::max(b.x1, p.x), std::max(b.y1, p.y)};
+    }
+    return b;
+}
+
+/// A letter's quad again, dark, under itself on all sides.
+template <class Vertex>
+void Edge(std::vector<Vertex>& out, const Vertex* quad, std::size_t count,
+          const VideoCore::KiuMenu::Place& place, float screen, float wide, bool light = false) {
+    namespace KM = VideoCore::KiuMenu;
+    constexpr float kFar = 0.55f;
+    for (const auto& [x, y] : {std::pair{-kFar, 0.0f},
+                               {kFar, 0.0f},
+                               {0.0f, -kFar},
+                               {0.0f, kFar},
+                               {-kFar, -kFar},
+                               {kFar, -kFar},
+                               {-kFar, kFar},
+                               {kFar, kFar},
+                               {0.0f, 2.0f * kFar}}) {
+        KM::Place to = place;
+        to.at.x += x;
+        to.at.y += y;
+        for (std::size_t k = 0; k < count; ++k) {
+            Vertex v = quad[k];
+            const KM::Clip c =
+                KM::Put({v.position.x, v.position.y, v.position.w}, to, screen, wide);
+            v.position.x = c.x;
+            v.position.y = c.y;
+            v.color.x = v.color.y = v.color.z = light ? 1.0f : 0.0f;
+            out.push_back(v);
+        }
+    }
+}
+
+/// The vertex so far from one to another.
+template <class Vertex>
+Vertex Between(const Vertex& a, const Vertex& b, float t) {
+    Vertex v = a;
+    const auto to = [&](auto Vertex::* of) { v.*of = a.*of * (1.0f - t) + b.*of * t; };
+    to(&Vertex::position);
+    to(&Vertex::color);
+    to(&Vertex::tex_coord0);
+    to(&Vertex::tex_coord1);
+    to(&Vertex::tex_coord2);
+    return v;
+}
+
+/// What of a quad, flat on the screen, is in the part's clip.
+template <class Vertex>
+std::vector<Vertex> InClip(const Vertex* quad, std::size_t count,
+                           const VideoCore::KiuMenu::Part& part, float screen) {
+    namespace KM = VideoCore::KiuMenu;
+    std::vector<Vertex> out;
+    const auto cut = [&](const KM::Box& clip) {
+        const auto outline = KM::Outline(clip, part.round);
+        for (std::size_t i = 0; i + 3 <= count; i += 3) {
+            const auto some = KM::Cut(
+                quad + i, outline,
+                [screen](const Vertex& v) {
+                    return KM::PixelOf({v.position.x, v.position.y, v.position.w}, screen);
+                },
+                Between<Vertex>);
+            out.insert(out.end(), some.begin(), some.end());
+        }
+    };
+    cut(part.clip);
+    std::ranges::for_each(part.more, cut);
+    return out;
+}
+} // namespace
+
+void RasterizerVulkan::EdgeKiuFilmWords() {
+    namespace KM = VideoCore::KiuMenu;
+    constexpr std::size_t kQuad = 6; // the shadow's, then the line's
+    if (vertex_batch.size() != 2 * kQuad) {
+        return;
+    }
+    const KM::Place place{
+        .scale = VideoCore::KiuHud::kFilmWordsSize,
+        .at = {VideoCore::KiuHud::kFilmWordsLeft, VideoCore::KiuHud::kFilmWordsTop}};
+    for (HardwareVertex& v : vertex_batch) {
+        const KM::Clip c =
+            KM::Put({v.position.x, v.position.y, v.position.w}, place, KM::kTopWide, 1.0f);
+        v.position.x = c.x;
+        v.position.y = c.y;
+    }
+    std::vector<HardwareVertex> edges;
+    Edge(edges, &vertex_batch[kQuad], kQuad, KM::Place{}, KM::kTopWide, 1.0f);
+    vertex_batch.insert(vertex_batch.begin(), edges.begin(), edges.end());
+}
+
+void RasterizerVulkan::FadeKiuFilmTitle() {
+    namespace KM = VideoCore::KiuMenu;
+    float left = 1e9f, foot = -1e9f;
+    for (const HardwareVertex& v : vertex_batch) {
+        const KM::Point at = KM::PixelOf({v.position.x, v.position.y, v.position.w}, KM::kTopWide);
+        left = std::min(left, at.x);
+        foot = std::max(foot, at.y);
+    }
+    if (VideoCore::KiuHud::InTitleCorner(left, foot)) {
+        const float there = VideoCore::KiuHud2::g_live.quit.load(std::memory_order_relaxed);
+        for (HardwareVertex& v : vertex_batch) {
+            v.color.w *= there;
+        }
+    }
+}
+
+void RasterizerVulkan::NoteKiuFade() {
+    namespace KM = VideoCore::KiuMenu;
+    if (MayBeKiuFade() &&
+        Pica::f24::FromRaw(regs.rasterizer.viewport_size_y).ToFloat32() * 2.0f == KM::kBottomWide &&
+        KM::Covers(BoxOf(vertex_batch.data(), vertex_batch.size(), KM::kBottomWide),
+                   KM::kBottomWide)) {
+        kiu_fade_drawn *= static_cast<float>(regs.texturing.tev_stage0.const_a.Value()) / 255.0f;
+    }
+}
+
+void RasterizerVulkan::LightKiuPlate() {
+    namespace KM = VideoCore::KiuMenu;
+    const auto at = KM::g_live.Pointed(KM::Live::Clock::now());
+    if (!at) {
+        return;
+    }
+    constexpr std::size_t kQuad = 6;
+    std::vector<KM::Slice> slices;
+    for (std::size_t i = 0; i + kQuad <= vertex_batch.size(); i += kQuad) {
+        const auto& c = vertex_batch[i].color;
+        slices.push_back(
+            {BoxOf(&vertex_batch[i], kQuad, KM::kBottomWide), KM::IsPale({c.x, c.y, c.z})});
+    }
+    const auto [first, count] = KM::PlateAt(slices, *at);
+    for (std::size_t k = first * kQuad; k < (first + count) * kQuad; ++k) {
+        auto& c = vertex_batch[k].color;
+        c = {KM::kPlateLit.r, KM::kPlateLit.g, KM::kPlateLit.b, c.w};
+    }
+}
+
+void RasterizerVulkan::DrawKiuMenu() {
+    namespace KM = VideoCore::KiuMenu;
+    int part = 0;
+    const KiuMenuAs as = AsKiuMenu(part);
+    if (as != KiuMenuAs::Parts) {
+        if (as == KiuMenuAs::Drop) {
+            vertex_batch.clear();
+        } else if (as == KiuMenuAs::Fade) {
+            FadeKiuMenu();
+        }
+        return;
+    }
+    const std::shared_ptr<const KM::Table> table = KM::g_live.Get();
+    const bool bottom =
+        Pica::f24::FromRaw(regs.rasterizer.viewport_size_y).ToFloat32() * 2.0f == KM::kBottomWide;
+    const float screen = bottom ? KM::kBottomWide : KM::kTopWide;
+    const bool words = part == KM::kLeave;
+    std::shared_ptr<const std::vector<KM::Shape>> last;
+    const auto there = [&](int one) {
+        if (one < 0) {
+            return true;
+        }
+        const KM::Part& p = table->parts[static_cast<std::size_t>(one)];
+        if (p.with == KM::kLeave && p.unless == KM::kLeave && p.also == KM::kLeave) {
+            return true;
+        }
+        if (!last) {
+            last = KM::g_live.Shapes();
+        }
+        return KM::There(p, last.get(), table->wide);
+    };
+    if (!words && !there(part)) {
+        part = table->parts[static_cast<std::size_t>(part)].other;
+        if (part < 0 || !there(part)) {
+            vertex_batch.clear();
+            return;
+        }
+    }
+    const auto box_of = [&](std::size_t from, std::size_t count) {
+        return BoxOf(&vertex_batch[from], count, screen);
+    };
+    const auto middle_of = [](const KM::Box& b) {
+        return KM::Point{0.5f * (b.x0 + b.x1), 0.5f * (b.y0 + b.y1)};
+    };
+    KM::Point shift;
+    std::size_t each = 0; // vertices of a piece
+    if (!words) {
+        const KM::Part& p = table->parts[static_cast<std::size_t>(part)];
+        if (bottom && p.asks) {
+            const KM::Box box = box_of(0, vertex_batch.size());
+            const bool dim = KM::Covers(box, screen);
+            const bool there = !dim && !KM::Beside(box, screen);
+            if (part == table->unknown) {
+                kiu_unknown_asks |= dim;
+                if (there && !kiu_unknown_asks) {
+                    KM::g_live.lost.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (!there || (part == table->unknown && !kiu_unknown_asks)) {
+                vertex_batch.clear();
+                return;
+            }
+            std::vector<HardwareVertex> box_batch = std::move(vertex_batch);
+            BeginKiuQuestion(*table, part);
+            vertex_batch = std::move(box_batch);
+        }
+        each = p.Moves() ? static_cast<std::size_t>(p.each) : 0;
+        if (p.Moves() && each == 0) {
+            shift = p.Shift(middle_of(box_of(0, vertex_batch.size())));
+        }
+    }
+    if (!words) {
+        if (const KM::Box& even = table->parts[static_cast<std::size_t>(part)].even;
+            even.x1 > even.x0) {
+            vertex_batch = KM::EvenOut(
+                vertex_batch.data(), vertex_batch.size(), even,
+                [screen](const HardwareVertex& v) {
+                    return KM::PixelOf({v.position.x, v.position.y, v.position.w}, screen);
+                },
+                Between<HardwareVertex>,
+                [](const HardwareVertex& v) {
+                    return KM::Point{v.tex_coord0.x, v.tex_coord0.y};
+                },
+                [](HardwareVertex& v, KM::Point uv) { v.tex_coord0 = {uv.x, uv.y}; });
+        }
+    }
+    const std::size_t step = words ? 6 : each != 0 ? each : 3;
+    std::vector<HardwareVertex> game, edges, made;
+    bool pale = false;
+    std::vector<KM::Shape> shapes;
+    made.reserve(vertex_batch.size());
+    const auto draw = [&] { // what is made so far, in place of vertex_batch
+        const bool some = !made.empty();
+        if (!words && some && table->parts[static_cast<std::size_t>(part)].solid) {
+            const std::vector<HardwareVertex> once = made;
+            made.insert(made.end(), once.begin(), once.end());
+            made.insert(made.end(), once.begin(), once.end());
+        }
+        vertex_batch = std::move(edges);
+        vertex_batch.insert(vertex_batch.end(), made.begin(), made.end());
+        edges.clear();
+        made.clear();
+        kiu_menu_clip.reset();
+        if (!words && some) {
+            // (One cut to several boxes is cut already: its scissor would keep the first only.)
+            if (const KM::Part& at = table->parts[static_cast<std::size_t>(part)];
+                at.Clips() && !(at.cut && !at.more.empty())) {
+                const KM::Point a = at.place.To({at.clip.x0, at.clip.y0});
+                const KM::Point b = at.place.To({at.clip.x1, at.clip.y1});
+                kiu_menu_clip = KM::Box{a.x, a.y, b.x, b.y};
+            }
+        }
+        const u32 color = regs.framebuffer.framebuffer.GetColorBufferPhysicalAddress();
+        const bool first = bottom || kiu_menu.IsFirst(color);
+        if (some &&
+            (first || !VideoCore::DepthShift::g_top_mono.load(std::memory_order_relaxed))) {
+            if (first) {
+                auto& all = kiu_menu.Shapes();
+                all.insert(all.end(), shapes.begin(), shapes.end());
+            }
+            const auto last = regs.texturing.tev_stage5;
+            kiu_menu_by_color = KiuMenuLayer::CoverByColor(regs, pale);
+            kiu_menu_draw = true;
+            Draw(false, false);
+            kiu_menu_draw = false;
+            regs.texturing.tev_stage5 = last;
+        }
+        shapes.clear();
+    };
+    if (words && bottom && kiu_question != KM::kLeave) {
+        LightKiuPlate();
+    }
+    std::size_t again = 0; // a quad that is there twice: the line to look on from
+    for (std::size_t i = 0; i + step <= vertex_batch.size(); i += again != 0 ? 0 : step) {
+        const std::size_t from = std::exchange(again, 0);
+        int to = part;
+        KM::Box quad;
+        if (words) {
+            bool flat = true;
+            for (std::size_t k = 0; k < step; ++k) {
+                flat &= std::abs(vertex_batch[i + k].position.w - 1.0f) < 1e-3f;
+            }
+            quad = box_of(i, step);
+            const auto& side = bottom ? table->bottom : table->top;
+            if (bottom && kiu_question != KM::kLeave &&
+                kiu_question < static_cast<int>(table->parts.size())) {
+                to = flat ? table->AskedPart(kiu_question, quad) : KM::kLeave;
+            } else {
+                const auto it = std::find_if(
+                    side.words.begin() + static_cast<std::ptrdiff_t>(from), side.words.end(),
+                    [&](const KM::Words& w) { return w.Has(quad) && there(w.part); });
+                if (flat && it != side.words.end() && it->also) {
+                    again = static_cast<std::size_t>(it - side.words.begin()) + 1;
+                }
+                to = flat && it != side.words.end() ? it->part : KM::kLeave;
+                if (bottom && from == 0) {
+                    to = kiu_under.Of(*table, to, quad);
+                }
+                if (bottom && flat && it != side.words.end() && it->asks != KM::kLeave &&
+                    kiu_under.Ready(*table)) {
+                    kiu_question = it->asks;
+                }
+            }
+        }
+        if (to == KM::kLeave) {
+            game.insert(game.end(), vertex_batch.begin() + i, vertex_batch.begin() + i + step);
+        }
+        if (to < 0) {
+            continue;
+        }
+        const KM::Part& at = table->parts[static_cast<std::size_t>(to)];
+        if (words && bottom && at.asks) {
+            if (KM::Covers(quad, screen) || KM::Beside(quad, screen)) {
+                continue;
+            }
+            if (!kiu_dimmed) {
+                std::vector<HardwareVertex> batch = std::move(vertex_batch);
+                draw();
+                BeginKiuQuestion(*table, to);
+                vertex_batch = std::move(batch);
+                LightKiuPlate(); // its answers may come with its paper
+            }
+        }
+        if (!words && at.no_lines && KM::IsLine(box_of(i, step))) {
+            continue;
+        }
+        if (words && at.centred && !KM::OfPaper(quad)) {
+            kiu_lines.Add(quad);
+        }
+        const KM::Box* block = nullptr;
+        if (words && at.middle >= 0.0f) {
+            kiu_blocks.Add(table->menu, to, quad);
+            block = kiu_blocks.Of(table->menu, to);
+            if (!block) {
+                continue; // where it goes is known in the next picture
+            }
+        }
+        if (at.onscreen) {
+            const KM::Box b = words ? quad : box_of(0, vertex_batch.size());
+            if (KM::Beside(b, screen)) {
+                continue;
+            }
+        }
+        if (at.under && !bottom) { // the game's picture is 400 from -1 to 1, ours as wide as it is
+            for (std::size_t k = 0; k < step; ++k) {
+                HardwareVertex v = vertex_batch[i + k];
+                const KM::Clip c = KM::Put({v.position.x, v.position.y, v.position.w}, at.place,
+                                           screen, table->wide);
+                v.position.x = c.x;
+                v.position.y = c.y * table->wide;
+                game.push_back(v);
+            }
+            continue;
+        }
+        const HardwareVertex* piece = &vertex_batch[i];
+        std::size_t count = step;
+        std::vector<HardwareVertex> tile, cut;
+        if (words && at.beyond > 0.0f) {
+            tile.assign(piece, piece + count);
+            KM::Beyond(
+                std::span{tile}, quad, at.beyond, screen,
+                [screen](const HardwareVertex& v) {
+                    return std::pair{
+                        KM::PixelOf({v.position.x, v.position.y, v.position.w}, screen),
+                        KM::Point{v.tex_coord0.x, v.tex_coord0.y}};
+                },
+                [screen](HardwareVertex& v, KM::Point to, KM::Point uv) {
+                    v.position.y = v.position.w * (1.0f - 2.0f * to.x / screen);
+                    v.tex_coord0 = {uv.x, uv.y};
+                });
+            piece = tile.data();
+        }
+        if (at.tiles) {
+            if (tile.empty()) {
+                tile.assign(piece, piece + count);
+            }
+            const auto& sheet = regs.texturing.texture0;
+            for (std::size_t k = 0; k + 3 <= count; k += 3) {
+                KM::Point uv[3];
+                for (std::size_t n = 0; n < 3; ++n) {
+                    uv[n] = {tile[k + n].tex_coord0.x, tile[k + n].tex_coord0.y};
+                }
+                KM::InTile(uv, static_cast<float>(sheet.width), static_cast<float>(sheet.height),
+                           words ? 1.0f : 0.5f);
+                for (std::size_t n = 0; n < 3; ++n) {
+                    tile[k + n].tex_coord0 = {uv[n].x, uv[n].y};
+                }
+            }
+            piece = tile.data();
+        }
+        if ((words || at.cut) && at.Clips()) {
+            cut = InClip(piece, count, at, screen);
+            if (cut.empty()) {
+                continue;
+            }
+            piece = cut.data();
+            count = cut.size();
+        }
+        if (words && table->panel && !at.asks && !at.ends && KM::AtEdge(quad, screen)) {
+            cut = KM::SoftEdge(
+                piece, count, quad, screen,
+                [screen](const HardwareVertex& v) {
+                    return KM::PixelOf({v.position.x, v.position.y, v.position.w}, screen);
+                },
+                Between<HardwareVertex>,
+                [](HardwareVertex& v, float there) { v.color.w *= there; });
+            piece = cut.data();
+            count = cut.size();
+        }
+        if (words) {
+            shift = {}; // the last word's isn't this one's
+        }
+        if (at.Moves() && (words || each != 0)) {
+            shift = at.Shift(middle_of(words ? quad : box_of(i, step)));
+        }
+        if (words && at.before >= 0) {
+            constexpr float kGap = 5.0f; // as between two words
+            const float end = at.place.To({at.right, 0.0f}).x;
+            const auto drawn = KM::g_live.Shapes();
+            const float left =
+                drawn ? KM::LeftOf(*drawn, at.before, KM::kTopWide * table->wide) : 0.0f;
+            shift.x = left - kGap - end;
+        } else if (words && at.centred) {
+            shift = {KM::OfPaper(quad) ? 0.0f : at.place.scale * kiu_lines.Off(quad), 0.0f};
+        }
+        KM::Place place =
+            block ? KM::Middled(at.place, *block, at.middle, KM::kTopWide * table->wide, at.room)
+                  : at.place;
+        place.at.x += shift.x;
+        place.at.y += shift.y;
+        pale = words && at.pale;
+        if (words && at.edge) {
+            Edge(edges, piece, count, place, screen, table->wide, at.light);
+        }
+        const std::size_t begins = made.size();
+        const bool paper = words && at.asks && KM::OfPaper(quad);
+        for (std::size_t k = 0; k < count; ++k) {
+            HardwareVertex v = piece[k];
+            if (paper && at.wider > 0.0f) { // y goes to the left (kiu_menu.h Clip)
+                const float x = KM::PixelOf({v.position.x, v.position.y, v.position.w}, screen).x;
+                v.position.y =
+                    v.position.w * (1.0f - 2.0f * KM::Wider(x, at.wider) / screen);
+            }
+            if (at.row >= 0.0f && !words) {
+                v.tex_coord0.y = at.row;
+            }
+            const KM::Clip c =
+                KM::Put({v.position.x, v.position.y, v.position.w}, place, screen, table->wide);
+            v.position.x = c.x;
+            v.position.y = c.y;
+            made.push_back(v);
+            if (k % 3 == 0) {
+                shapes.push_back({.part = to, .shift = shift});
+            }
+            shapes.back().p[k % 3] = KM::PixelOf(c, KM::kTopWide * table->wide);
+            if (k % 3 == 2 && place.Mirrors()) { // mirrored: keep its front to the front
+                std::swap(made[made.size() - 1], made[made.size() - 2]);
+            }
+        }
+        if (paper && at.solid) {
+            const std::vector<HardwareVertex> once(
+                made.begin() + static_cast<std::ptrdiff_t>(begins), made.end());
+            made.insert(made.end(), once.begin(), once.end());
+            made.insert(made.end(), once.begin(), once.end());
+        }
+    }
+    draw();
+    vertex_batch = std::move(game);
+}
+
+void RasterizerVulkan::BeginKiuQuestion(const VideoCore::KiuMenu::Table& table, int part) {
+    if (std::exchange(kiu_dimmed, true)) {
+        return;
+    }
+    kiu_question = part; // the box's paper, first of all
+    vertex_batch.clear();
+    for (const auto& [x, y] : {std::pair{-1.0f, -1.0f}, {1.0f, -1.0f}, {1.0f, 1.0f},
+                               {-1.0f, -1.0f}, {1.0f, 1.0f}, {-1.0f, 1.0f}}) {
+        HardwareVertex& v = vertex_batch.emplace_back(HardwareVertex{});
+        v.position = {x, y, -0.5f, 1.0f};
+        v.color = {0.0f, 0.0f, 0.0f, 1.0f};
+        v.normquat = {0.0f, 0.0f, 0.0f, 1.0f};
+    }
+    const std::vector<HardwareVertex> quad = vertex_batch;
+    const auto merger = regs.framebuffer.output_merger;
+    const auto cull = regs.rasterizer.cull_mode.Value();
+    auto& om = regs.framebuffer.output_merger;
+    om.alphablend_enable.Assign(1);
+    om.alpha_test.enable.Assign(0);
+    om.stencil_test.enable.Assign(0);
+    om.depth_test_enable.Assign(0);
+    om.depth_write_enable.Assign(0);
+    const float leaves = VideoCore::KiuMenu::AskLeaves(
+        kiu_dims + 1, table.parts[static_cast<std::size_t>(part)].leaves);
+    om.blend_const.a.Assign(static_cast<u8>(std::lround(255.0f * leaves)));
+    // In the room the world is a picture of its own (frame_xr/app.cpp), in linear light.
+    VideoCore::KiuMenu::g_live.darker.store(table.panel ? 1.0f - std::pow(leaves, 2.2f) : 0.0f,
+                                            std::memory_order_relaxed);
+    regs.rasterizer.cull_mode.Assign(Pica::RasterizerRegs::CullMode::KeepAll);
+    kiu_menu_clip.reset();
+    kiu_menu_by_color = KiuMenuLayer::ByColor::No;
+    kiu_menu_draw = true;
+    // Floating, there is no picture behind it to darken: the parts alone, of both screens.
+    for (const auto layer : {KiuMenuLayer::First, KiuMenuLayer::Other, KiuMenuLayer::Bottom}) {
+        if (table.panel ? kiu_menu.Has(layer) : layer == KiuMenuLayer::Bottom) {
+            kiu_menu_dim = layer;
+            vertex_batch = quad;
+            Draw(false, false);
+        }
+    }
+    kiu_menu_dim.reset();
+    kiu_menu_draw = false;
+    regs.rasterizer.cull_mode.Assign(cull);
+    regs.framebuffer.output_merger = merger;
+    if (kiu_menu.Has(KiuMenuLayer::Bottom)) { // the page's pieces were moved, the box is over all
+        kiu_menu.ClearDepth(runtime);
+    }
+}
+
+void RasterizerVulkan::FadeKiuMenu() {
+    namespace KM = VideoCore::KiuMenu;
+    const std::shared_ptr<const KM::Table> table = KM::g_live.Get();
+    const bool bottom =
+        Pica::f24::FromRaw(regs.rasterizer.viewport_size_y).ToFloat32() * 2.0f == KM::kBottomWide;
+    const float screen = bottom ? KM::kBottomWide : KM::kTopWide;
+    if (!table || !KM::Covers(BoxOf(vertex_batch.data(), vertex_batch.size(), screen), screen)) {
+        return;
+    }
+    // From -1 to 1 is all of our picture too. (A draw takes the triangles.)
+    std::vector<HardwareVertex> game = vertex_batch;
+    kiu_menu_clip.reset();
+    kiu_menu_by_color = KiuMenuLayer::ByColor::No;
+    kiu_menu_draw = kiu_menu_fade = true;
+    Draw(false, false);
+    kiu_menu_draw = kiu_menu_fade = false;
+    vertex_batch = std::move(game);
+    if (!bottom && !table->battle) { // the game's is as much narrower, and there is more of it
+        for (HardwareVertex& v : vertex_batch) {
+            v.position.y *= table->wide;
+        }
+    }
 }
 
 void RasterizerVulkan::NoteKiuPowersDraw() {
@@ -1152,6 +1917,92 @@ void RasterizerVulkan::KiuSkyKeep(bool is_indexed) {
     }
 }
 
+// A test aid (AZAHARFRAME_DRAW_KINDS=1): each kind of draw when it comes for the first time, and
+// every second how many of each there were.
+static void NoteDrawKind(const PipelineInfo& info, const Pica::RegsInternal& regs, bool accelerate,
+                         u32 vertices, u32 width, u32 height, u64 instance_hash) {
+    struct Kind {
+        u32 number, draws, most;
+        u64 total;
+        s64 seen;
+    };
+    static std::unordered_map<u64, Kind> kinds;
+    static auto since = std::chrono::steady_clock::now();
+    static s64 second = 0;
+    const auto& tex = regs.texturing;
+    const auto& om = regs.framebuffer.output_merger;
+    u64 key = instance_hash;
+    for (const u64 id : info.state.shader_ids) {
+        key = Common::HashCombine(key, id);
+    }
+    const auto units = tex.GetTextures();
+    for (const auto& unit : units) {
+        if (unit.enabled) {
+            key = Common::HashCombine(key, static_cast<u64>(unit.config.width) << 40 |
+                                               static_cast<u64>(unit.config.height) << 20 |
+                                               static_cast<u64>(unit.format) << 8 |
+                                               static_cast<u64>(unit.config.type.Value()));
+        }
+    }
+    key = Common::HashCombine(key, static_cast<u64>(width) << 32 | height);
+    auto [it, is_new] = kinds.try_emplace(key, Kind{static_cast<u32>(kinds.size()), 0, 0, 0, 0});
+    Kind& k = it->second;
+    if (is_new || second - k.seen > 20) {
+        std::string t;
+        for (u32 i = 0; i < 3; ++i) {
+            if (units[i].enabled) {
+                t += fmt::format(" t{} {:08X} {}x{} f{} type{} wrap{}{} filter{}{}{} lod{}-{} bias{}",
+                                 i, units[i].config.GetPhysicalAddress(),
+                                 units[i].config.width.Value(), units[i].config.height.Value(),
+                                 static_cast<u32>(units[i].format),
+                                 static_cast<u32>(units[i].config.type.Value()),
+                                 static_cast<u32>(units[i].config.wrap_s.Value()),
+                                 static_cast<u32>(units[i].config.wrap_t.Value()),
+                                 static_cast<u32>(units[i].config.mag_filter.Value()),
+                                 static_cast<u32>(units[i].config.min_filter.Value()),
+                                 static_cast<u32>(units[i].config.mip_filter.Value()),
+                                 units[i].config.lod.min_level.Value(),
+                                 units[i].config.lod.max_level.Value(),
+                                 units[i].config.lod.bias.Value());
+            }
+        }
+        LOG_INFO(Render_Vulkan,
+                 "kinds: {} #{}: vs {:016X} gs {:016X} fs {:016X} {} verts {} topo {} into {}x{} "
+                 "colour {:08X} depth {:08X} | blend {} test {} write {} func {} stencil {} alpha "
+                 "{} | light {} fog {} proctex {} shadow {} cull {}{}",
+                 is_new ? "new" : "back", k.number, info.state.shader_ids[0],
+                 info.state.shader_ids[2], info.state.shader_ids[1],
+                 accelerate ? "gpu" : "cpu", vertices,
+                 static_cast<u32>(regs.pipeline.triangle_topology.Value()), width, height,
+                 regs.framebuffer.framebuffer.GetColorBufferPhysicalAddress(),
+                 regs.framebuffer.framebuffer.GetDepthBufferPhysicalAddress(),
+                 om.alphablend_enable.Value(), om.depth_test_enable.Value(),
+                 om.depth_write_enable.Value(), static_cast<u32>(om.depth_test_func.Value()),
+                 om.stencil_test.enable.Value(), om.alpha_test.enable.Value(),
+                 regs.lighting.disable.Value() == 0, static_cast<u32>(tex.fog_mode.Value()),
+                 tex.main_config.texture3_enable.Value(), regs.framebuffer.IsShadowRendering(),
+                 static_cast<u32>(regs.rasterizer.cull_mode.Value()), t);
+    }
+    k.seen = second;
+    ++k.draws;
+    k.total += vertices;
+    k.most = std::max(k.most, vertices);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - since >= std::chrono::seconds(1)) {
+        std::string all;
+        for (auto& [_, kind] : kinds) {
+            if (kind.draws != 0) {
+                all += fmt::format(" {}:{}/{}", kind.number, kind.draws, kind.total);
+                kind.draws = 0;
+                kind.total = 0;
+            }
+        }
+        LOG_INFO(Render_Vulkan, "kinds: second{}", all);
+        since = now;
+        ++second;
+    }
+}
+
 bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     MICROPROFILE_SCOPE(Vulkan_Drawing);
     // AzaharFrame kiugrid: the test aid AZAHARFRAME_KIU_HIDE_TEX leaves these textures' draws out.
@@ -1170,8 +2021,22 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         return true;
     }
     // AzaharFrame kiuhs3a: HUD Opacity: another draw, or another target, after the pieces.
-    const bool hud_fades = !accelerate && hud_piece.Fades();
     const u32 color_address = regs.framebuffer.framebuffer.GetColorBufferPhysicalAddress();
+    // AzaharVR: a battle's 2D into its own picture, once for both eyes (kiu_hud_apart.h).
+    using HudTake = KiuHudLayer::Take;
+    const bool hud_draw = !accelerate && std::exchange(hud_apart, false) && !kiu_menu_draw;
+    const HudTake hud_take =
+        hud_draw ? kiu_hud_layer.Ask(VideoCore::KiuHudApart::g_live.Takes(), color_address)
+                 : HudTake::No;
+    const bool hud_taken = hud_take == HudTake::Yes;
+    if (hud_draw && VideoCore::Immersive::g_draw_log.load(std::memory_order_relaxed)) {
+        LOG_INFO(Render, "kiu hud: apart: {} at {:08X}",
+                 hud_taken                 ? "taken"
+                 : hud_take == HudTake::No ? "left in the picture"
+                                           : "the other eye's, dropped",
+                 color_address);
+    }
+    const bool hud_fades = !accelerate && hud_piece.Fades() && hud_take == HudTake::No;
     if (kiu_hud_fade.Active() && !(hud_fades && kiu_hud_fade.On(color_address))) {
         if (VideoCore::Immersive::g_draw_log.load(std::memory_order_relaxed)) {
             LOG_INFO(Render, "kiu draw: the HUD's fade ends");
@@ -1179,18 +2044,44 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         kiu_hud_fade.Finish();
     }
     SyncDrawState();
-    if (accelerate && is_indexed &&
-        VideoCore::KiuPowers::g_live.strip.load(std::memory_order_relaxed)) { // kiupowers
+    if (hud_take == HudTake::Drop) { // after what the registers said: the next draw goes by it too
+        vertex_batch.clear();
+        return true;
+    }
+    if (kiu_hud_layer.Open() && !kiu_menu_draw &&
+        Pica::f24::FromRaw(regs.rasterizer.viewport_size_y).ToFloat32() * 2.0f ==
+            VideoCore::KiuMenu::kTopWide) { // AzaharVR: a fade, a veil
+        if (MayBeKiuFade()) {
+            const auto& stage = regs.texturing.tev_stage0;
+            const auto share = [](u32 v) { return static_cast<float>(v) / 255.0f; };
+            kiu_hud_layer.Fade(color_address, share(stage.const_a.Value()),
+                               {share(stage.const_r.Value()), share(stage.const_g.Value()),
+                                share(stage.const_b.Value())});
+        } else if (!accelerate && IsKiuVeil()) {
+            const auto& c = vertex_batch.front().color;
+            kiu_hud_layer.Fade(color_address, 1.0f - c.w, {c.x * c.w, c.y * c.w, c.z * c.w});
+        }
+    }
+    const bool one_screen = VideoCore::KiuOneScreen::g_on.load(std::memory_order_relaxed);
+    // AzaharVR: with a page's part to float while he plays, the 2D's draws come by the CPU.
+    const bool of_ui =
+        accelerate ? is_indexed : !kiu_menu_draw && VideoCore::KiuMenu::g_live.Plays();
+    if (of_ui &&
+        (VideoCore::KiuPowers::g_live.strip.load(std::memory_order_relaxed) ||
+         one_screen)) { // kiupowers
         NoteKiuPowersDraw();
     }
-    if (accelerate && is_indexed &&
-        VideoCore::KiuTalk::g_live.strip.load(std::memory_order_relaxed)) { // kiutalk
+    if (of_ui &&
+        (VideoCore::KiuTalk::g_live.strip.load(std::memory_order_relaxed) ||
+         one_screen)) { // kiutalk
         kiu_talk.Note(regs, memory);
     }
-    if (accelerate && is_indexed &&
-        VideoCore::KiuHud2::g_live.part.load(std::memory_order_relaxed)) { // kiuhud2
+    if (of_ui &&
+        (VideoCore::KiuHud2::g_live.part.load(std::memory_order_relaxed) ||
+         one_screen)) { // kiuhud2
         kiu_hud2.Note(regs, memory);
     }
+    kiu_hud2.NoteBar(regs, memory); // AzaharVR
     if (VideoCore::Immersive::g_draw_log.load(std::memory_order_relaxed)) { // AzaharFrame kiu133
         const auto& om = regs.framebuffer.output_merger;
         const auto& va = regs.pipeline.vertex_attributes;
@@ -1280,18 +2171,73 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         return true;
     }
 
-    const auto draw_rect = fb_helper.DrawRect();
+    auto draw_rect = fb_helper.DrawRect();
     if (draw_rect.GetArea() == 0) {
         return true;
+    }
+    auto scissor_rect = fb_helper.Scissor();
+    if (kiu_menu_draw) { // AzaharVR: into the menu's own picture, all of it
+        using Compare = Pica::FramebufferRegs::CompareFunc;
+        const Compare compare = regs.framebuffer.output_merger.depth_test_func;
+        const bool is_bottom =
+            Pica::f24::FromRaw(regs.rasterizer.viewport_size_y).ToFloat32() * 2.0f ==
+            VideoCore::KiuMenu::kBottomWide;
+        const auto layer =
+            kiu_menu_dim ? *kiu_menu_dim
+            : is_bottom  ? KiuMenuLayer::Bottom
+                      : kiu_menu.LayerOf(fb_color_addr,
+                                         framebuffer->color_id
+                                             ? runtime.GetTrueStereo().EyeOf(
+                                                   res_cache.GetSurface(framebuffer->color_id))
+                                             : -1);
+        if (layer == KiuMenuLayer::None || (kiu_menu_fade && !kiu_menu.Has(layer))) {
+            return true;
+        }
+        framebuffer = kiu_menu.Begin(
+            runtime, framebuffer->Scale(), framebuffer->Samples(),
+            compare == Compare::GreaterThan || compare == Compare::GreaterThanOrEqual, layer);
+        if (!framebuffer || !framebuffer->Handle()) {
+            return true;
+        }
+        draw_rect = {0, framebuffer->RateHeight(), framebuffer->RateWidth(), 0};
+        scissor_rect = {0, static_cast<s32>(framebuffer->RateHeight()),
+                        static_cast<s32>(framebuffer->RateWidth()), 0};
+        if (kiu_menu_dim) {
+            KiuMenuLayer::Darken(pipeline_info.state.blending, !VideoCore::KiuMenu::g_live.Panel());
+        } else if (kiu_menu_fade) {
+            KiuMenuLayer::FadeOver(pipeline_info.state.blending);
+        } else {
+            KiuMenuLayer::SeeThrough(pipeline_info.state.blending, kiu_menu_by_color);
+        }
+        pipeline_info.state.rasterization.flip_viewport.Assign(0);
+        vs_data_dirty |= std::exchange(vs_data.flip_viewport, false);
+    }
+    VideoCore::KiuHudApart::Viewport hud_view;
+    if (hud_taken) { // AzaharVR
+        const KiuHudLayer::Picture& picture = kiu_hud_layer.Begin(runtime);
+        VideoCore::KiuHudApart::Bounds box;
+        for (const HardwareVertex& v : vertex_batch) {
+            box.AddDrawn({v.position.x, v.position.y, v.position.z, v.position.w}, vr_factor,
+                         vr_factor_y);
+        }
+        kiu_hud_layer.Use(box.OnScreen());
+        framebuffer = picture.framebuffer.get();
+        hud_view = VideoCore::KiuHudApart::ViewportFor(picture.rect);
+        draw_rect = {0, framebuffer->RateHeight(), framebuffer->RateWidth(), 0};
+        scissor_rect = {0, static_cast<s32>(framebuffer->RateHeight()),
+                        static_cast<s32>(framebuffer->RateWidth()), 0};
+        pipeline_info.state.rasterization.flip_viewport.Assign(0);
+        vs_data_dirty |= std::exchange(vs_data.flip_viewport, false);
     }
 
     pipeline_info.state.attachments.color = framebuffer->Format(SurfaceType::Color);
     pipeline_info.state.attachments.depth = framebuffer->Format(SurfaceType::Depth);
     renderpass_cache.PrepareDensity(framebuffer, draw_rect); // AzaharVR foveation: may submit
     pipeline_info.density = static_cast<bool>(renderpass_cache.Density(framebuffer));
+    pipeline_info.state.attachments.sample_count = framebuffer->Samples();
 
     // Update scissor uniforms
-    const auto [scissor_x1, scissor_y2, scissor_x2, scissor_y1] = fb_helper.Scissor();
+    const auto [scissor_x1, scissor_y2, scissor_x2, scissor_y1] = scissor_rect;
     if (fs_data.scissor_x1 != scissor_x1 || fs_data.scissor_x2 != scissor_x2 ||
         fs_data.scissor_y1 != scissor_y1 || fs_data.scissor_y2 != scissor_y2) {
 
@@ -1321,7 +2267,35 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     SyncUtilityTextures(framebuffer);
 
     // Sync and bind the shader
-    pipeline_cache.UseFragmentShader(regs, user_config);
+    // AzaharVR: with Z-buffering the viewport applies the PICA depth range, the shader writes no
+    // depth and the GPU can reject hidden fragments early (video_core/draw_savings.h). The same
+    // range goes to the draws made again from pipeline_info (True 3D's right eye, the sky kept).
+    const auto depth_range = VideoCore::DrawSavings::DepthRangeOf(
+        regs.rasterizer, shadow_rendering,
+        instance.GetDriverID() == vk::DriverIdKHR::eMesaTurnip);
+    VideoCore::DrawSavings::Note(depth_range.path);
+    // A draw that writes no colour (a stencil mask, depth-only geometry) still has the scene's
+    // lighting and combiner state set. Unless the alpha test can drop fragments by it, or the
+    // shader writes a shadow map itself, what that state computes goes nowhere: such a draw
+    // gets a shader without it (Azahar RF). No colour attachment is bound for it either, so
+    // nothing drawn again from pipeline_info can turn its colour back on.
+    const auto& alpha_test = regs.framebuffer.output_merger.alpha_test;
+    const bool color_unused =
+        !write_color_fb && !shadow_rendering &&
+        (alpha_test.enable == 0 ||
+         alpha_test.func == Pica::FramebufferRegs::CompareFunc::Always) &&
+        VideoCore::DrawSavings::g_depth_only_shader.load(std::memory_order_relaxed);
+    if (color_unused) {
+        VideoCore::DrawSavings::g_colorless_draws.fetch_add(1, std::memory_order_relaxed);
+    }
+    pipeline_cache.UseFragmentShader(regs, user_config,
+                                     {.depth_from_viewport = depth_range.FromViewport(),
+                                      .color_unused = color_unused,
+                                      .skip_black_lights =
+                                          VideoCore::DrawSavings::g_skip_black_lights.load(
+                                              std::memory_order_relaxed)});
+    pipeline_info.dynamic_info.depth_min = depth_range.min;
+    pipeline_info.dynamic_info.depth_max = depth_range.max;
 
     // Sync the LUTs within the texture buffer
     SyncAndUploadLUTs();
@@ -1330,8 +2304,26 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         vs_data.vr_hud_shift = hud; // Next-gen 3D: HUD Depth, this draw's eye
         vs_data_dirty = true;
     }
+    if (kiu_words_put && framebuffer->color_id) { // AzaharVR
+        NoteKiuWords(res_cache.GetSurface(framebuffer->color_id));
+    }
+    { // Next-gen 3D: True 3D's sky (vr_sky_draw.h)
+        static const bool wanted =
+            VideoCore::SkyDraw::Wanted(std::getenv("AZAHARVR_TRUE3D_SKY"));
+        const u32 vertices = accelerate ? static_cast<u32>(regs.pipeline.num_vertices)
+                                        : static_cast<u32>(vertex_batch.size());
+        sky_draw = wanted && Settings::values.vr_synthetic_3d.GetValue() == 2 &&
+                   using_color_fb && !shadow_rendering &&
+                   sky_pictures.Draw(
+                       fb_color_addr, fb_depth_addr,
+                       regs.framebuffer.output_merger.depth_test_enable.Value() != 0, vertices);
+    }
+    SyncLeftEyeShift(framebuffer); // AzaharVR holo: Window Parallax with True 3D
     UploadUniforms(accelerate);
     // AzaharFrame oot: a draw through the game's patched world camera (vr_immersive.h).
+    if (accelerate && vr_screen_texture) {
+        NoteScreenTexture(); // AzaharVR
+    }
     if (accelerate && vr_world_uniforms) {
         VideoCore::Immersive::OnWorldDraw(vr_world_tan_half_y, vr_world_aspect,
                                           vr_world_far_valid, vr_world_far_ndc,
@@ -1388,8 +2380,8 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                   accelerate && vr_world_uniforms); // Next-gen 3D: before this draw is recorded
     renderpass_cache.BeginRendering(framebuffer, draw_rect);
     active_pass = {
-        .color_addr = using_color_fb ? fb_color_addr : 0u,
-        .depth_addr = using_depth_fb ? fb_depth_addr : 0u,
+        .color_addr = using_color_fb && !kiu_menu_draw && !hud_taken ? fb_color_addr : 0u,
+        .depth_addr = using_depth_fb && !kiu_menu_draw && !hud_taken ? fb_depth_addr : 0u,
         .width = fb_cfg.GetWidth(),
         .height = fb_cfg.GetHeight(),
         .color_format = fb_cfg.color_format,
@@ -1419,9 +2411,34 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         viewport.x + viewport.width,
         viewport.y + viewport.height,
     };
+    if (kiu_menu_draw) { // AzaharVR
+        pipeline_info.dynamic_info.viewport = {0, 0, static_cast<s32>(framebuffer->RateWidth()),
+                                               static_cast<s32>(framebuffer->RateHeight())};
+    }
     pipeline_info.dynamic_info.scissor = draw_rect;
+    if (kiu_menu_draw && kiu_menu_clip) { // the picture is kept turned: x is up it, y to its left
+        const float scale = static_cast<float>(framebuffer->Scale());
+        const u32 wide = framebuffer->RateHeight(), high = framebuffer->RateWidth();
+        const auto at = [scale](float v, u32 most) {
+            return static_cast<u32>(
+                std::lround(std::clamp(v * scale, 0.0f, static_cast<float>(most))));
+        };
+        const auto& c = *kiu_menu_clip;
+        pipeline_info.dynamic_info.scissor = {high - at(c.y1, high), wide - at(c.x0, wide),
+                                              high - at(c.y0, high), wide - at(c.x1, wide)};
+    }
+    if (hud_taken) { // AzaharVR: over black
+        pipeline_info.dynamic_info.viewport = {hud_view.x, hud_view.y, hud_view.x + hud_view.width,
+                                               hud_view.y + hud_view.height};
+        pipeline_info.dynamic_info.scissor = {0, VideoCore::KiuHudApart::kWide,
+                                              VideoCore::KiuHudApart::kHigh, 0};
+    }
     if (kiu_sky_step == VideoCore::KiuSky::Step::Replay) { // AzaharVR: kiu_sky.h
         KiuSkyReplay(pipeline_info.dynamic_info.viewport, draw_rect);
+    }
+
+    if (using_color_fb) {
+        redrawn.Note(fb_color_addr); // AzaharVR
     }
 
     // Draw the vertex batch
@@ -1443,7 +2460,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         if (using_color_fb) {
             kiu_sky_only = false; // AzaharVR: kiu_sky.h
         }
-        if (pipeline_cache.BindPipeline(pipeline_info, true)) {
+        if (pipeline_cache.BindPipeline(pipeline_info, !async_shaders || !MayLeaveOut())) {
             const u32 vertex_count = static_cast<u32>(vertex_batch.size());
             const u32 vertex_size = vertex_count * sizeof(HardwareVertex);
             const auto [buffer, offset, _] = stream_buffer.Map(vertex_size, sizeof(HardwareVertex));
@@ -1461,9 +2478,28 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                 cmdbuf.bindVertexBuffers(0, stream_buffer.Handle(), offset);
                 cmdbuf.draw(vertex_count, 1, 0, 0);
             });
+            if (hud_taken) { // AzaharVR: and over white
+                constexpr u32 kHalf = VideoCore::KiuHudApart::kWide;
+                auto& dynamic = pipeline_info.dynamic_info;
+                dynamic.viewport.top += static_cast<s32>(kHalf);
+                dynamic.viewport.bottom += static_cast<s32>(kHalf);
+                dynamic.scissor = {0, 2 * kHalf, VideoCore::KiuHudApart::kHigh, kHalf};
+                pipeline_cache.BindPipeline(pipeline_info, true);
+                scheduler.Record([vertex_count](vk::CommandBuffer cmdbuf) {
+                    cmdbuf.draw(vertex_count, 1, 0, 0);
+                });
+            }
         }
     }
 
+    static const bool draw_kinds = std::getenv("AZAHARFRAME_DRAW_KINDS") != nullptr;
+    if (draw_kinds) {
+        NoteDrawKind(pipeline_info, regs, accelerate,
+                     accelerate ? regs.pipeline.num_vertices
+                                : static_cast<u32>(vertex_batch.size()),
+                     draw_rect.GetWidth(), draw_rect.GetHeight(),
+                     pipeline_info.state.OptimizedHash(instance));
+    }
     if (succeeded) { // Next-gen 3D: True 3D's right eye
         DrawRightEye(framebuffer, draw_rect);
     }
@@ -1474,6 +2510,8 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
 
 float RasterizerVulkan::HudShiftFor(const Framebuffer* framebuffer, bool right_draw) {
     const s32 hud_depth = Settings::values.vr_hud_depth.GetValue();
+    // AzaharVR: a share of the picture's width: as deep in one wider than the game's own.
+    const float wide = VideoCore::KiuHud::g_wide.factor.load(std::memory_order_relaxed);
     if (hud_depth == 0 || !framebuffer->color_id || framebuffer->shadow_rendering) {
         return 0.0f;
     }
@@ -1489,17 +2527,19 @@ float RasterizerVulkan::HudShiftFor(const Framebuffer* framebuffer, bool right_d
     // The sign of a shift along clip y on the screen (the transfer may flip the picture)
     const float axis = VideoCore::DepthShift::g_top_axis_sign.load(std::memory_order_relaxed);
     if (right_draw) { // True 3D's right eye
-        return axis * VideoCore::HudSpacing::HudDepthShiftNdc(hud_depth, true);
+        return axis * VideoCore::HudSpacing::HudShiftNow(hud_depth, true) / wide;
     }
     auto& stereo = runtime.GetTrueStereo();
     if (VideoCore::DepthShift::g_top_mono.load(std::memory_order_relaxed)) {
         // One picture: only True 3D has a left eye of its own (Depth Shift moves its layers itself)
         const bool true_3d = Settings::values.vr_synthetic_3d.GetValue() == 2 &&
                              Settings::values.factor_3d.GetValue() > 0 && stereo.IsTarget(color);
-        return true_3d ? axis * VideoCore::HudSpacing::HudDepthShiftNdc(hud_depth, false) : 0.0f;
+        return true_3d ? axis * VideoCore::HudSpacing::HudShiftNow(hud_depth, false) / wide
+                       : 0.0f;
     }
     const int eye = stereo.EyeOf(color); // a game that draws both eyes: the buffer's eye
-    return eye < 0 ? 0.0f : axis * VideoCore::HudSpacing::HudDepthShiftNdc(hud_depth, eye == 1);
+    return eye < 0 ? 0.0f
+                   : axis * VideoCore::HudSpacing::HudShiftNow(hud_depth, eye == 1) / wide;
 }
 
 void RasterizerVulkan::EyeSceneProbe(const Framebuffer* framebuffer,
@@ -1517,6 +2557,7 @@ void RasterizerVulkan::EyeSceneProbe(const Framebuffer* framebuffer,
         const bool is_3d_world = depth_tested && (is_world || vertex_count > 6u);
         if (is_3d_world) {
             const u32 weight = std::max<u32>(1u, vertex_count);
+            depth_surface.depth_shown = false; // new 3D depth: this frame's, not the shown one
             if (regs.rasterizer.depthmap_enable == Pica::RasterizerRegs::DepthBuffering::WBuffering) {
                 depth_surface.depth_draws_w += weight;
             } else {
@@ -1568,6 +2609,68 @@ void RasterizerVulkan::EyeSceneProbe(const Framebuffer* framebuffer,
     if (color && framebuffer->depth_id && !framebuffer->shadow_rendering &&
         stereo.IsSource(*color)) {
         scene = {color, &res_cache.GetSurface(framebuffer->depth_id), draw_rect};
+    }
+}
+
+namespace {
+/// True 3D's vertex shift of one eye's worth at 3D Depth `depth_pct`, NDC across (NDC is 2 wide),
+/// its sign on the screen from the transfer's. AZAHARVR_TRUE3D_SIDE=-1 turns it round.
+float TrueThreeDEyeNdc(u32 depth_pct) {
+    static const float side = [] {
+        const char* v = std::getenv("AZAHARVR_TRUE3D_SIDE");
+        return v && std::string_view{v} == "-1" ? -1.0f : 1.0f;
+    }();
+    return 2.0f * VideoCore::DepthShift::kMaxShiftPerEye *
+           (static_cast<float>(std::min(depth_pct, 100u)) / 100.0f) * side *
+           VideoCore::DepthShift::g_top_axis_sign.load(std::memory_order_relaxed);
+}
+} // namespace
+
+void RasterizerVulkan::SyncLeftEyeShift(const Framebuffer* framebuffer) {
+    float shift = 0.0f;
+    parallax_holo = 0.0f;
+    const float holo =
+        std::clamp(VideoCore::DepthShift::g_holo_frame.load(std::memory_order_relaxed), -1.0f, 1.0f);
+    const u32 depth_pct = std::min(Settings::values.factor_3d.GetValue(), 100u);
+    if (holo != 0.0f && Settings::values.vr_synthetic_3d.GetValue() == 2 && depth_pct > 0 &&
+        VideoCore::DepthShift::g_top_mono.load(std::memory_order_relaxed) &&
+        framebuffer->color_id && !framebuffer->shadow_rendering &&
+        framebuffer->color_level == 0) {
+        auto& stereo = runtime.GetTrueStereo();
+        Surface& color = res_cache.GetSurface(framebuffer->color_id);
+        Surface* depth = framebuffer->depth_id ? &res_cache.GetSurface(framebuffer->depth_id)
+                                               : nullptr;
+        // The draws DrawRightEye draws again, less the passes over a right eye (no shift there)
+        bool reads_right = false;
+        for (const EyeUnitBound& unit : eye_units) {
+            reads_right |= unit.surface && unit.surface != &color && stereo.Fresh(*unit.surface);
+        }
+        const bool target = stereo.IsTarget(color) || (reads_right && eye_units_ok);
+        const bool post_process_reads_right =
+            reads_right && (!depth || !regs.framebuffer.output_merger.depth_test_enable.Value());
+        if (target && !post_process_reads_right) {
+            parallax_holo = holo;
+            shift = holo * TrueThreeDEyeNdc(depth_pct);
+            const bool draw_wbuffer = regs.rasterizer.depthmap_enable ==
+                                      Pica::RasterizerRegs::DepthBuffering::WBuffering;
+            const auto set = [this](float& field, float value) {
+                if (field != value) {
+                    field = value;
+                    vs_data_dirty = true;
+                }
+            };
+            set(vs_data.vr_eye_conv,
+                sky_draw ? 0.0f : runtime.GetDepthShift().Convergence(draw_wbuffer));
+            set(vs_data.vr_eye_reversed,
+                depth && VideoCore::DepthShift::Reversed(depth->sky_clear_depth) ? 1.0f : 0.0f);
+            set(vs_data.vr_eye_depth_scale, fs_data.depth_scale);
+            set(vs_data.vr_eye_depth_offset, fs_data.depth_offset);
+            set(vs_data.vr_eye_wbuffer, draw_wbuffer ? 1.0f : 0.0f);
+        }
+    }
+    if (vs_data.vr_eye_shift != shift) {
+        vs_data.vr_eye_shift = shift;
+        vs_data_dirty = true;
     }
 }
 
@@ -1666,25 +2769,19 @@ void RasterizerVulkan::DrawRightEye(const Framebuffer* framebuffer,
     }
 
     // The right eye's vertex shift (glsl_shader_gen.cpp EyeShift): both eyes' worth, the left
-    // is the game's own. NDC is 2 wide; its sign on the screen from the transfer's.
-    // When `reads_right` is true on a depth-disabled post-process pass reading an already-stereo
-    // right-eye target, do not apply a second vertex shift. Depth-tested 3D meshes that sample an
-    // auxiliary render target (e.g. shadow/light/env pass) still keep their full vertex shift.
-    static const float side = [] {
-        const char* v = std::getenv("AZAHARVR_TRUE3D_SIDE");
-        return v && std::string_view{v} == "-1" ? -1.0f : 1.0f;
-    }();
+    // is the game's own (moved by Window Parallax's parallax_holo, SyncLeftEyeShift: the right
+    // by as much again). When `reads_right` is true on a depth-disabled post-process pass reading
+    // an already-stereo right-eye target, do not apply a second vertex shift. Depth-tested 3D
+    // meshes that sample an auxiliary render target (e.g. shadow/light/env pass) still keep their
+    // full vertex shift.
     const bool post_process_reads_right =
         reads_right && (!depth || !regs.framebuffer.output_merger.depth_test_enable.Value());
     const bool draw_wbuffer =
         regs.rasterizer.depthmap_enable == Pica::RasterizerRegs::DepthBuffering::WBuffering;
     vs_data.vr_eye_shift =
-        post_process_reads_right
-            ? 0.0f
-            : 4.0f * VideoCore::DepthShift::kMaxShiftPerEye *
-                  (static_cast<float>(depth_pct) / 100.0f) * side *
-                  VideoCore::DepthShift::g_top_axis_sign.load(std::memory_order_relaxed);
-    vs_data.vr_eye_conv = runtime.GetDepthShift().Convergence(draw_wbuffer);
+        post_process_reads_right ? 0.0f : (2.0f + parallax_holo) * TrueThreeDEyeNdc(depth_pct);
+    // Without a convergence depth EyeShift moves everything as the far plane: the sky
+    vs_data.vr_eye_conv = sky_draw ? 0.0f : runtime.GetDepthShift().Convergence(draw_wbuffer);
     vs_data.vr_eye_reversed =
         depth && VideoCore::DepthShift::Reversed(depth->sky_clear_depth) ? 1.0f : 0.0f;
     vs_data.vr_eye_depth_scale = fs_data.depth_scale;
@@ -1960,7 +3057,35 @@ void RasterizerVulkan::ClearAll(bool flush) {
 }
 
 bool RasterizerVulkan::AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) {
+    sky_pictures.Sent(config.GetPhysicalInputAddress()); // Next-gen 3D: True 3D's sky
+    redrawn.Sent(config.GetPhysicalInputAddress(), config.output_width, // AzaharVR
+                 config.output_height);
     kiu_hud_fade.Finish(); // AzaharFrame kiuhs3a
+    if (VideoCore::Immersive::g_draw_log.load(std::memory_order_relaxed)) { // AzaharVR
+        LOG_INFO(Render, "kiu draw: transfer {:08X} {}x{} to {:08X}",
+                 config.GetPhysicalInputAddress(), config.input_width.Value(),
+                 config.input_height.Value(), config.GetPhysicalOutputAddress());
+    }
+    if (config.input_width >= 240 && config.input_height >= 400) { // AzaharVR: an eye's picture
+        kiu_hud_layer.Sent(config.GetPhysicalInputAddress(), config.GetPhysicalOutputAddress());
+    }
+    if (config.input_width == 240 && config.input_height == 320) { // AzaharVR: the bottom screen's
+        kiu_fade_shown = std::exchange(kiu_fade_drawn, 1.0f);
+        if (VideoCore::KiuMenu::g_live.On()) {
+            kiu_menu.Done();
+            kiu_question = VideoCore::KiuMenu::kLeave;
+            kiu_under.Done();
+            kiu_lines.Done();
+            kiu_blocks.Done();
+            kiu_dims = std::exchange(kiu_dimmed, false)
+                           ? std::min(kiu_dims + 1, VideoCore::KiuMenu::kAskComes)
+                           : 0;
+            if (kiu_dims == 0) {
+                VideoCore::KiuMenu::g_live.darker.store(0.0f, std::memory_order_relaxed);
+            }
+            kiu_unknown_asks = false;
+        }
+    }
     return res_cache.AccelerateDisplayTransfer(config);
 }
 
@@ -1974,6 +3099,7 @@ bool RasterizerVulkan::AccelerateFill(const Pica::MemoryFillConfig& config) {
     if (VideoCore::KiuClear::g_on.load(std::memory_order_relaxed)) { // AzaharFrame kiuhs3
         kiu_pictures.Fill(config.GetStartAddress(), config.GetEndAddress());
     }
+    sky_pictures.Cleared(config.GetStartAddress(), config.GetEndAddress()); // True 3D's sky
     return res_cache.AccelerateFill(config);
 }
 

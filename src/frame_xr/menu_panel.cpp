@@ -13,8 +13,10 @@
 
 #include <fmt/format.h>
 #include "common/cpu_affinity.h" // AzaharVR cpuwide // AzaharVR pchelp
+#include "common/file_util.h"
 #include "common/frame_product.h"
 #include "common/diorama_layers.h"
+#include "common/frame_way.h"
 #include "common/layer_depth.h"
 #include "common/logging/log.h"
 #include "common/param_package.h"
@@ -30,19 +32,23 @@
 #include "frame_xr/immersive.h"          // AzaharFrame fovonce: MeasureCameraAgain
 #include "frame_xr/immersive_layout.h"   // AzaharFrame kiu: Horizontal and Vertical Scale
 #include "frame_xr/immersive_names.h"    // AzaharFrame projdef: Motion Clarity's toast
-#include "frame_xr/pokedaisy_3ds.h"      // Optional PokeDaisy 3DS mod
+#include "common/pokedaisy_companion.h" // PokeDaisy's Companion, 3DS or DS
 #include "frame_xr/input/default_bindings.h"
 #include "frame_xr/input/pc_scheme.h"
 #include "frame_xr/input/devices.h" // AzaharFrame pads
 #include "frame_xr/input/geometry.h"
 #include "frame_xr/input/gyro_aim.h" // AzaharFrame kiugyro
 #include "frame_xr/input/reticle.h" // AzaharFrame reticle: Reticle Speed
+#include "frame_xr/menu/app_menu.h"
+#include "frame_xr/menu/bands.h"
 #include "frame_xr/menu/md3.h"
 #include "frame_xr/menu_panel.h"
 #include "frame_xr/motion_clarity.h" // AzaharFrame bfidr: UnevenHz
+#include "frame_xr/optimize_probe.h" // AzaharVR: Optimize
 #include "frame_xr/per_game.h" // AzaharFrame useglobal
 #include "frame_xr/render_margin.h" // AzaharFrame fovaxis
 #include "frame_xr/session.h"
+#include "frame_xr/vis/frame_gen_logic.h"
 #include "frame_xr/swkbd.h" // AzaharVR: the Games tab's search
 #include "frame_xr/ui_sound.h" // AzaharFrame menuux: Edit Controls' click
 #include "frame_xr/vis/controller_models.h"
@@ -51,6 +57,7 @@
 #include "frame_xr/vis/controls_picture.h" // AzaharVR ctlpng
 #include "frame_xr/vis/menu_diagram.h"
 #include "frame_xr/vis/visuals.h"
+#include "frame_xr/vis/wrist_screen.h" // Arm Position's range
 #include "frame_xr/kiu_first_person.h" // AzaharFrame kiu131: Bottom Screen
 #include "frame_xr/kiu_hooks.h" // AzaharFrame kiuhs3a
 #include "input_common/frame_xr.h" // AzaharFrame pads: the mouse for the Pointer Test
@@ -63,25 +70,9 @@ using Menu::Id;
 using Menu::Lock;
 using Menu::Target;
 
-// 1.75 pixels a dp: 1470 x 980, under the 1000 rows past which SteamVR's foveated rendering
-// starts to soften a quad on the Frame.
-constexpr float kPxPerDp = 1.75f;
-constexpr int kTexW = static_cast<int>(Menu::kPanelW * kPxPerDp + 0.5f);
-constexpr int kTexH = static_cast<int>(Menu::kPanelH * kPxPerDp + 0.5f);
-constexpr float kPress = 0.55f, kLetGo = 0.40f; ///< trigger hysteresis
 constexpr float kTooltipRest = 0.6f;            ///< seconds (owner option A)
 constexpr std::array<uint32_t, 7> kCurveSteps{0, 15, 30, 45, 60, 75, 90};
 constexpr std::array<uint32_t, 3> kScaleSteps{100, 150, 200};
-
-Input::Posef ToInput(const XrPosef& p) {
-    return {{p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w},
-            {p.position.x, p.position.y, p.position.z}};
-}
-
-XrPosef ToXr(const Input::Posef& p) {
-    return {{p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w},
-            {p.position.x, p.position.y, p.position.z}};
-}
 
 template <std::size_t N>
 int NearestStep(const std::array<uint32_t, N>& steps, uint32_t value) {
@@ -152,6 +143,13 @@ void SetKeys(Input::GamepadMapping& m, const Menu::RemapKeys& k) {
         m.stick_keys[i] = k[i];
     }
     m.modifier = k[Menu::kModifierSlot];
+}
+
+// What an Edit Controls change did, for the log.
+const char* EditEventName(Menu::Remap::Event e) {
+    using Event = Menu::Remap::Event;
+    return e == Event::Swapped ? "swapped" : e == Event::Added ? "added" :
+           e == Event::Removed ? "removed" : "moved";
 }
 
 Menu::RemapTable TableOf(const std::array<std::string, Menu::kRemapButtons>& buttons) {
@@ -261,6 +259,10 @@ MenuSetting SettingOf(Id id) {
     switch (id) {
     case Id::HideBottomScreen:
         return MenuSetting::HideBottomScreen;
+    case Id::GazeDimSecondary:
+        return MenuSetting::GazeDimSecondary;
+    case Id::GazeDimAmount:
+        return MenuSetting::GazeDimAmount;
     case Id::ScreenShape:
         return MenuSetting::ScreenShape;
     case Id::ScreenGap:
@@ -315,6 +317,8 @@ MenuSetting SettingOf(Id id) {
         return MenuSetting::MotionClarityNormal;
     case Id::MenuPausesGame: // AzaharVR
         return MenuSetting::MenuPausesGame;
+    case Id::MenuSounds:
+        return MenuSetting::MenuSounds;
     case Id::MatchBottom: // AzaharFrame fixa
     case Id::MatchBottomNormal:
         return MenuSetting::MatchBottom;
@@ -342,6 +346,10 @@ MenuSetting SettingOf(Id id) {
         return MenuSetting::AsyncShaders;
     case Id::AccurateImageCopies: // AzaharFrame accxfer
         return MenuSetting::AccurateImageCopies;
+    case Id::EvenFramePacing: // AzaharVR timing
+        return MenuSetting::EvenFramePacing;
+    case Id::New3dsClock: // AzaharVR timing
+        return MenuSetting::New3dsClock;
     case Id::FastForwardAudio: // AzaharFrame ffaudio
         return MenuSetting::FastForwardAudio;
     case Id::Autosave:
@@ -350,6 +358,12 @@ MenuSetting SettingOf(Id id) {
         return MenuSetting::AutosaveEvery;
     case Id::TouchpadTouch: // AzaharFrame reticle: the Controls tab's rows
         return MenuSetting::TouchpadTouch;
+    case Id::TouchpadSide: // AzaharVR input
+        return MenuSetting::TouchpadSide;
+    case Id::TouchpadTouchLeft:
+        return MenuSetting::TouchpadTouchLeft;
+    case Id::PointerDot:
+        return MenuSetting::PointerDot;
     case Id::BottomScreenReticle:
         return MenuSetting::BottomScreenReticle;
     case Id::ReticleAtEdge:
@@ -458,6 +472,8 @@ MenuSetting SettingOf(Id id) {
         return MenuSetting::KiuPowerMenuOpacity;
     case Id::KiuStickClick: // AzaharFrame kiucam
         return MenuSetting::KiuStickClick;
+    case Id::KiuDodge:
+        return MenuSetting::KiuDodge;
     case Id::Kiu60Fps: // AzaharFrame kiu60
         return MenuSetting::Kiu60Fps;
     case Id::Pd3dsCamera:
@@ -466,6 +482,8 @@ MenuSetting SettingOf(Id id) {
         return MenuSetting::Pd3dsCompanion;
     case Id::Pd3dsCompanionLocation:
         return MenuSetting::Pd3dsCompanionLocation;
+    case Id::PdCompanionFlat:
+        return MenuSetting::PdCompanionFlat;
     case Id::Pd3dsZoom:
         return MenuSetting::Pd3dsZoom;
     case Id::PokeHudUpscaling:
@@ -482,6 +500,8 @@ MenuSetting SettingOf(Id id) {
         return MenuSetting::KiuBottomHudPopup;
     case Id::KiuTalkPortraitsOpacity:
         return MenuSetting::KiuTalkPortraitsOpacity;
+    case Id::KiuPortraitsBoth:
+        return MenuSetting::KiuPortraitsBoth;
     case Id::KiuPortraitsLinked:
         return MenuSetting::KiuPortraitsLinked;
     case Id::KiuPortraitsAcross:
@@ -544,12 +564,20 @@ MenuSetting SettingOf(Id id) {
         return MenuSetting::DominantEye;
     case Id::DioramaVolume:
         return MenuSetting::DioramaVolume;
+    case Id::DioramaShadows:
+        return MenuSetting::DioramaShadows;
     case Id::DioramaAutoDepth:
         return MenuSetting::DioramaAutoDepth;
     case Id::HudDepth:
         return MenuSetting::HudDepth;
     case Id::Convergence:
         return MenuSetting::Convergence;
+    case Id::EyeTrackedConvergence:
+        return MenuSetting::EyeTrackedConvergence;
+    case Id::HoloWindow:
+        return MenuSetting::HoloWindow;
+    case Id::EyeConvergenceSpeed:
+        return MenuSetting::EyeConvergenceSpeed;
     case Id::StereoDebugTint:
         return MenuSetting::StereoDebugTint;
     case Id::Synthetic3d:
@@ -564,6 +592,16 @@ MenuSetting SettingOf(Id id) {
         return MenuSetting::CrtCurvature;
     case Id::ShaderSecondary:
         return MenuSetting::ShaderSecondary;
+    case Id::SuperResolution:
+        return MenuSetting::SuperResolution;
+    case Id::SuperResolutionSharpness:
+        return MenuSetting::SuperResolutionSharpness;
+    case Id::MetaSuperResolution:
+        return MenuSetting::MetaSuperResolution;
+    case Id::FrameGen:
+        return MenuSetting::FrameGen;
+    case Id::FrameGenFlow:
+        return MenuSetting::FrameGenFlow;
     case Id::DioramaShader:
         return MenuSetting::DioramaShader;
     case Id::ColorCorrection:
@@ -584,7 +622,8 @@ bool ZipShown(const Menu::MenuModel& model, const Menu::MenuView& view) {
     if (!zip.open) {
         return false;
     }
-    if (zip.target == Menu::ZipTarget::Shaders) {
+    if (zip.target == Menu::ZipTarget::Shaders ||
+        zip.target == Menu::ZipTarget::LosslessDll) { // AzaharVR
         return view.tab == Menu::Tab::Settings && view.section == Menu::SettingsSection::Graphics;
     }
     if (view.tab != Menu::Tab::Mods) {
@@ -654,7 +693,8 @@ void SetInGameMenuAutosaves(const std::vector<Menu::AutosaveCard>& autosaves,
 
 void SetInGameMenuNotice(const std::string& title, const std::string& body,
                          const std::string& confirm, const std::string& cancel,
-                         const std::string& extra) {
+                         const std::string& extra,
+                         const std::vector<std::pair<std::string, std::string>>& rows) {
     std::scoped_lock lock{g_mods_mutex};
     g_notice = {};
     if (!title.empty()) {
@@ -664,6 +704,7 @@ void SetInGameMenuNotice(const std::string& title, const std::string& body,
         g_notice.confirm = confirm;
         g_notice.cancel = cancel;
         g_notice.extra = extra; // AzaharFrame memwarn
+        g_notice.rows = rows;
     }
 }
 
@@ -681,6 +722,12 @@ void SetInGameMenuGames(std::shared_ptr<const Menu::GamesSnapshot> games,
     g_games.list = std::move(games);
     g_games.download_covers = download_covers;
     g_games.running = running;
+}
+
+void SetInGameMenuCoverLogins(Common::CoverText::Login romm, Common::CoverText::Login grid_key) {
+    std::scoped_lock lock{g_mods_mutex};
+    g_games.romm = romm;
+    g_games.grid_key = grid_key;
 }
 
 namespace {
@@ -725,6 +772,16 @@ void DrawMenuHelpRows(Menu::Kit& k, const Menu::Rect& area, const std::vector<Vi
         }
     }
 }
+/// Edit Controls' devices (AzaharVR: app_menu.h AppControls::headset).
+std::vector<Input::DeviceInfo> EditList() {
+    std::vector<Input::DeviceInfo> list = Input::Devices::List();
+    const auto headset = Menu::CurrentAppMenu().controls.headset;
+    if (headset && list.size() > 1 && !headset()) {
+        std::erase_if(list, [](const auto& d) { return d.kind == Input::DeviceKind::Frame; });
+    }
+    return list;
+}
+
 } // namespace
 
 struct MenuPanel::Shared {
@@ -740,6 +797,8 @@ struct MenuPanel::Shared {
     uint64_t done_seq = 0;
     std::vector<uint32_t> pixels;
     Menu::MenuLayout layout;
+    Menu::Page layout_page = Menu::Page::Tabs;
+    bool layout_browser = false;
     // The game's title and slots (the Qt side).
     std::string title;
     std::vector<MenuSaveSlot> slots;
@@ -757,25 +816,29 @@ MenuPanel::MenuPanel() : shared(std::make_unique<Shared>()) {
 }
 
 MenuPanel::~MenuPanel() {
-    DestroyXr();
+    Stop();
 }
 
-void MenuPanel::Create(Runtime& rt) {
-    chain.Create(rt.session, rt.vulkan->Device(), rt.vulkan->PhysicalDevice(),
-                 rt.vulkan->QueueFamily(), rt.queue_lock, rt.swapchain_format, kTexW, kTexH);
+void MenuPanel::Start(float scale) {
     posted_any = false;
     uploaded = 0;
     if (!worker.joinable()) {
+        if (scale != px_per_dp) { // AzaharVR windowmenu: the last drawing has another size
+            std::scoped_lock lock{shared->mutex};
+            shared->pixels.clear();
+        }
+        px_per_dp = scale;
+        tex_w = static_cast<int>(Menu::kPanelW * scale + 0.5f);
+        tex_h = static_cast<int>(Menu::kPanelH * scale + 0.5f);
         {
             std::scoped_lock lock{shared->mutex};
             shared->quit = false;
         }
         worker = std::thread([this] { Worker(); });
     }
-    LOG_INFO(Frontend, "xr: in-game menu: {}x{} swapchain", kTexW, kTexH);
 }
 
-void MenuPanel::DestroyXr() {
+void MenuPanel::Stop() {
     if (worker.joinable()) {
         {
             std::scoped_lock lock{shared->mutex};
@@ -784,7 +847,6 @@ void MenuPanel::DestroyXr() {
         shared->cv.notify_all();
         worker.join();
     }
-    chain.Destroy();
     open = false;
 }
 
@@ -796,13 +858,14 @@ void MenuPanel::SetInfo(const std::string& title, const std::vector<MenuSaveSlot
     shared->per_game = per_game;
 }
 
-void MenuPanel::Open(const XrPosef& at, float width, std::vector<std::pair<std::string, std::string>> rows) {
-    pose = at;
-    width_m = width;
+void MenuPanel::Open(std::vector<std::vector<std::pair<std::string, std::string>>> rows) {
     stats = std::move(rows);
     open = true;
     view.tab = Menu::Tab::Main;
     view.page = Menu::Page::Tabs;
+    if (Menu::CurrentAppMenu().controls.pages) { // AzaharVR: a program's first one is what's used
+        controls_page = 0;
+    }
     // AzaharFrame autosave: Per-Game every time the menu opens (owner rule): a change to a
     // per-game row is for the game being played, unless Global is picked from the scope's menu.
     // BuildModel makes it Global when the game cannot have settings of its own.
@@ -811,6 +874,7 @@ void MenuPanel::Open(const XrPosef& at, float width, std::vector<std::pair<std::
     view.open_menu = view.tooltip = view.dragging = Id::None;
     view.tooltip_index = -1;
     Resume();
+    UiSound::Prepare();
     // AzaharFrame flash3: the driver pipeline cache is saved now (queued off the emulation
     // thread, at most every 30 s, only when it grew), so a crash later keeps what was built.
     VideoCore::PipelineCacheSave::Request("the VR menu opened");
@@ -822,7 +886,7 @@ void MenuPanel::ShowSettings() {
 
 void MenuPanel::Resume() {
     open = true;
-    press_hand = -1;
+    pressing = false;
     rest_id = Id::None;
     view.pressed = {};
     bar_press.End(); // AzaharFrame scroll
@@ -830,7 +894,6 @@ void MenuPanel::Resume() {
     stick_scroll.Reset();
     // Buttons held from opening (Menu, a trigger, B in the window) click nothing until let go.
     a_down = b_down = true;
-    trigger_down = {true, true};
     LOG_INFO(Frontend, "xr: in-game menu: the tab menu shows");
 }
 
@@ -850,6 +913,7 @@ void MenuPanel::BeginEdit() {
     for (std::size_t i = 0; i < defaults.size(); i++) {
         defaults[i] = d.buttons[i];
     }
+    remap.SetShare(Settings::values.vr_share_buttons.GetValue() != 0); // Share Buttons
     remap.Begin(edit_table, TableOf(defaults), Menu::RemapSource::Frame, edit_sticks,
                 SticksOf({d.analogs[0], d.analogs[1]}));
     edit_prev = {};
@@ -874,6 +938,7 @@ void MenuPanel::BeginDeviceEdit(const std::string& id, bool by_label) {
     }
     edit_device = id;
     edit_pad_by_label = by_label;
+    remap.SetShare(Settings::values.vr_share_buttons.GetValue() != 0); // Share Buttons
     if (id == Input::kMouseDeviceId) {
         const Input::GamepadMapping now = Input::Devices::GetMapping(id);
         const Input::GamepadMapping def = Input::Devices::GetDefaultMapping(id);
@@ -902,7 +967,8 @@ void MenuPanel::BeginDeviceEdit(const std::string& id, bool by_label) {
 // profile and the config), and the diagram shows it in the next frame.
 void MenuPanel::EditChanged(Menu::Remap::Event e, Host& host) {
     using Event = Menu::Remap::Event;
-    if (e != Event::Moved && e != Event::Swapped && e != Event::Reset) {
+    if (e != Event::Moved && e != Event::Swapped && e != Event::Added && e != Event::Removed &&
+        e != Event::Reset) {
         return;
     }
     UiSound::PlayClick(); // AzaharFrame menuux: Steam's soft click, off this thread
@@ -920,7 +986,7 @@ void MenuPanel::EditChanged(Menu::Remap::Event e, Host& host) {
             m.open_menu = remap.Extras()[1];
             const bool saved = Input::Devices::SetMapping(edit_device, m);
             LOG_INFO(Frontend, "xr: in-game menu: Edit Controls: mouse {}{}",
-                     e == Event::Reset ? "Reset to Default" : e == Event::Swapped ? "swapped" : "moved",
+                     e == Event::Reset ? "Reset to Default" : EditEventName(e),
                      saved ? "" : " (not saved)");
             return;
         }
@@ -935,7 +1001,7 @@ void MenuPanel::EditChanged(Menu::Remap::Event e, Host& host) {
             SetKeys(m, remap.Keys());
             const bool saved = Input::Devices::SetMapping(edit_device, m);
             LOG_INFO(Frontend, "xr: in-game menu: Edit Controls: keyboard {}{}",
-                     e == Event::Reset ? "Reset to Default" : e == Event::Swapped ? "swapped" : "moved",
+                     e == Event::Reset ? "Reset to Default" : EditEventName(e),
                      saved ? "" : " (not saved)");
             return;
         }
@@ -945,7 +1011,7 @@ void MenuPanel::EditChanged(Menu::Remap::Event e, Host& host) {
         const bool saved = e == Event::Reset ? (Input::Devices::ResetMapping(edit_device), true)
                                              : Input::Devices::SetMapping(edit_device, m);
         LOG_INFO(Frontend, "xr: in-game menu: Edit Controls: gamepad {}{}",
-                 e == Event::Reset ? "Reset to Default" : e == Event::Swapped ? "swapped" : "moved",
+                 e == Event::Reset ? "Reset to Default" : EditEventName(e),
                  saved ? "" : " (not saved)");
         return;
     }
@@ -966,7 +1032,7 @@ void MenuPanel::EditChanged(Menu::Remap::Event e, Host& host) {
         host.request(r);
     }
     LOG_INFO(Frontend, "xr: in-game menu: Edit Controls: {}",
-             e == Event::Reset ? "Reset to Default" : e == Event::Swapped ? "swapped" : "moved");
+             e == Event::Reset ? "Reset to Default" : EditEventName(e));
 }
 
 // A Frame button pressed while a chip listens (the XR thread's raw input): B cancels, the others
@@ -1146,9 +1212,15 @@ void MenuPanel::Close() {
     open = false;
     view.open_menu = view.dragging = Id::None;
     view.confirm = {}; // AzaharFrame compat: "This May Not Work" goes with the menu
-    press_hand = -1;
+    view.cheats_delete = false;
+    pressing = false;
     bar_press.End(); // AzaharFrame scroll
     list_drag.Cancel();
+}
+
+/// Persistent's place as it is sent and saved: tenths of a degree.
+static int Tenths(float degrees) {
+    return static_cast<int>(std::lround(degrees * 10.0f));
 }
 
 void MenuPanel::BuildModel(const Host& host) {
@@ -1180,7 +1252,8 @@ void MenuPanel::BuildModel(const Host& host) {
         if (m.mods.angels_aim.shown && Kiu::FirstPerson::CodeMapped()) {
             m.mods.angels_aim.mapped = true;
         }
-        m.mods.pokedaisy.shown = PokeDaisy3ds::SupportedGameRunning();
+        m.mods.pokedaisy.shown = Common::PokeDaisyCompanion::SupportedGameRunning();
+        m.mods.pokedaisy.nds = Common::PokeDaisyCompanion::SupportedNdsRunning();
         m.homebrew = g_homebrew; // AzaharFrame emerald
         m.games = g_games;       // AzaharVR: shared, not copied
         m.notice = g_notice;     // AzaharFrame savestate
@@ -1230,7 +1303,17 @@ void MenuPanel::BuildModel(const Host& host) {
     const Settings::ConsoleGraphics position = Settings::Graphics(
         Common::AltCore::GroupOf(GetCoreCapabilities().kind));
     m.hide_bottom_screen = position.hide_bottom_screen.GetValue();
-    m.screen_shape = static_cast<int>(std::min<u32>(v.vr_top_aspect.GetValue(), 6)); // fixes7
+    m.gaze_available = VideoCore::Gaze::g_available.load(std::memory_order_relaxed);
+    m.gaze_dim_secondary = v.vr_gaze_dim_secondary.GetValue();
+    m.gaze_dim_amount = static_cast<int>(std::clamp<u32>(v.vr_gaze_dim_amount.GetValue(), 0, 100));
+    m.eye_tracked_convergence = v.vr_eye_tracked_convergence.GetValue();
+    m.holo_window = v.vr_holo_window.GetValue();
+    m.eye_convergence_speed =
+        static_cast<int>(std::clamp<u32>(v.vr_eye_convergence_speed.GetValue(), 5, 100));
+    m.screen_shape = static_cast<int>(v.vr_top_aspect.GetValue());
+    if (Menu::ShapeIndexOf(m.screen_shape) < 0) {
+        m.screen_shape = 6; // fixes7: Automatic
+    }
     m.screen_curve = NearestStep(kCurveSteps, position.screen_curve.GetValue());
     m.screen_layout = static_cast<int>(std::min<u32>(position.screen_layout.GetValue(), 2));
     m.screen_gap = static_cast<int>(std::min<u32>(position.screen_gap.GetValue(), 20));
@@ -1244,8 +1327,14 @@ void MenuPanel::BuildModel(const Host& host) {
     m.pc_scheme = scheme != Input::ControllerScheme::Frame; // AzaharVR: Move Screens
     m.move_screens = static_cast<int>(std::min<u32>(v.vr_move_screens.GetValue(), 2)); // menu
     m.touchpad_touch = v.vr_touchpad_touch.GetValue() == 2 ? 1 : 0; // AzaharFrame menuux
-    m.bottom_screen_reticle = // AzaharFrame mouse
-        static_cast<int>(std::min<u32>(v.vr_bottom_screen_reticle.GetValue(), 3)); // input2
+    // AzaharVR input
+    m.two_touchpads = Input::Devices::Hub().TwoTouchpads();
+    m.touchpad_side = static_cast<int>(std::min<u32>(v.vr_touchpad_side.GetValue(), 2));
+    m.touchpad_touch_left = v.vr_touchpad_touch_left.GetValue() == 2 ? 1 : 0;
+    m.pointer_dot = static_cast<int>(std::min<u32>(v.vr_pointer_dot.GetValue(), 2));
+    m.bottom_screen_reticle = // AzaharFrame mouse (4 = Eye Gaze when gaze available)
+        static_cast<int>(std::min<u32>(v.vr_bottom_screen_reticle.GetValue(),
+                                       m.gaze_available ? 4u : 3u));
     m.reticle_at_edge = static_cast<int>(std::min<u32>(v.vr_reticle_at_edge.GetValue(), 1));
     m.reticle_speed = static_cast<int>(std::lround( // AzaharFrame reticle: tenths
         Input::ClampReticleSpeed(v.vr_reticle_speed.GetValue()) * 10.0f));
@@ -1264,7 +1353,7 @@ void MenuPanel::BuildModel(const Host& host) {
         }
         const Menu::RemapSticks profile_sticks = SticksOf({hb.analogs[0], hb.analogs[1]});
         m.devices.selected = -1;
-        for (const Input::DeviceInfo& d : Input::Devices::List()) {
+        for (const Input::DeviceInfo& d : EditList()) {
             Menu::EditDevice e;
             e.key = d.id;
             e.name = d.name;
@@ -1323,10 +1412,16 @@ void MenuPanel::BuildModel(const Host& host) {
         if (m.devices.selected < 0) {
             // The device went from the list (it never does while the program runs): the Frame's.
             m.devices.selected = 0;
-            edit_device = Input::kFrameDeviceId;
-            BeginEdit();
-            m.devices.list[0].mapping = remap.Table();
-            m.devices.list[0].sticks = remap.Sticks();
+            Menu::EditDevice& first = m.devices.list[0];
+            if (first.kind == Menu::DeviceKind::Frame) {
+                BeginEdit();
+            } else { // AzaharVR: a program that doesn't list those now
+                BeginDeviceEdit(first.key, first.names == Menu::ButtonNames::Nintendo);
+                first.extras = remap.Extras();
+                first.keys = remap.Keys();
+            }
+            first.mapping = remap.Table();
+            first.sticks = remap.Sticks();
         }
         // The Pointer Test: the chosen gamepad's touchpad, or the mouse over the window.
         const Menu::EditDevice& sel = m.devices.list[static_cast<std::size_t>(m.devices.selected)];
@@ -1345,8 +1440,17 @@ void MenuPanel::BuildModel(const Host& host) {
             m.devices.pointer = {mf.present && sel.mouse_mode == 0, mf.Touch(), mouse_test.x,
                                  mouse_test.y};
         } else if (sel.kind == Menu::DeviceKind::Gamepad && sel.has_touchpad) {
-            const Input::PadSample pad = Input::Devices::GetTouchpad(sel.key);
-            const bool click_mode = m.touchpad_touch == 1; // AzaharFrame menuux
+            // AzaharVR input: of two pads the chosen one; with Both the left one while it is
+            // touched and the right one is not.
+            Input::TouchpadFrame tf;
+            Input::PickTouchpads(Input::Devices::GetTouchpad(sel.key),
+                                 v.vr_touchpad_side.GetValue(),
+                                 Input::TouchpadModeFrom(v.vr_touchpad_touch.GetValue()),
+                                 Input::TouchpadModeFrom(v.vr_touchpad_touch_left.GetValue()), tf);
+            const bool left = !(tf.pad.contact || tf.pad.click) && tf.left_pad.present;
+            const Input::PadSample& pad = left ? tf.left_pad : tf.pad;
+            const bool click_mode = // AzaharFrame menuux
+                (left ? tf.left_mode : tf.mode) == Input::TouchpadMode::Click;
             m.devices.pointer = {pad.contact || pad.click, click_mode ? pad.click : pad.contact,
                                  std::clamp(pad.x, 0.0f, 1.0f), std::clamp(pad.y, 0.0f, 1.0f)};
         }
@@ -1356,21 +1460,21 @@ void MenuPanel::BuildModel(const Host& host) {
     m.immersive_offset_set = std::fabs(ox) >= 0.05f || std::fabs(oy) >= 0.05f;
     m.show_stats = v.vr_show_stats.GetValue();
     m.stats_position = static_cast<int>(std::min<u32>(v.vr_stats_position.GetValue(), 1));
-    // The rows of the stats panel: the game's five, the VR app's two, the system's.
-    for (std::size_t i = 0; i < stats.size(); i++) {
-        (i < 5 ? m.stats_game : i < 7 ? m.stats_vr : m.stats_system).push_back(stats[i]);
-    }
+    // The rows of the stats panel, in their groups (AzaharVR statsorder: stats_rows.h).
+    m.stats = stats;
     m.version = model.version;
     m.controls_page = controls_page;
     m.scope = scope;
     m.background = static_cast<int>(std::min<u32>(v.vr_background.GetValue(), 2));
     m.menu_pauses_game = v.vr_menu_pauses_game.GetValue(); // AzaharVR
+    m.menu_sounds = v.vr_menu_sounds.GetValue();
     m.passthrough_ok = host.passthrough_ok;                    // AzaharVR passthrough
     m.key_color = static_cast<int>(std::min<u32>(v.vr_chroma_key_color.GetValue(), 2));
     m.see_through_sky = v.vr_see_through_sky.GetValue();
     m.cpu_narrowed = Common::CpuAffinity::Narrowed(); // AzaharVR cpuwide
     m.use_all_cpu_cores = v.vr_use_all_cpu_cores.GetValue();
     m.face_buttons = static_cast<int>(std::min<u32>(v.vr_face_buttons.GetValue(), 1));
+    m.share_buttons = v.vr_share_buttons.GetValue() != 0;
     m.pc_face_buttons = static_cast<int>(std::min<u32>(v.vr_pc_face_buttons.GetValue(), 2));
     // AzaharVR pchelp: Controllers (PC builds only), and on the Controls tab the picture as the
     // help's rows while these controllers have no drawings (counted again when what they say
@@ -1454,11 +1558,14 @@ void MenuPanel::BuildModel(const Host& host) {
     m.wrist_screen_size = static_cast<int>(v.vr_wrist_screen_size.GetValue()); // AzaharVR
     m.wrist_screen_opacity = static_cast<int>(v.vr_wrist_screen_opacity.GetValue()); // AzaharVR
     m.wrist_screen_angle = static_cast<int>(v.vr_wrist_screen_angle.GetValue()); // AzaharVR
-    m.wrist_screen_along = static_cast<int>(v.vr_wrist_screen_along.GetValue()); // AzaharVR
+    m.wrist_screen_along = static_cast<int>(v.vr_wrist_screen_arm.GetValue()); // AzaharVR
     m.kiu_bottom_size = static_cast<int>(std::clamp<u32>(v.vr_kiu_bottom_size.GetValue(), 50, 200));
     m.kiu_bottom_opacity =
         static_cast<int>(std::clamp<u32>(v.vr_kiu_bottom_opacity.GetValue(), 20, 100));
-    m.kiu_bottom_moved = v.vr_kiu_bottom_x.GetValue() != 0.0f || v.vr_kiu_bottom_y.GetValue() != 0.0f;
+    const auto moved = [](const auto& degrees) {
+        return Tenths(degrees.GetValue()) != Tenths(degrees.GetDefault());
+    };
+    m.kiu_bottom_moved = moved(v.vr_kiu_bottom_x) || moved(v.vr_kiu_bottom_y);
     m.kiu_wrist_angle = static_cast<int>(v.vr_kiu_wrist_angle.GetValue()); // AzaharFrame kiu140
     m.kiu_wrist_along = static_cast<int>(v.vr_kiu_wrist_along.GetValue()); // AzaharFrame kiu140
     m.kiu_cutscenes = static_cast<int>(v.vr_kiu_cutscenes.GetValue()); // AzaharFrame kiu140
@@ -1481,6 +1588,7 @@ void MenuPanel::BuildModel(const Host& host) {
     m.kiu_power_menu_opacity =
         static_cast<int>(std::clamp<u32>(v.vr_kiu_power_menu_opacity.GetValue(), 20, 100));
     m.kiu_stick_click = static_cast<int>(std::min<u32>(v.vr_kiu_stick_click.GetValue(), 1)); // AzaharFrame kiucam
+    m.kiu_dodge = static_cast<int>(std::min<u32>(v.vr_kiu_dodge.GetValue(), 2));
     m.kiu_60fps = v.vr_kiu_60fps.GetValue() ? 1 : 0; // AzaharFrame kiu60
     m.pd3ds_camera = v.vr_pd3ds_camera.GetValue() ? 1 : 0;
     m.pd3ds_zoom = static_cast<int>(std::min<u32>(v.vr_pd3ds_zoom.GetValue(), 2));
@@ -1489,13 +1597,19 @@ void MenuPanel::BuildModel(const Host& host) {
     m.pd3ds_companion = v.vr_pd3ds_companion.GetValue() ? 1 : 0;
     m.pd3ds_companion_location =
         static_cast<int>(std::min<u32>(v.vr_pd3ds_companion_location.GetValue(), 1));
+    m.pd_companion_flat = v.pd_companion_flat.GetValue() ? 1 : 0;
     m.kiu_hide_off_hand = static_cast<int>(v.vr_kiu_hide_off_hand.GetValue()); // AzaharFrame kiuhands
     m.kiu_talk_portraits = v.vr_kiu_talk_portraits.GetValue() ? 1 : 0; // AzaharFrame kiuaim
+    Menu::FillAppRows(m); // AzaharVR: a program's own
+    const auto& app_page = Menu::CurrentAppMenu().row_page;
+    m.app_page = app_page.now && Menu::AppPageShows(m, view) ? app_page.now() : nullptr;
+    m.kiu_battle_screens = Common::FrameWay::g_both_screens.load(std::memory_order_relaxed);
     m.kiu_bottom_hud_hearts = v.vr_kiu_bottom_hud_hearts.GetValue(); // AzaharFrame kiuhud2
     m.kiu_bottom_hud_items = v.vr_kiu_bottom_hud_items.GetValue();
     m.kiu_bottom_hud_popup = v.vr_kiu_bottom_hud_popup.GetValue();
     m.kiu_talk_portraits_opacity = static_cast<int>(
         std::clamp<u32>(v.vr_kiu_talk_portraits_opacity.GetValue(), 20, 100));
+    m.kiu_portraits_both = v.vr_kiu_portraits_both.GetValue() ? 1 : 0;
     m.kiu_portraits_linked = v.vr_kiu_portraits_linked.GetValue() ? 1 : 0;
     m.kiu_portraits_across = static_cast<int>(v.vr_kiu_portraits_across.GetValue());
     m.kiu_portraits_height = static_cast<int>(v.vr_kiu_portraits_height.GetValue());
@@ -1539,6 +1653,8 @@ void MenuPanel::BuildModel(const Host& host) {
     m.async_shaders = v.async_shader_compilation.GetValue();
     m.accurate_image_copies = // AzaharFrame accxfer, xfergpu: 0 Off, 1 Automatic, 2 On
         std::min(static_cast<int>(v.image_copy_accuracy.GetValue()), 2);
+    m.even_frame_pacing = v.pace_render_ahead.GetValue(); // AzaharVR timing
+    m.new_3ds_clock = v.new_3ds_clock.GetValue();
     m.fast_forward_audio = static_cast<int>(Settings::FastForwardAudioIndex(
         v.fast_forward_audio.GetValue())); // AzaharFrame ffaudio, ffspeed: the row's order
     m.fast_forward_speed = 0;
@@ -1711,9 +1827,11 @@ void MenuPanel::BuildModel(const Host& host) {
 
     PerGame::FillGameValues(m); // AzaharFrame useglobal; reticle: the scope control's count
     const auto lock = [&m](Id id, Lock l) { m.locked[static_cast<std::size_t>(id)] = l; };
+    // AzaharVR: with no Per-Game to choose (a .3dsx has no per-game file) a value set for this run
+    // (homebrew/emerald3ds.h) stays open: a change is for the run too, the saved one is kept.
     for (int i = 0; i < Menu::kIdCount; i++) {
         const Id id = static_cast<Id>(i);
-        if (PerGameSetting(id) && scope == 0 && !UsesGlobal(id)) {
+        if (PerGameSetting(id) && per_game_ok && scope == 0 && !UsesGlobal(id)) {
             lock(id, Lock::GameValue);
         }
     }
@@ -1743,9 +1861,16 @@ void MenuPanel::BuildModel(const Host& host) {
     }
     m.aim_calibrated = host.aim_calibrated; // AzaharFrame kiufix
     m.aim_calibration_ok = host.aim_calibration_ok;
+    if (Kiu::FirstPerson::Aim6DofOn()) { // AzaharVR: the aim is the weapon's line, no map in it
+        lock(Id::CalibrateAim, Lock::InAngelsAim);
+    }
     {
         // AzaharVR: the running game's console, and the DS and GBA rows
         m.core = GetCoreCapabilities();
+        m.core.way = Common::FrameWay::g_now.way.load(std::memory_order_relaxed);
+        if (const auto reticle = Menu::CurrentAppMenu().reticle) {
+            m.reticle = reticle();
+        }
         m.ds_console_mode = static_cast<int>(v.ds_console_mode.GetValue());
         m.ds_touch_enabled = v.ds_touch_enabled.GetValue();
         m.ds_screen_rotation = static_cast<int>(v.ds_screen_rotation.GetValue());
@@ -1764,6 +1889,7 @@ void MenuPanel::BuildModel(const Host& host) {
         m.stereo_style = static_cast<int>(own.stereo_style.GetValue());
         m.dominant_eye = static_cast<int>(own.dominant_eye.GetValue());
         m.diorama_volume = static_cast<int>(own.diorama_volume.GetValue());
+        m.diorama_shadows = static_cast<int>(own.diorama_shadows.GetValue());
         m.diorama_auto_depth = static_cast<int>(own.diorama_auto_depth.GetValue());
         m.hud_depth = own.hud_depth.GetValue();
         m.convergence = own.convergence.GetValue();
@@ -1774,6 +1900,15 @@ void MenuPanel::BuildModel(const Host& host) {
         m.shader_strength = static_cast<int>(own.shader_strength.GetValue());
         m.crt_curvature = static_cast<int>(own.crt_curvature.GetValue());
         m.shader_secondary = own.shader_secondary.GetValue();
+        m.super_resolution = static_cast<int>(own.super_resolution.GetValue());
+        m.super_resolution_sharpness =
+            static_cast<int>(own.super_resolution_sharpness.GetValue());
+        m.meta_super_resolution = static_cast<int>(v.vr_meta_super_resolution.GetValue());
+        m.has_meta_super_resolution = FrameXr::HasExtension("XR_FB_composition_layer_settings");
+        m.frame_gen_row = Vis::FrameGenOfferedHere();
+        m.frame_gen = static_cast<int>(v.vr_frame_gen.GetValue());
+        m.frame_gen_flow = static_cast<int>(v.vr_frame_gen_flow.GetValue());
+        m.frame_gen_state = static_cast<int>(Vis::GetFrameGenState());
         m.diorama_shader = own.diorama_shader.GetValue();
         {
             const std::string p = own.custom_shader.GetValue();
@@ -1803,10 +1938,36 @@ void MenuPanel::BuildModel(const Host& host) {
     }
     // AzaharFrame kiuaim: the page's open group only while it can show (last: it reads the rows)
     Menu::AimPageKeep(m, view);
+    Menu::RowsPageKeep(m, view);
+    browser_return.Update(m.mods.zip, view);
     model = std::move(m);
 }
 
+void MenuPanel::ApplyOptimize(const Optimize::Plan& plan, Host& host) { // AzaharVR
+    const bool dynamic = GetCoreCapabilities().has_dynamic_resolution;
+    if (dynamic) {
+        // Before it comes on (its start reads the level) and before the new setting (which starts
+        // it from the ceiling, the factor itself where it can be).
+        DynamicResolution::SetGameLevel(plan.seed ? plan.factor : 0);
+        if (!Settings::values.vr_dynamic_resolution.GetValue()) {
+            SetSetting(Id::DynamicResolution, 1, host);
+        }
+    }
+    SetSetting(Id::InternalResolution, std::max(0, plan.setting - 1), host);
+    ShowToastText(Optimize::ResultToast(plan, dynamic), ToastTime::Long);
+}
+
 void MenuPanel::SetSetting(Id id, int value, Host& host) {
+    if (const Menu::AppRow* own = Menu::AppRowOf(id)) { // AzaharVR: a program's, which keeps it
+        LOG_INFO(Frontend, "xr: in-game menu: {}: {}", own->label, value);
+        own->set(value);
+        if (own->also) {
+            for (const auto& [also, to] : own->also()) {
+                SetSetting(also, to, host);
+            }
+        }
+        return;
+    }
     auto& v = Settings::values;
     const bool per_game = scope == 1 && PerGameSetting(id);
     MenuRequest r;
@@ -1849,8 +2010,18 @@ void MenuPanel::SetSetting(Id id, int value, Host& host) {
         r.setting = MenuSetting::HideBottomScreen;
         ShowToastText("Hide Secondary Screen: Restart Game to Apply", ToastTime::Long);
         break;
+    case Id::GazeDimSecondary:
+        Apply(v.vr_gaze_dim_secondary, value != 0, per_game);
+        r.setting = MenuSetting::GazeDimSecondary;
+        break;
+    case Id::GazeDimAmount:
+        r.value = std::clamp(value, 10, 90);
+        Apply(v.vr_gaze_dim_amount, static_cast<u32>(r.value), per_game);
+        r.setting = MenuSetting::GazeDimAmount;
+        break;
     case Id::ScreenShape:
-        Apply(v.vr_top_aspect, std::min<u32>(u, 6), per_game); // AzaharFrame fixes7: 6 Automatic
+        r.value = Menu::ShapeValueAt(value); // AzaharFrame fixes7: 6 Automatic
+        Apply(v.vr_top_aspect, static_cast<u32>(r.value), per_game);
         r.setting = MenuSetting::ScreenShape;
         break;
     case Id::ScreenCurve:
@@ -1894,6 +2065,23 @@ void MenuPanel::SetSetting(Id id, int value, Host& host) {
         Apply(v.vr_touchpad_touch, static_cast<u32>(r.value), per_game);
         r.setting = MenuSetting::TouchpadTouch;
         break;
+    case Id::TouchpadSide: // AzaharVR input
+        Apply(v.vr_touchpad_side, std::min<u32>(u, 2), per_game);
+        r.setting = MenuSetting::TouchpadSide;
+        LOG_INFO(Frontend, "xr: in-game menu: Touchpad Side = {}",
+                 Menu::OptionsFor(id)[std::min<u32>(u, 2)]);
+        break;
+    case Id::TouchpadTouchLeft: // 0 Tap (1), 1 Click (2)
+        r.value = u >= 1 ? 2 : 1;
+        Apply(v.vr_touchpad_touch_left, static_cast<u32>(r.value), per_game);
+        r.setting = MenuSetting::TouchpadTouchLeft;
+        break;
+    case Id::PointerDot:
+        Apply(v.vr_pointer_dot, std::min<u32>(u, 2), per_game);
+        r.setting = MenuSetting::PointerDot;
+        LOG_INFO(Frontend, "xr: in-game menu: Pointer Dot = {}",
+                 Menu::OptionsFor(id)[std::min<u32>(u, 2)]);
+        break;
     // AzaharFrame menuux: the renderer's settings. A new Internal Resolution or Texture Filter
     // takes effect at the next frame (the rasterizer cache starts again: a short hitch).
     case Id::InternalResolution:
@@ -1931,6 +2119,14 @@ void MenuPanel::SetSetting(Id id, int value, Host& host) {
         Apply(v.image_copy_accuracy, static_cast<Settings::ImageCopyAccuracy>(r.value), per_game);
         r.setting = MenuSetting::AccurateImageCopies;
         break;
+    case Id::EvenFramePacing: // AzaharVR timing: from the next picture
+        Apply(v.pace_render_ahead, value != 0, per_game);
+        r.setting = MenuSetting::EvenFramePacing;
+        break;
+    case Id::New3dsClock: // AzaharVR timing: from the next VBlank
+        Apply(v.new_3ds_clock, value != 0, per_game);
+        r.setting = MenuSetting::New3dsClock;
+        break;
     case Id::FastForwardAudio: // AzaharFrame ffaudio: from the next sound block
         r.value = static_cast<int>(std::min<u32>(u, 3)); // the row's index
         Apply(v.fast_forward_audio, Settings::FastForwardAudioFromIndex(u), per_game);
@@ -1964,11 +2160,11 @@ void MenuPanel::SetSetting(Id id, int value, Host& host) {
                  Menu::OptionsFor(id)[std::min<u32>(u, 1)]);
         break;
     case Id::BottomScreenReticle: // AzaharFrame mouse; reticle: per game
-        // AzaharFrame input2: 3 Headset
-        Apply(v.vr_bottom_screen_reticle, std::min<u32>(u, 3), per_game);
+        // 3 Headset, 4 Eye Gaze
+        Apply(v.vr_bottom_screen_reticle, std::min<u32>(u, 4), per_game);
         r.setting = MenuSetting::BottomScreenReticle;
         LOG_INFO(Frontend, "xr: in-game menu: Bottom Screen Reticle = {}",
-                 Menu::OptionsFor(id)[std::min<u32>(u, 3)]);
+                 Menu::BottomScreenReticleOptions(true)[std::min<u32>(u, 4)]);
         break;
     case Id::ReticleSpeed: { // AzaharFrame reticle: tenths of 1x from the slider
         r.value = std::clamp(value, 5, 40);
@@ -2036,6 +2232,11 @@ void MenuPanel::SetSetting(Id id, int value, Host& host) {
     case Id::FaceButtons:
         Apply(v.vr_face_buttons, u, false);
         r.setting = MenuSetting::FaceButtons;
+        break;
+    case Id::ShareButtons: // AzaharVR: Edit Controls, global
+        Apply(v.vr_share_buttons, std::min<u32>(u, 1), false);
+        remap.SetShare(v.vr_share_buttons.GetValue() != 0);
+        r.setting = MenuSetting::ShareButtons;
         break;
     case Id::PcFaceButtons: // AzaharVR: per game
         Apply(v.vr_pc_face_buttons, std::min<u32>(u, 2), per_game);
@@ -2166,6 +2367,7 @@ void MenuPanel::SetSetting(Id id, int value, Host& host) {
         Apply(v.vr_kiu_bottom_screen, static_cast<u32>(r.value), per_game);
         // At both scopes (the game's own value and the global one), so neither decides again.
         Kiu::FirstPerson::ClearOldBottomKeys();
+        Common::FrameWay::SettingChanged(); // AzaharVR: a menu of the game's on view goes by it
         r.setting = MenuSetting::KiuBottomScreen; // the Qt side clears and saves them too
         break;
     case Id::WristScreenSize: // AzaharVR
@@ -2183,9 +2385,9 @@ void MenuPanel::SetSetting(Id id, int value, Host& host) {
         Apply(v.vr_wrist_screen_angle, static_cast<u32>(r.value), per_game);
         r.setting = MenuSetting::WristScreenAngle;
         break;
-    case Id::WristScreenAlong: // AzaharVR
-        r.value = std::clamp(value, -12, 25);
-        Apply(v.vr_wrist_screen_along, r.value, per_game);
+    case Id::WristScreenAlong: // AzaharVR: Arm Position
+        r.value = std::clamp(value, Vis::kArmPositionMin, Vis::kArmPositionMax);
+        Apply(v.vr_wrist_screen_arm, r.value, per_game);
         r.setting = MenuSetting::WristScreenAlong;
         break;
     case Id::KiuBottomSize:
@@ -2198,13 +2400,13 @@ void MenuPanel::SetSetting(Id id, int value, Host& host) {
         Apply(v.vr_kiu_bottom_opacity, static_cast<u32>(r.value), per_game);
         r.setting = MenuSetting::KiuBottomOpacity;
         break;
-    case Id::KiuBottomReset: { // both offsets back to 0 where the grip saves them: the game's
+    case Id::KiuBottomReset: { // both back to the default where the grip saves them: the game's
         const bool game = GameTitleId() != 0;
         Apply(v.vr_kiu_bottom_x, v.vr_kiu_bottom_x.GetDefault(), game); // AzaharVR: the default place
         Apply(v.vr_kiu_bottom_y, v.vr_kiu_bottom_y.GetDefault(), game);
-        send(MenuSetting::KiuBottomX, 0, game);
+        send(MenuSetting::KiuBottomX, Tenths(v.vr_kiu_bottom_x.GetDefault()), game);
         r.per_game = game;
-        r.value = 0;
+        r.value = Tenths(v.vr_kiu_bottom_y.GetDefault());
         r.setting = MenuSetting::KiuBottomY;
         break;
     }
@@ -2313,6 +2515,11 @@ void MenuPanel::SetSetting(Id id, int value, Host& host) {
         Apply(v.vr_kiu_stick_click, static_cast<u32>(r.value), per_game);
         r.setting = MenuSetting::KiuStickClick;
         break;
+    case Id::KiuDodge:
+        r.value = std::clamp(value, 0, 2);
+        Apply(v.vr_kiu_dodge, static_cast<u32>(r.value), per_game);
+        r.setting = MenuSetting::KiuDodge;
+        break;
     case Id::Kiu60Fps: // AzaharFrame kiu60
         r.value = std::clamp(value, 0, 1);
         Apply(v.vr_kiu_60fps, r.value != 0, per_game);
@@ -2344,6 +2551,11 @@ void MenuPanel::SetSetting(Id id, int value, Host& host) {
         Apply(v.vr_pd3ds_companion_location, static_cast<u32>(r.value), per_game);
         r.setting = MenuSetting::Pd3dsCompanionLocation;
         break;
+    case Id::PdCompanionFlat:
+        r.value = std::clamp(value, 0, 1);
+        Apply(v.pd_companion_flat, r.value != 0, per_game);
+        r.setting = MenuSetting::PdCompanionFlat;
+        break;
     case Id::KiuHideOffHand: // AzaharFrame kiuhands
         r.value = std::clamp(value, 0, 1);
         Apply(v.vr_kiu_hide_off_hand, r.value != 0, per_game);
@@ -2354,6 +2566,10 @@ void MenuPanel::SetSetting(Id id, int value, Host& host) {
         Apply(v.vr_kiu_talk_portraits, r.value != 0, per_game);
         r.setting = MenuSetting::KiuTalkPortraits;
         break;
+    case Id::KiuBattleScreens: // AzaharVR: no setting; the program keeps it for each way
+        Common::FrameWay::g_both_screens.store(value != 0, std::memory_order_relaxed);
+        LOG_INFO(Frontend, "xr: in-game menu: Battle Screens: {}", value != 0 ? "both" : "one");
+        return;
     case Id::KiuBottomHudHearts: // AzaharFrame kiuhud2
         Apply(v.vr_kiu_bottom_hud_hearts, value != 0, per_game);
         r.setting = MenuSetting::KiuBottomHudHearts;
@@ -2370,6 +2586,11 @@ void MenuPanel::SetSetting(Id id, int value, Host& host) {
         r.value = std::clamp(value, 20, 100);
         Apply(v.vr_kiu_talk_portraits_opacity, static_cast<u32>(r.value), per_game);
         r.setting = MenuSetting::KiuTalkPortraitsOpacity;
+        break;
+    case Id::KiuPortraitsBoth:
+        r.value = std::clamp(value, 0, 1);
+        Apply(v.vr_kiu_portraits_both, r.value != 0, per_game);
+        r.setting = MenuSetting::KiuPortraitsBoth;
         break;
     case Id::KiuPortraitsLinked:
         r.value = std::clamp(value, 0, 1);
@@ -2545,6 +2766,13 @@ void MenuPanel::SetSetting(Id id, int value, Host& host) {
     case Id::MenuPausesGame: // AzaharVR: global; the game pauses or plays from the next opening
         Apply(v.vr_menu_pauses_game, value != 0, false);
         r.setting = MenuSetting::MenuPausesGame;
+        break;
+    case Id::MenuSounds:
+        Apply(v.vr_menu_sounds, value != 0, false);
+        if (value != 0) {
+            UiSound::Play(UiSound::Cue::ToggleOn);
+        }
+        r.setting = MenuSetting::MenuSounds;
         break;
     case Id::MotionClarityNormal: // AzaharFrame fixa: the Off and Wide modes', live
         if (value != 0 && !v.vr_motion_clarity_normal.GetValue()) {
@@ -2747,6 +2975,15 @@ void MenuPanel::SetSetting(Id id, int value, Host& host) {
                                             std::memory_order_relaxed);
         r.setting = MenuSetting::DioramaVolume;
         break;
+    case Id::DioramaShadows:
+        r.value = std::clamp(value, 0, 2);
+        Apply(Settings::Graphics(Common::AltCore::GroupOf(GetCoreCapabilities().kind))
+                  .diorama_shadows,
+              static_cast<u32>(r.value), per_game);
+        Common::Diorama::Get().shadow_mode.store(static_cast<uint32_t>(r.value),
+                                                 std::memory_order_relaxed);
+        r.setting = MenuSetting::DioramaShadows;
+        break;
     case Id::DioramaAutoDepth:
         r.value = std::clamp(value, 0, 2);
         Apply(Settings::Graphics(Common::AltCore::GroupOf(GetCoreCapabilities().kind))
@@ -2767,6 +3004,19 @@ void MenuPanel::SetSetting(Id id, int value, Host& host) {
         Apply(Settings::Graphics(Common::AltCore::GroupOf(GetCoreCapabilities().kind)).convergence,
               static_cast<s32>(r.value), per_game);
         r.setting = MenuSetting::Convergence;
+        break;
+    case Id::EyeTrackedConvergence:
+        Apply(v.vr_eye_tracked_convergence, value != 0, per_game);
+        r.setting = MenuSetting::EyeTrackedConvergence;
+        break;
+    case Id::HoloWindow:
+        Apply(v.vr_holo_window, value != 0, per_game);
+        r.setting = MenuSetting::HoloWindow;
+        break;
+    case Id::EyeConvergenceSpeed:
+        r.value = std::clamp(value, 5, 100);
+        Apply(v.vr_eye_convergence_speed, static_cast<u32>(r.value), per_game);
+        r.setting = MenuSetting::EyeConvergenceSpeed;
         break;
     case Id::StereoDebugTint:
         r.value = std::clamp(value, 0, 3);
@@ -2864,6 +3114,40 @@ void MenuPanel::SetSetting(Id id, int value, Host& host) {
         r.setting = MenuSetting::ShaderSecondary;
         break;
     }
+    case Id::SuperResolution: {
+        const auto caps = GetCoreCapabilities();
+        r.value = std::clamp(value, 0, 3);
+        Apply(Settings::Graphics(Common::AltCore::GroupOf(caps.kind)).super_resolution,
+              static_cast<u32>(r.value), per_game);
+        r.setting = MenuSetting::SuperResolution;
+        break;
+    }
+    case Id::SuperResolutionSharpness: {
+        const auto caps = GetCoreCapabilities();
+        r.value = std::clamp(value, 0, 100);
+        Apply(Settings::Graphics(Common::AltCore::GroupOf(caps.kind)).super_resolution_sharpness,
+              static_cast<u32>(r.value), per_game);
+        r.setting = MenuSetting::SuperResolutionSharpness;
+        break;
+    }
+    case Id::MetaSuperResolution: {
+        r.value = std::clamp(value, 0, 2);
+        Apply(Settings::values.vr_meta_super_resolution, static_cast<u32>(r.value), per_game);
+        r.setting = MenuSetting::MetaSuperResolution;
+        break;
+    }
+    case Id::FrameGen: {
+        r.value = std::clamp(value, 0, 5);
+        Apply(Settings::values.vr_frame_gen, static_cast<u32>(r.value), per_game);
+        r.setting = MenuSetting::FrameGen;
+        break;
+    }
+    case Id::FrameGenFlow: {
+        r.value = std::clamp(value, 25, 100);
+        Apply(Settings::values.vr_frame_gen_flow, static_cast<u32>(r.value), per_game);
+        r.setting = MenuSetting::FrameGenFlow;
+        break;
+    }
     case Id::DioramaShader: {
         const auto caps = GetCoreCapabilities();
         r.value = value ? 1 : 0;
@@ -2926,7 +3210,8 @@ void MenuPanel::UseGlobal(Id id, Host& host) {
     } else if (id == Id::SecondaryScreenSize && host.second_free && host.set_secondary_size) {
         host.set_secondary_size(
             static_cast<int>(std::clamp(v.vr_secondary_screen_scale.GetValue(), 25u, 1000u)));
-    } else if (id == Id::StereoStyle || id == Id::DioramaVolume || id == Id::DioramaAutoDepth ||
+    } else if (id == Id::StereoStyle || id == Id::DioramaVolume || id == Id::DioramaShadows ||
+               id == Id::DioramaAutoDepth ||
                id == Id::StereoDebugTint || id == Id::LayerDepth || id == Id::InvertDepth ||
                id == Id::DepthEdges || id == Id::DominantEye) {
         Common::LayerDepth::Get().inverted.store(own.invert_depth.GetValue(),
@@ -2943,6 +3228,8 @@ void MenuPanel::UseGlobal(Id id, Host& host) {
         Common::Diorama::Get().volume.store(
             static_cast<Common::Diorama::VolumeMode>(own.diorama_volume.GetValue()),
             std::memory_order_relaxed);
+        Common::Diorama::Get().shadow_mode.store(own.diorama_shadows.GetValue(),
+                                                 std::memory_order_relaxed);
         Common::Diorama::Get().auto_depth.store(
             static_cast<Common::Diorama::AutoDepthMode>(own.diorama_auto_depth.GetValue()),
             std::memory_order_relaxed);
@@ -2984,12 +3271,15 @@ void MenuPanel::Click(Target t, Host& host) {
     if (view.open_menu != Id::None) {
         const Id menu = view.open_menu;
         view.open_menu = Id::None;
-        if (t.id == menu && t.index >= 0) {
+        // The autosaves have an id of their own, every other menu's items have the menu's.
+        const Id item = menu == Id::AutosaveCard ? Id::AutosaveEntry : menu;
+        if (t.id == item && t.index >= 0) {
             if (menu == Id::ScopeMore && t.index == 0) {
                 // AzaharFrame useglobal; reticle: every row of this tab (the Settings tab: this
                 // section) the game has its own value for
                 for (const Id id :
-                     Menu::GameValueRows(model, view.tab, view.section, view.mods_segment)) {
+                     Menu::GameValueRows(model, view.tab, view.section, view.mods_segment,
+                                         view.page)) {
                     UseGlobal(id, host);
                 }
             } else if (menu == Id::AutosaveCard) { // AzaharFrame autosave: the card's list
@@ -3013,6 +3303,10 @@ void MenuPanel::Click(Target t, Host& host) {
     if (t.index == Menu::kLabelIndex || t.index == Menu::kMenuAreaIndex) {
         return;
     }
+    if (t.index == Menu::kOpenMenuIndex) {
+        view.open_menu = t.id;
+        return;
+    }
     static constexpr std::array<const char*, 8> kTabNames{
         "Main", "Position", "Stats", "Controls", "Mods", "Homebrew", "Settings", "Games"}; // ui3
     static_assert(kTabNames.size() == static_cast<std::size_t>(Menu::Tab::Count));
@@ -3020,8 +3314,11 @@ void MenuPanel::Click(Target t, Host& host) {
         "Cheats", "Mods", "Textures", "CTGP-7", "Angel's Aim", "PokeDaisy"}; // ModsSegment
     if (t.id == Id::TabButton) {
         LOG_INFO(Frontend, "xr: in-game menu: {} tab",
-                 kTabNames[static_cast<std::size_t>(
-                     std::clamp(t.index, 0, static_cast<int>(kTabNames.size()) - 1))]);
+                 t.index >= Menu::kSegmentPlateIndex
+                     ? kSegmentNames[static_cast<std::size_t>(
+                           std::min(t.index - Menu::kSegmentPlateIndex, 5))]
+                     : kTabNames[static_cast<std::size_t>(
+                           std::clamp(t.index, 0, static_cast<int>(kTabNames.size()) - 1))]);
     } else if (t.id == Id::ModsSegment) { // AzaharFrame cheatstab
         LOG_INFO(Frontend, "xr: in-game menu: Mods tab: {}",
                  kSegmentNames[static_cast<std::size_t>(std::clamp(t.index, 0, 5))]);
@@ -3029,14 +3326,53 @@ void MenuPanel::Click(Target t, Host& host) {
         LOG_INFO(Frontend, "xr: in-game menu: {}{}", Menu::LabelFor(t.id),
                  t.index >= 0 ? fmt::format(" ({})", t.index) : std::string{});
     }
+    if (t.id == Id::TabButton || t.id == Id::SettingsSection || t.id == Id::ModsSegment ||
+        t.id == Id::ControlsSection) {
+        UiSound::Play(UiSound::Cue::Tab);
+    } else if (t.id == Id::SlotsBack || t.id == Id::Continue) {
+        UiSound::Play(UiSound::Cue::Back);
+    } else if (t.id != Id::MenuSounds) {
+        UiSound::Play(UiSound::Cue::Click);
+    }
     if (GamesClick(t, host)) { // AzaharVR: the Games tab
+        return;
+    }
+    if (const auto& page = Menu::CurrentAppMenu().row_page; // AzaharVR: a program's page
+        page.draw && t.id == page.row) {
+        if (view.page == Menu::Page::App) {
+            page.press(t.index);
+            return;
+        }
+        auto& s = view.scroll[static_cast<std::size_t>(Menu::Tab::Settings)];
+        settings_scroll = std::exchange(s, 0.0f);
+        view.page = Menu::Page::App;
+        if (page.opened) {
+            page.opened();
+        }
+        return;
+    }
+    if (const Menu::AppRow* own = Menu::AppRowOf(t.id)) { // AzaharVR: a program's
+        using Kind = Menu::AppRow::Kind;
+        if (own->kind == Kind::Switch) {
+            SetSetting(t.id, Menu::AppRowValue(model, t.id) ? 0 : 1, host);
+        } else if (own->kind == Kind::Button) {
+            SetSetting(t.id, 1, host);
+        } else if (own->kind == Kind::Choice && t.index >= 0) {
+            SetSetting(t.id, t.index, host);
+        } else if (own->kind == Kind::Menu) {
+            view.open_menu = t.id;
+        }
         return;
     }
     switch (t.id) {
     case Id::TabButton:
         remap.Done(); // AzaharFrame remap
-        view.tab = static_cast<Menu::Tab>(t.index);
-        view.page = Menu::Page::Tabs;
+        Menu::OpenPlate(view, t.index);
+        break;
+    case Id::PlayWay: // AzaharVR: the menu stays, on Main; the program does the rest
+        Common::FrameWay::Pick(t.index == 0   ? Common::FrameWay::Way::AngelsAim
+                               : t.index == 1 ? Common::FrameWay::Way::BigScreen
+                                              : Common::FrameWay::Way::Window);
         break;
     case Id::Continue:
         ask(MenuCommand::Continue);
@@ -3054,7 +3390,19 @@ void MenuPanel::Click(Target t, Host& host) {
         view.page = Menu::Page::LoadSlots;
         break;
     case Id::SlotsBack:
+        if (Menu::CheatsDeletePage(model, view)) { // AzaharVR
+            view.cheats_delete = false;
+            view.scroll[static_cast<std::size_t>(view.tab)] = 0.0f;
+            break;
+        }
         view.page = Menu::Page::Tabs;
+        break;
+    case Id::More3dSettings: // the Graphics section's pages
+    case Id::PictureSettings:
+    case Id::PerformanceSettings:
+        if (Menu::GraphicsRowsBehindPages()) {
+            view.page = Menu::PageOf(t.id);
+        }
         break;
     case Id::Slot:
         ask(view.page == Menu::Page::SaveSlots ? MenuCommand::SaveSlot : MenuCommand::LoadSlot,
@@ -3096,7 +3444,7 @@ void MenuPanel::Click(Target t, Host& host) {
         ask(MenuCommand::Screenshot);
         break;
     case Id::Restart:
-        ask(MenuCommand::Restart);
+        ask(MenuCommand::Restart, Common::FrameWay::HasWays() ? 1 : 0); // AzaharVR: 1: asks first
         break;
     case Id::AzaharWindow:
         ask(MenuCommand::ShowWindow);
@@ -3114,6 +3462,12 @@ void MenuPanel::Click(Target t, Host& host) {
         ask(MenuCommand::ReportProblem);
         break;
     case Id::AboutApp:
+        if (Menu::CurrentAppMenu().about_page) { // AzaharVR: a page of Settings
+            auto& s = view.scroll[static_cast<std::size_t>(Menu::Tab::Settings)];
+            settings_scroll = std::exchange(s, 0.0f);
+            view.page = Menu::Page::About;
+            break;
+        }
         ask(MenuCommand::About);
         break;
     case Id::DownloadGameCovers: // AzaharVR
@@ -3121,6 +3475,12 @@ void MenuPanel::Click(Target t, Host& host) {
         break;
     case Id::DownloadThumbnails:
         GamesDownload(host);
+        break;
+    case Id::CoversRomM:
+        ask(MenuCommand::CoversRomM);
+        break;
+    case Id::CoversGridKey:
+        ask(MenuCommand::CoversGridKey);
         break;
     // AzaharFrame cheatstab: the Mods tab and its Cheats segment
     case Id::ModsSegment:
@@ -3176,6 +3536,18 @@ void MenuPanel::Click(Target t, Host& host) {
         view.scroll[static_cast<std::size_t>(view.tab)] = 0.0f;
         ask(MenuCommand::InstallFromZip, static_cast<int>(Menu::ZipTarget::Cheats));
         break;
+    case Id::DeleteCheats: // AzaharVR: the page, then a cheat on it, then the question
+        view.cheats_delete = true;
+        view.scroll[static_cast<std::size_t>(view.tab)] = 0.0f;
+        break;
+    case Id::DeleteCheat: {
+        const auto& cheats = model.mods.cheats.cheats;
+        if (t.index >= 0 && t.index < static_cast<int>(cheats.size())) {
+            view.confirm = {Id::DeleteCheat, t.index,
+                            cheats[static_cast<std::size_t>(t.index)].name};
+        }
+        break;
+    }
     case Id::CheatsOtherVersion: // AzaharFrame scroll: opens or closes, kept per game this session
         view.cheats_other_open = !view.cheats_other_open;
         cheats_other_open[model.game_title] = view.cheats_other_open;
@@ -3199,6 +3571,9 @@ void MenuPanel::Click(Target t, Host& host) {
             const auto& cheats = model.mods.cheats.cheats;
             if (t.index < static_cast<int>(cheats.size())) {
                 const auto& cheat = cheats[static_cast<std::size_t>(t.index)];
+                if (cheat.unavailable) {
+                    break; // AzaharVR sm3dl: not on this copy (its tooltip says so)
+                }
                 if (!cheat.enabled && !cheat.version_note.empty()) {
                     view.confirm = {Id::Cheat, t.index, cheat.name};
                     break;
@@ -3500,7 +3875,9 @@ void MenuPanel::Click(Target t, Host& host) {
             Menu::MenuView v = view;
             v.confirm = c;
             if (!own && Menu::CompatConfirmDialog(model, v).kind != Menu::ModsDialogKind::None) {
-                if (t.id == Id::DialogConfirm) {
+                if (t.id == Id::DialogConfirm && c.id == Id::DeleteCheat) { // AzaharVR
+                    ask(MenuCommand::RemoveCheat, c.index);
+                } else if (t.id == Id::DialogConfirm) {
                     const int allowed = Menu::CompatConfirmFlags(model, v);
                     if (c.id == Id::ModInstall) {
                         ask_text(MenuCommand::InstallMod, c.key, allowed);
@@ -3542,6 +3919,14 @@ void MenuPanel::Click(Target t, Host& host) {
     }
     case Id::EditControls: // AzaharFrame remap
         BeginEdit();
+        if (const auto first = Menu::CurrentAppMenu().controls.edit) { // AzaharVR
+            for (const Input::DeviceInfo& d : Input::Devices::List()) {
+                if (d.id == first(model) && d.kind != Input::DeviceKind::Frame) {
+                    BeginDeviceEdit(d.id, Input::ReportsByLabel(d.type, d.steam_input));
+                    break;
+                }
+            }
+        }
         break;
     case Id::Ctgp7Install: // AzaharFrame ctgp7: the CTGP-7 segment (citra_qt/frame_ctgp7.cpp)
         ask(MenuCommand::Ctgp7Install);
@@ -3640,8 +4025,20 @@ void MenuPanel::Click(Target t, Host& host) {
     case Id::HideBottomScreen:
         SetSetting(t.id, model.hide_bottom_screen ? 0 : 1, host);
         break;
+    case Id::GazeDimSecondary:
+        SetSetting(t.id, model.gaze_dim_secondary ? 0 : 1, host);
+        break;
+    case Id::EyeTrackedConvergence:
+        SetSetting(t.id, model.eye_tracked_convergence ? 0 : 1, host);
+        break;
+    case Id::HoloWindow:
+        SetSetting(t.id, model.holo_window ? 0 : 1, host);
+        break;
     case Id::FreeScreenPosition:
         SetSetting(t.id, model.free_screen_position ? 0 : 1, host);
+        break;
+    case Id::ShareButtons: // Edit Controls
+        SetSetting(Id::ShareButtons, model.share_buttons ? 0 : 1, host);
         break;
     case Id::ShowStats:
         SetSetting(t.id, model.show_stats ? 0 : 1, host);
@@ -3731,6 +4128,9 @@ void MenuPanel::Click(Target t, Host& host) {
     case Id::MenuPausesGame: // AzaharVR
         SetSetting(t.id, model.menu_pauses_game ? 0 : 1, host);
         break;
+    case Id::MenuSounds:
+        SetSetting(t.id, model.menu_sounds ? 0 : 1, host);
+        break;
     case Id::MatchBottom: // AzaharFrame fixa
     case Id::MatchBottomNormal:
         SetSetting(t.id, model.match_bottom ? 0 : 1, host);
@@ -3744,6 +4144,12 @@ void MenuPanel::Click(Target t, Host& host) {
     case Id::AsyncShaders:
         SetSetting(t.id, model.async_shaders ? 0 : 1, host);
         break;
+    case Id::EvenFramePacing: // AzaharVR timing
+        SetSetting(t.id, model.even_frame_pacing ? 0 : 1, host);
+        break;
+    case Id::New3dsClock: // AzaharVR timing
+        SetSetting(t.id, model.new_3ds_clock ? 0 : 1, host);
+        break;
     case Id::ImmersiveOffsetReset:
         SetSetting(t.id, 0, host);
         break;
@@ -3756,11 +4162,13 @@ void MenuPanel::Click(Target t, Host& host) {
     case Id::ControllerType:     // AzaharVR pchelp
         view.open_menu = t.id; // a menu button: its menu
         break;
-    case Id::BrowseShader: {
-        view.scroll[static_cast<std::size_t>(view.tab)] = 0.0f;
+    case Id::BrowseShader:
+    case Id::ImportLosslessDll: { // AzaharVR: the same browser, for Lossless.dll
+        browser_return.Press(view);
         MenuRequest browse;
         browse.command = MenuCommand::InstallFromZip;
-        browse.value = static_cast<int>(Menu::ZipTarget::Shaders);
+        browse.value = static_cast<int>(t.id == Id::ImportLosslessDll ? Menu::ZipTarget::LosslessDll
+                                                                       : Menu::ZipTarget::Shaders);
         browse.per_game = scope != 0;
         if (host.request) {
             host.request(browse);
@@ -3790,12 +4198,16 @@ void MenuPanel::Click(Target t, Host& host) {
         if (t.index >= 0 && t.index < static_cast<int>(Menu::SettingsSection::Count) &&
             static_cast<Menu::SettingsSection>(t.index) != view.section) {
             view.section = static_cast<Menu::SettingsSection>(t.index);
+            view.page = Menu::Page::Tabs;
             view.scroll[static_cast<std::size_t>(Menu::Tab::Settings)] = 0.0f;
         }
         break;
     case Id::ScreenLayout:
     case Id::MoveScreens:
     case Id::TouchpadTouch:
+    case Id::TouchpadSide: // AzaharVR input
+    case Id::TouchpadTouchLeft:
+    case Id::PointerDot:
     case Id::BottomScreenReticle: // AzaharFrame mouse
     case Id::ReticleAtEdge:
     case Id::StatsPosition:
@@ -3818,14 +4230,18 @@ void MenuPanel::Click(Target t, Host& host) {
     case Id::KiuPowerMenu: // AzaharFrame kiuaim
     case Id::KiuHudLinked: // AzaharFrame kiu140
     case Id::KiuStickClick: // AzaharFrame kiucam
+    case Id::KiuDodge:
     case Id::Kiu60Fps: // AzaharFrame kiu60
     case Id::Pd3dsCamera:
     case Id::Pd3dsZoom:
     case Id::Pd3dsCompanion:
     case Id::Pd3dsCompanionLocation:
+    case Id::PdCompanionFlat:
     case Id::PokeHudUpscaling:
     case Id::KiuHideOffHand: // AzaharFrame kiuhands
     case Id::KiuTalkPortraits: // AzaharFrame kiuaim
+    case Id::KiuBattleScreens: // AzaharVR
+    case Id::KiuPortraitsBoth:
     case Id::KiuPortraitsLinked:
     case Id::WristSide:       // Back, Inside
     case Id::WindowScale:
@@ -3850,15 +4266,19 @@ void MenuPanel::Click(Target t, Host& host) {
     case Id::StereoStyle:
     case Id::DominantEye:
     case Id::DioramaVolume:
+    case Id::DioramaShadows:
     case Id::DioramaAutoDepth:
     case Id::StereoDebugTint:
     case Id::Synthetic3d: // Next-gen 3D: Off | Depth Shift | True 3D
     case Id::ColorCorrection:
     case Id::GbaMapSplit:
+    case Id::SuperResolution:
+    case Id::MetaSuperResolution:
+    case Id::FrameGen:
         if (t.index >= 0) {
             // AzaharFrame kiuweap2: Aiming turned on in Kid Icarus: "Angel's Aim Is On", once
             // (a plain new key remembers it).
-            if (t.id == Id::GyroAim &&
+            if (t.id == Id::GyroAim && !Menu::HasAimPlate() && // else it's in the rail anyway
                 Menu::AngelsIntroDue(model.gyro_aim, t.index, model.mods.angels_aim.shown,
                                      model.angels_intro_shown)) {
                 view.angels_intro = true;
@@ -3905,6 +4325,10 @@ void MenuPanel::Click(Target t, Host& host) {
     }
     case Id::ImportSave:
         ask(MenuCommand::ImportSave);
+        break;
+    case Id::OptimizePreset: // AzaharVR: measures the game, then applies (ApplyOptimize)
+        Optimize::Ask();
+        ask(MenuCommand::Continue);
         break;
     default:
         // AzaharVR: the rows whose state the Secondary Screen's driver has
@@ -4112,16 +4536,14 @@ bool MenuPanel::GamesInput(const Input::InputFrame& in, bool enabled, bool on_pa
     return true;
 }
 
-void MenuPanel::Frame(const FrameInfo& info, const Input::InputFrame& in, bool have_input,
-                      Host& host, std::vector<Quad>& layers, std::optional<XrPosef>& cursor) {
+void MenuPanel::Frame(int64_t now, const Pointer& pointer, const Input::InputFrame& in,
+                      bool have_input, Host& host) {
     if (!open) {
         return;
     }
-    const XrTime now = info.display_time;
     const float dt =
         last_time ? std::min(0.1f, static_cast<float>(now - last_time) * 1e-9f) : 0.0f;
     last_time = now;
-    chain.Poll();
     BuildModel(host);
     if (model.game_title != cheats_other_game) {
         // AzaharFrame scroll: another game: its own For Another Version section (closed at first)
@@ -4133,41 +4555,18 @@ void MenuPanel::Frame(const FrameInfo& info, const Input::InputFrame& in, bool h
             git != cheats_toggled_groups.end() ? git->second : std::set<std::string>{};
     }
 
-    // ---- The beams ----
-    const Input::PanelQuad quad{ToInput(pose), width_m, Height(), true};
-    std::array<Input::QuadHit, 2> hit{};
-    std::array<bool, 2> edge{};
-    for (int h = 0; h < Input::kNumHands; h++) {
-        const auto& hand = in.hand[static_cast<std::size_t>(h)];
-        const bool down = have_input && hand.trigger > (trigger_down[h] ? kLetGo : kPress);
-        edge[h] = down && !trigger_down[h];
-        trigger_down[h] = down;
-        if (have_input && hand.active) {
-            hit[h] = Input::IntersectQuad(Input::RayFromPose(hand.aim), quad);
-        }
-        if (edge[h] && hit[h].in_bounds) {
-            active_hand = h;
+    if (view.cheats_delete && !Menu::CheatsDeletePage(model, view)) { // AzaharVR
+        view.cheats_delete = false; // another page, or the last one is deleted
+        if (view.tab == Menu::Tab::Mods && view.mods_segment == Menu::ModsSegment::Cheats) {
+            view.scroll[static_cast<std::size_t>(view.tab)] = 0.0f;
         }
     }
-    int p = -1;
-    if (press_hand >= 0) {
-        p = press_hand;
-    } else if (hit[active_hand].in_bounds) {
-        p = active_hand;
-    } else if (hit[1 - active_hand].in_bounds) {
-        p = 1 - active_hand;
-    }
+
+    // ---- The pointer ----
+    const float x = pointer.x, y = pointer.y;
     Target hover{};
-    float x = 0.0f, y = 0.0f;
-    if (p >= 0 && hit[p].on_plane) {
-        x = hit[p].u * Menu::kPanelW;
-        y = hit[p].v * Menu::kPanelH;
-        if (hit[p].in_bounds) {
-            hover = layout.HitTest(x, y);
-            Input::Posef dot = ToInput(pose);
-            dot.position = hit[p].point_world;
-            cursor = ToXr(dot);
-        }
+    if (pointer.on_panel) {
+        hover = layout.HitTest(x, y);
     }
     // A (right controller) clicks too, for the hand that points.
     const bool a = have_input && in.a;
@@ -4183,8 +4582,7 @@ void MenuPanel::Frame(const FrameInfo& info, const Input::InputFrame& in, bool h
     }
 
     // ---- The Games tab's focus ---- (AzaharVR)
-    if (GamesInput(in, have_input && press_hand < 0, p >= 0 && hit[p].in_bounds, x, y, a_edge,
-                   host)) {
+    if (GamesInput(in, have_input && !pressing, pointer.on_panel, x, y, a_edge, host)) {
         a_edge = false;
     }
     if (view.games.focus.shown && view.tab == Menu::Tab::Games) {
@@ -4195,7 +4593,7 @@ void MenuPanel::Frame(const FrameInfo& info, const Input::InputFrame& in, bool h
     // AzaharFrame scroll: the list of the tab shown; another tab (or a click that moved it)
     // stops a fling and a stick's build-up.
     const auto list_scroll = [this]() -> float& {
-        return view.scroll[static_cast<std::size_t>(view.tab)];
+        return Menu::ShownScroll(view, ZipShown(model, view));
     };
     if (view.tab != scroll_tab || list_scroll() != scroll_seen) {
         scroll_tab = view.tab;
@@ -4204,20 +4602,20 @@ void MenuPanel::Frame(const FrameInfo& info, const Input::InputFrame& in, bool h
     }
     const bool can_scroll =
         layout.max_scroll > 0.0f && !layout.scroll_locked && view.open_menu == Id::None;
-    const bool press_edge = press_hand < 0 && p >= 0 && (edge[p] || a_edge);
+    const bool press_edge = !pressing && pointer.here && (pointer.press || a_edge);
     if (press_edge) {
         list_drag.Stop(); // a press catches a coasting list
     }
     // AzaharFrame scroll: a press in the list's empty space can drag it too
-    const bool on_list = press_edge && can_scroll && layout.bar.Valid() && hit[p].in_bounds &&
+    const bool on_list = press_edge && can_scroll && layout.bar.Valid() && pointer.on_panel &&
                          layout.bar.list.Contains(x, y);
     if (press_edge && hover.id == Id::Scrollbar && can_scroll && layout.bar.Valid()) {
         // AzaharFrame scroll: the thumb held (it follows the beam), or the track paged
-        press_hand = p;
+        pressing = true;
         view.pressed = hover;
         list_scroll() = bar_press.Begin(layout.bar, list_scroll(), y);
     } else if (press_edge && ((hover.id != Id::None && hover.id != Id::Scrollbar) || on_list)) {
-        press_hand = p;
+        pressing = true;
         view.pressed = hover;
         press_s = 0.0f;
         list_drag.Press(y, list_scroll(), press_s); // a press that moves scrolls the list
@@ -4226,10 +4624,10 @@ void MenuPanel::Frame(const FrameInfo& info, const Input::InputFrame& in, bool h
             view.dragging = hover.id;
         }
     }
-    if (press_hand >= 0) {
+    if (pressing) {
         press_s += dt;
         if (bar_press.Active()) {
-            if (p == press_hand && hit[p].on_plane && layout.bar.Valid()) {
+            if (pointer.on_plane && layout.bar.Valid()) {
                 list_scroll() = bar_press.Update(layout.bar, list_scroll(), y, dt);
             }
         } else if (view.dragging != Id::None) {
@@ -4262,7 +4660,7 @@ void MenuPanel::Frame(const FrameInfo& info, const Input::InputFrame& in, bool h
                     }
                 }
             }
-        } else if (can_scroll && p == press_hand && hit[p].on_plane) {
+        } else if (can_scroll && pointer.on_plane) {
             // Dragged past the slop: the list follows the beam and nothing is clicked.
             float s = list_scroll();
             if (list_drag.Move(y, press_s, s, layout.max_scroll)) {
@@ -4270,7 +4668,7 @@ void MenuPanel::Frame(const FrameInfo& info, const Input::InputFrame& in, bool h
                 view.pressed = {};
             }
         }
-        const bool let_go = !trigger_down[press_hand] && !a_down; // both let go
+        const bool let_go = !pointer.held && !a_down; // both let go
         if (let_go) {
             if (bar_press.Active()) {
                 bar_press.End();
@@ -4289,15 +4687,24 @@ void MenuPanel::Frame(const FrameInfo& info, const Input::InputFrame& in, bool h
             }
             list_drag.Release(press_s);
             view.pressed = {};
-            press_hand = -1;
+            pressing = false;
         }
-    } else if (p < 0 && (edge[0] || edge[1] || a_edge) && view.open_menu != Id::None) {
+    } else if (!pointer.here && (pointer.press_beside || a_edge) && view.open_menu != Id::None) {
         view.open_menu = Id::None; // a click beside the panel closes a drop-down menu
     }
     if (bar_press.Active()) {
         hover = {Id::Scrollbar}; // AzaharFrame scroll: held, it stays wide wherever the beam is
     } else if (list_drag.Dragging()) {
         hover = {}; // no row lights up under a dragging beam
+    }
+    if (hover != view.hover && hover.id != Id::None && hover.id != Id::Scrollbar) {
+        const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count();
+        if (now_ns - last_hover_sound_ns >= 65'000'000LL) {
+            last_hover_sound_ns = now_ns;
+            UiSound::Play(UiSound::Cue::Hover);
+        }
     }
     view.hover = hover;
 
@@ -4351,6 +4758,8 @@ void MenuPanel::Frame(const FrameInfo& info, const Input::InputFrame& in, bool h
         } else if (view.tab == Menu::Tab::Mods && // AzaharFrame kiuaim: a group's page, More
                    view.mods_segment == Menu::ModsSegment::AngelsAim &&
                    Menu::AimPageBack(model, view)) {
+        } else if (Menu::CheatsDeletePage(model, view)) { // AzaharVR
+            Click({Id::SlotsBack}, host);
         } else if (mods_shown && view.mods_page == Menu::ModsPage::Install) {
             Click({Id::ModsBack}, host);
         } else if (textures_shown && view.textures_page == Menu::TexturesPage::Download) {
@@ -4386,7 +4795,11 @@ void MenuPanel::Frame(const FrameInfo& info, const Input::InputFrame& in, bool h
         // Either stick; the further it is pushed the faster, and held over it speeds up. A
         // held thumb or a dragged list has the scroll to itself; let go, the stick stops it.
         float& s = list_scroll();
-        const bool can = layout.max_scroll > 0.0f && !layout.scroll_locked &&
+        // (a page just opened or left isn't drawn yet: its list's end isn't known)
+        const bool drawn =
+            !Menu::GraphicsRowsBehindPages() || view.tab != Menu::Tab::Settings ||
+            (layout_page == view.page && layout_browser == ZipShown(model, view));
+        const bool can = drawn && layout.max_scroll > 0.0f && !layout.scroll_locked &&
                          view.open_menu == Id::None && !bar_press.Active() &&
                          !list_drag.Dragging();
         if (can) {
@@ -4402,9 +4815,11 @@ void MenuPanel::Frame(const FrameInfo& info, const Input::InputFrame& in, bool h
                 list_drag.Stop();
             }
         }
-        s = std::clamp(s, 0.0f, layout.max_scroll);
+        if (drawn) {
+            s = std::clamp(s, 0.0f, layout.max_scroll);
+        }
         if (view.tab == Menu::Tab::Games && can && !stick_scroll.Active() &&
-            !list_drag.Flinging() && press_hand < 0) { // AzaharVR: rests on a row's edge
+            !list_drag.Flinging() && !pressing) { // AzaharVR: rests on a row's edge
             const float rest_at = Menu::GamesRestScroll(s, layout.max_scroll);
             s += (rest_at - s) * std::min(1.0f, dt * 14.0f);
             if (std::fabs(rest_at - s) < 0.5f) {
@@ -4420,6 +4835,7 @@ void MenuPanel::Frame(const FrameInfo& info, const Input::InputFrame& in, bool h
                              : hover;
     const Id rest = rests.id;
     const bool indexed = rest == Id::GameTile || rest == Id::GameOptions || // AzaharVR
+                         rest == Id::PlayWay || // AzaharVR: which way's button
                          rest == Id::ModVersion || rest == Id::ModNote || rest == Id::PackNote ||
                          rest == Id::ModCompat || rest == Id::PackCompat || // AzaharFrame compat
                          rest == Id::PartUp || rest == Id::PartDown ||      // AzaharFrame texparts
@@ -4442,7 +4858,8 @@ void MenuPanel::Frame(const FrameInfo& info, const Input::InputFrame& in, bool h
             return i >= 0 && i < static_cast<int>(offers.size()) ? &offers[static_cast<std::size_t>(i)] : nullptr;
         };
         bool row_text = false; // AzaharFrame modcat2: the chip's tooltip, a row's notes
-        if (rest == Id::GameTile || rest == Id::GameOptions) { // AzaharVR: GameTooltip, "" shows none
+        if (rest == Id::GameTile || rest == Id::GameOptions || // AzaharVR: GameTooltip, "" shows none
+            rest == Id::PlayWay) { // the program's page has its text
             row_text = true;
         } else if (rest == Id::ModVersion) {
             row_text = at_offer(rest_idx) && !at_offer(rest_idx)->version_tip.empty();
@@ -4476,17 +4893,79 @@ void MenuPanel::Frame(const FrameInfo& info, const Input::InputFrame& in, bool h
             view.tooltip_index = rest_idx;
         }
     }
-    if (view.pressed.id != Id::None) {
+    if (view.pressed.id != Id::None || no_tooltip) {
         view.tooltip = Id::None;
         view.tooltip_index = -1;
     }
 
     view.remap = remap.View();
     GamesTitleScroll(dt); // AzaharVR
+}
 
-    // ---- A redraw when anything changed; the newest drawing to the swapchain ----
-    if (chain.Valid() && (!posted_any || !(model == posted_model) || !(view == posted_view) ||
-                          (view.tab == Menu::Tab::Controls && shared->art_ready.exchange(false)))) {
+void MenuPanel::ScrollBy(float dp) {
+    float& s = view.scroll[static_cast<std::size_t>(view.tab)];
+    s = std::clamp(s + dp, 0.0f, layout.max_scroll);
+}
+
+void MenuPanel::StepSlider(Id id, int steps, Host& host) {
+    const auto track = std::find_if(layout.sliders.begin(), layout.sliders.end(),
+                                    [id](const auto& s) { return s.id == id; });
+    if (track == layout.sliders.end() ||
+        model.locked[static_cast<std::size_t>(id)] != Lock::None) {
+        return;
+    }
+    const Menu::SliderRange r = Menu::SliderFor(id);
+    const float from = stepped == id ? stepped_t : track->t;
+    const float to = std::clamp(r.min + std::round(from * (r.max - r.min) / r.step) * r.step +
+                                    static_cast<float>(steps) * r.step,
+                                r.min, r.max);
+    stepped = id;
+    stepped_t = (to - r.min) / (r.max - r.min);
+    SetSetting(id, static_cast<int>(to), host);
+}
+
+Menu::Target MenuPanel::TabOn() const {
+    for (const Menu::Plate& p : Menu::RailPlates(model)) {
+        if (Menu::PlateShows(p, view)) {
+            return {Id::TabButton, p.Index()};
+        }
+    }
+    return {};
+}
+
+void MenuPanel::StepTab(int by, Host& host) {
+    const auto plates = Menu::RailPlates(model);
+    const auto now = std::find_if(plates.begin(), plates.end(), [&](const Menu::Plate& p) {
+        return Menu::PlateShows(p, view);
+    });
+    if (plates.empty() || now == plates.end() || layout.scroll_locked || remap.Editing()) {
+        return;
+    }
+    const int n = static_cast<int>(plates.size());
+    const auto& next = plates[static_cast<std::size_t>(
+        (static_cast<int>(now - plates.begin()) + by + n) % n)];
+    Click({Id::TabButton, next.Index()}, host);
+}
+
+bool MenuPanel::GiveKey(int code, Host& host) {
+    if (remap.Listening() < 0 || remap.Source() != Menu::RemapSource::Keyboard) {
+        return false;
+    }
+    if (!edit_pad_listening && code > 0 && code < Input::kNumKeys) {
+        EditChanged(remap.Press(code), host);
+    }
+    return true;
+}
+
+void MenuPanel::Redraw() {
+    if (settings_scroll && view.page != Menu::Page::About && // AzaharVR: back from About
+        view.page != Menu::Page::App) {
+        view.scroll[static_cast<std::size_t>(Menu::Tab::Settings)] = *settings_scroll;
+        layout.max_scroll = std::max(layout.max_scroll, *settings_scroll); // till its own is drawn
+        settings_scroll.reset();
+    }
+    if (!posted_any || !(model == posted_model) || !(view == posted_view) ||
+        (view.tab == Menu::Tab::Controls && shared->art_ready.exchange(false))) {
         posted_any = true;
         posted_model = model;
         posted_view = view;
@@ -4499,31 +4978,26 @@ void MenuPanel::Frame(const FrameInfo& info, const Input::InputFrame& in, bool h
         }
         shared->cv.notify_one();
     }
-    {
-        std::scoped_lock lock{shared->mutex};
-        if (shared->done_seq != uploaded && !shared->pixels.empty() && chain.Valid()) {
-            uploaded = shared->done_seq;
-            chain.Upload(reinterpret_cast<const uint8_t*>(shared->pixels.data()));
-            layout = shared->layout;
-            stale_uploaded = true; // AzaharFrame kbd
-        }
+}
+
+bool MenuPanel::Take(const std::function<void(const uint32_t*)>& take) {
+    std::scoped_lock lock{shared->mutex};
+    if (shared->done_seq == uploaded || shared->pixels.empty()) {
+        return false;
     }
-    if (stale && stale_uploaded && !chain.Busy()) {
-        stale = false; // AzaharFrame kbd: the keyboard's pixels are gone
+    uploaded = shared->done_seq;
+    take(shared->pixels.data());
+    layout = shared->layout;
+    layout_page = shared->layout_page;
+    layout_browser = shared->layout_browser;
+    if (uploaded == posted) {
+        stepped = Id::None; // AzaharVR windowmenu
     }
-    if (chain.HasImage() && info.should_render && !stale) {
-        Quad q;
-        q.swapchain = chain.Handle();
-        q.image_rect = {{0, 0}, {kTexW, kTexH}};
-        q.pose = pose;
-        q.size = {width_m, Height()};
-        q.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-        layers.push_back(q);
-    }
+    return true;
 }
 
 void MenuPanel::Worker() {
-    Menu::Kit kit(kPxPerDp);
+    Menu::Kit kit(px_per_dp);
     Menu::TabMenu menu;
     Vis::MenuDiagramArt art;
     bool art_tried = false;
@@ -4540,7 +5014,7 @@ void MenuPanel::Worker() {
     auto art_scheme = Input::ControllerScheme::Frame;
     bool art_ok = false;
     Vis::HelpPage text_page;
-    menu.SetDiagram([&](Menu::Kit& k, const Menu::Rect& area, int page) {
+    const auto draw_diagram = [&](Menu::Kit& k, const Menu::Rect& area, int page) {
         if (!have_diagram || !art_tried || art_scheme != scheme_drawn) {
             return; // the drawings of these controllers are still to come
         }
@@ -4555,7 +5029,12 @@ void MenuPanel::Worker() {
         } else if (Common::FrameProduct::kHasControllerSchemes) {
             DrawMenuHelpRows(k, area, page == 0 ? text_page.game : text_page.window);
         }
-    });
+    };
+    menu.SetDiagram(draw_diagram);
+    std::optional<Menu::BandPainter> bands; // AzaharVR windowmenu: a page for a large window
+    if (const int count = Menu::BandsFor(px_per_dp); count > 1) {
+        bands.emplace(px_per_dp, tex_w, tex_h, count, draw_diagram);
+    }
     frame_xr::ui::Canvas canvas;
     while (true) {
         Menu::MenuModel m;
@@ -4599,18 +5078,27 @@ void MenuPanel::Worker() {
                 scheme_drawn = scheme;
                 have_diagram = true;
             }
+            if (const auto own = Menu::CurrentAppMenu().controls.diagram) { // AzaharVR
+                diagram = own(m);
+            }
         }
         const auto t0 = std::chrono::steady_clock::now();
-        canvas.Init(kTexW, kTexH);
-        kit.Begin(canvas);
-        menu.Draw(kit, m, v);
+        if (bands) {
+            bands->Draw(m, v);
+        } else {
+            canvas.Init(tex_w, tex_h);
+            kit.Begin(canvas);
+            menu.Draw(kit, m, v);
+        }
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - t0)
                             .count();
         {
             std::scoped_lock lock{shared->mutex};
-            shared->pixels.swap(canvas.px);
-            shared->layout = menu.Layout();
+            shared->pixels.swap(bands ? bands->Pixels() : canvas.px);
+            shared->layout = bands ? bands->Layout() : menu.Layout();
+            shared->layout_page = v.page;
+            shared->layout_browser = ZipShown(m, v);
             shared->done_seq = seq;
         }
         static bool logged = false;
@@ -4622,11 +5110,12 @@ void MenuPanel::Worker() {
         // pchelp: of the controllers in use (lane/pc-diagrams' MakeSchemeMenuDiagramArt), made
         // again when they change.
         if (const auto want = static_cast<Input::ControllerScheme>(m.controls_scheme);
-            !art_tried || want != art_scheme) {
+            (!art_tried || want != art_scheme) &&
+            (!bands || v.tab == Menu::Tab::Controls)) { // larger ones take seconds
             art_tried = true;
             art_scheme = want;
             std::string error;
-            if (auto made = Vis::MakeSchemeMenuDiagramArt(want, kPxPerDp * 0.6f, &error)) {
+            if (auto made = Vis::MakeSchemeMenuDiagramArt(want, px_per_dp * 0.6f, &error)) {
                 art = std::move(*made);
                 art_ok = true;
             } else {

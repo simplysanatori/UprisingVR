@@ -18,8 +18,12 @@
 #include "common/logging/log.h"
 #include "core/cheats/online.h"
 #include "core/cheats/game_version.h" // AzaharFrame versions
+#include "common/frame_app.h"
+#include "core/file_sys/code_manifest.h" // AzaharVR timing
+#include "core/homebrew/dqxi.h" // AzaharVR dqxi
 #include "core/mods/catalog_schema.h" // AzaharFrame harden
 #include "core/custom_tex/download.h" // AzaharFrame catalog3 round 2: Drive pages, ids
+#include "core/mods/layerpatches.h" // AzaharVR layerpatches
 #include "core/mods/library.h"
 #include "core/mods/aspect.h" // AzaharFrame fixes7
 #include "core/mods/transfer.h" // AzaharFrame fixes7
@@ -113,6 +117,7 @@ bool PartMatches(const std::string& pattern, const std::string& part, u64 title_
 
 bool IsExefsName(std::string_view n) {
     return n == "code.bin" || n == "code.ips" || n == "code.bps" || n == "icon.bin" ||
+           n == FileSys::CodeManifest::kFileName || // AzaharVR timing
            n == "banner.bnr" || n == "logo.bcma.lz";
 }
 
@@ -389,7 +394,8 @@ std::string ConflictKey(std::string_view rel) {
     const auto parts = Split(rel);
     if (parts.size() == 1 || (parts.size() == 2 && parts[0] == "exefs")) {
         const std::string& name = parts.back();
-        if (name == "code.ips" || name == "code.bps") {
+        if (name == "code.ips" || name == "code.bps" ||
+            name == FileSys::CodeManifest::kFileName) { // AzaharVR timing: it speaks for the patch
             return "code-patch";
         }
         if (IsExefsName(name)) {
@@ -446,6 +452,7 @@ struct Library::Manifest {
     // AzaharFrame catalog3: a change that waits for the running game to stop ("" none): "activate"
     // (downloaded, files not in the game's folders yet), "deactivate", "remove"
     std::string pending;
+    bool going_in = false; // AzaharVR: with "activate": some of the files may be there already, maybe not whole
     bool unscanned = false; // AzaharFrame catalog3
 };
 
@@ -484,6 +491,14 @@ std::string Library::LibraryDir(u64 title_id) const {
     return fmt::format("{}mod-library/{}/", load_dir_, TitleIdText(title_id));
 }
 
+std::string Library::NextDir(u64 title_id, const std::string& mod_id) const {
+    return LibraryDir(title_id) + ".next-" + mod_id + "/";
+}
+
+std::string Library::OldDir(u64 title_id, const std::string& mod_id) const {
+    return LibraryDir(title_id) + ".old-" + mod_id + "/";
+}
+
 bool Library::ReadManifest(const std::string& dir, Manifest& m) const {
     std::string text;
     if (!ReadFile(dir + "manifest.json", text)) {
@@ -500,6 +515,7 @@ bool Library::ReadManifest(const std::string& dir, Manifest& m) const {
         m.verified = j.value("verified", false);
         m.active = j.value("active", false);
         m.pending = j.value("pending", "");
+        m.going_in = j.value("going_in", false); // AzaharVR
         m.unscanned = j.value("unscanned", false);
         if (const auto a = j.find("aspect"); a != j.end() && a->is_string()) { // AzaharFrame fixes7
             m.aspect = NormalizeAspect(a->get<std::string>());
@@ -554,6 +570,9 @@ bool Library::WriteManifest(const std::string& dir, const Manifest& m) const {
     j["active"] = m.active;
     if (!m.pending.empty()) {
         j["pending"] = m.pending;
+    }
+    if (m.going_in) {
+        j["going_in"] = true; // AzaharVR
     }
     if (m.unscanned) {
         j["unscanned"] = true;
@@ -663,14 +682,22 @@ bool Library::RefreshCatalogOnce() {
         return false;
     }
     LOG_INFO(Frontend, "Mods: catalog refreshed in {} ms", ms);
+    if (Homebrew::Dqxi::EnsureEntry(*this)) { // AzaharVR dqxi: the Mods tab offers it too
+        LOG_INFO(Frontend, "Mods: Dragon Quest XI's translation is from the list built into this version");
+    }
     return true;
 }
 
 // One GET with redirects followed to GitHub's own hosts only.
 std::string ShortFailure(std::string_view e) {
     const auto has = [&](std::string_view needle) { return e.find(needle) != std::string_view::npos; };
-    if (e == kNeedsCtgp7 || e == "Needs a Newer Version of Azahar for Frame") { // AzaharFrame ctgp7
+    if (e == kNeedsCtgp7 || e.starts_with("Needs a Newer Version of ")) { // AzaharFrame ctgp7
         return std::string(e);
+    }
+    for (const char* reason : LayerPatches::kReasons) { // AzaharVR layerpatches
+        if (e == reason) {
+            return std::string(e);
+        }
     }
     if (e.rfind("Not Enough Space", 0) == 0 || e == kUnscanned) { // AzaharFrame catalog3
         return std::string(e); // "Not Enough Space: Needs 4.6 GB Free", "GameBanana Hasn't Scanned This File Yet"
@@ -843,7 +870,7 @@ bool Library::DownloadMegaFolder(const CatalogEntry& entry, u64 title_id, std::s
     if (!listed) {
         return false;
     }
-    const bool for_ctgp7 = !entry.requires_pack.empty();
+    const bool for_ctgp7 = entry.requires_pack == kRequiresCtgp7;
     std::vector<const Mega::FolderFile*> picks;
     const auto collect_for = [&](u64 rules_tid) {
         picks.clear();
@@ -1683,6 +1710,12 @@ bool Library::DownloadSource(const CatalogEntry& entry, u64 title_id, std::vecto
             error = reply.status == 404 ? "File not found" : fmt::format("Server returned {}", reply.status);
             return false;
         }
+        if (!s.sha256.empty() && // AzaharVR rfmods: CodeHash is the SHA-256 of any bytes
+            FileSys::CodeManifest::CodeHash(
+                {reinterpret_cast<const u8*>(reply.body.data()), reply.body.size()}) != s.sha256) {
+            error = "The downloaded file is not the one the list names";
+            return false;
+        }
         files.push_back({BaseName(s.path), std::move(reply.body)});
         return true;
     }
@@ -1834,7 +1867,8 @@ std::vector<ModInfo> Library::ListLoadedLocked(u64 title_id) const {
     if (fs::is_directory(lib, ec)) {
         for (const auto& item : fs::directory_iterator(lib, ec)) {
             Manifest m;
-            if (!item.is_directory() || !ReadManifest(item.path().string() + "/", m)) {
+            if (!item.is_directory() || item.path().filename().string().front() == '.' || // AzaharVR layerpatches
+                !ReadManifest(item.path().string() + "/", m)) {
                 continue;
             }
             ModInfo info;
@@ -1857,11 +1891,15 @@ std::vector<ModInfo> Library::ListLoadedLocked(u64 title_id) const {
             const bool on = EffectiveActive(m.active, m.pending);
             info.state = on ? ModState::Active : ModState::Inactive;
             info.pending = m.pending; // AzaharFrame catalog3
+            // AzaharVR layerpatches: a newer release that goes in when the game stops
+            if (Manifest next; m.active && m.pending == "activate" && ReadManifest(NextDir(title_id, m.id), next)) {
+                info.version = next.version;
+            }
             info.unscanned = m.unscanned;
             info.files = m.files;
             info.texture_files = m.texture_files; // AzaharFrame catalog3
             info.ctgp7_files = m.ctgp7_files;     // AzaharFrame ctgp7
-            if (m.active) {
+            if (m.active || m.going_in) {
                 owned.insert(m.files.begin(), m.files.end()); // still in the folder until it is taken out
             }
             (on ? active : inactive).push_back(std::move(info));
@@ -1996,6 +2034,12 @@ std::vector<AvailableMod> Library::ListAvailable(u64 title_id, std::optional<u32
     return out;
 }
 
+void KeepFitting(std::vector<AvailableMod>& list) {
+    std::erase_if(list, [](const AvailableMod& a) {
+        return !a.compat.Fits() && !a.active && !a.in_library;
+    });
+}
+
 // AzaharFrame compat: those for the game's own version first (with `game`; without it the
 // build the code matches first), then the most downloaded (unknown counts last), then by name.
 // AzaharFrame fixd: the verified ones right after the version fit, then fixes7's recommended ones.
@@ -2043,6 +2087,7 @@ RemoveOutcome Library::RemoveFilesOf(u64 title_id, const std::vector<std::string
         if (!IsModPath(rel) && rel != kLegacyMarker) {
             continue;
         }
+        Step();
         fs::remove(mods + rel, ec);
         if (ec) {
             return {false, "Cannot delete " + rel};
@@ -2068,6 +2113,7 @@ RemoveOutcome Library::RemoveTextureFiles(u64 title_id, const std::string& mod_i
         Common::FS::TexturePlace(load_dir_, TitleIdText(title_id)).generic_string() + '/';
     std::error_code ec;
     for (const auto& rel : files) {
+        Step();
         fs::remove(dir + rel, ec);
         if (ec) {
             return {false, "Cannot delete " + rel};
@@ -2084,6 +2130,7 @@ RemoveOutcome Library::RemoveCtgp7Files(const std::vector<std::string>& files) {
         if (ctgp7_dir_.empty() || (rel.rfind("MyStuff/", 0) != 0 && rel.rfind("gamefs/", 0) != 0)) {
             continue;
         }
+        Step();
         fs::remove(ctgp7_dir_ + rel, ec);
         if (ec) {
             return {false, "Cannot delete " + rel};
@@ -2122,12 +2169,15 @@ RemoveOutcome Library::DeactivateLocked(u64 title_id, const std::string& mod_id)
     if (mod_id.find('/') != std::string::npos || !ReadManifest(dir, m)) {
         return {false, "Mod not found"};
     }
+    std::error_code ec;
+    fs::remove_all(NextDir(title_id, mod_id), ec); // AzaharVR layerpatches: a newer release that waited
     // AzaharFrame catalog3: the running game's folders are never touched: the change waits for it to stop
     if (title_id == running_title_.load() && (m.active || m.pending == "activate")) {
         m.pending = m.active ? "deactivate" : ""; // staged and never applied: just drop the stage
         return WriteManifest(dir, m) ? RemoveOutcome{} : RemoveOutcome{false, "Cannot write the manifest"};
     }
-    if (m.active) {
+    if (m.active || m.going_in) {
+        fs::remove_all(OldDir(title_id, mod_id), ec); // AzaharVR: or it would be turned on again (RepairSwapLocked)
         auto r = RemoveFilesOf(title_id, m.files);
         if (!r.ok) {
             return r;
@@ -2142,8 +2192,7 @@ RemoveOutcome Library::DeactivateLocked(u64 title_id, const std::string& mod_id)
         }
         m.active = false;
     }
-    m.pending.clear();
-    if (!WriteManifest(dir, m)) {
+    if (!SetOffLocked(title_id, m)) {
         return {false, "Cannot write the manifest"};
     }
     return {};
@@ -2218,13 +2267,23 @@ RemoveOutcome Library::Remove(u64 title_id, const std::string& mod_id) {
 // of its own at the lowest priority, so a game that is running is not slowed by it. bsdtar inherits it.
 InstallOutcome Library::Install(u64 title_id, const std::string& mod_id, bool replace, bool allow_unscanned,
                                 bool other_version) {
+    return RunInstall(title_id, mod_id, replace, allow_unscanned, other_version, false);
+}
+
+// AzaharVR layerpatches
+InstallOutcome Library::Reinstall(u64 title_id, const std::string& mod_id) {
+    return RunInstall(title_id, mod_id, false, false, false, true);
+}
+
+InstallOutcome Library::RunInstall(u64 title_id, const std::string& mod_id, bool replace, bool allow_unscanned,
+                                   bool other_version, bool again) {
     InstallOutcome outcome;
     std::thread worker([&] {
         install_thread_ = std::this_thread::get_id(); // AzaharFrame fixes7: what Cancel stops
         Multipart::LowerThisThreadPriority();
         allow_unscanned_ = allow_unscanned;
         hit_unscanned_ = false;
-        outcome = InstallImpl(title_id, mod_id, replace, other_version);
+        outcome = InstallImpl(title_id, mod_id, replace, other_version, again);
         outcome.unscanned = hit_unscanned_;
         if (hit_unscanned_) {
             std::lock_guard lock{mutex_};
@@ -2238,7 +2297,7 @@ InstallOutcome Library::Install(u64 title_id, const std::string& mod_id, bool re
 }
 
 InstallOutcome Library::InstallImpl(u64 title_id, const std::string& mod_id, bool replace,
-                                    bool other_version) {
+                                    bool other_version, bool again) {
     CatalogEntry entry;
     {
         std::lock_guard lock{mutex_};
@@ -2255,15 +2314,23 @@ InstallOutcome Library::InstallImpl(u64 title_id, const std::string& mod_id, boo
         }
     }
     if (entry.id.empty()) {
+        if (again) { // AzaharVR layerpatches: nothing to download
+            return {InstallResult::NotAvailable, "No such mod for this game"};
+        }
         return InstallFromLibrary(title_id, mod_id, replace); // AzaharFrame zipinstall
     }
     if (!entry.Installable()) {
         return {InstallResult::NotAvailable, "This mod needs bsdtar (for 7z and rar), which wasn't found"};
     }
     // AzaharFrame ctgp7: a mod for CTGP-7 only once CTGP-7 is there; a pack this build doesn't know, never
-    if (!entry.requires_pack.empty()) {
+    // AzaharVR timing: a code manifest is no pack, but a build that doesn't know it must not install
+    // the mod either
+    // AzaharVR layerpatches: nor is a package built here one
+    const bool layerpatches = entry.requires_pack == LayerPatches::kRequires;
+    if (!entry.requires_pack.empty() && entry.requires_pack != kRequiresCodeManifest && !layerpatches) {
         if (entry.requires_pack != kRequiresCtgp7) {
-            return {InstallResult::NotAvailable, "Needs a Newer Version of Azahar for Frame"};
+            return {InstallResult::NotAvailable,
+                    std::string("Needs a Newer Version of ") + Common::FrameApp::Get().long_name};
         }
         if (!Ctgp7Installed()) {
             return {InstallResult::NotAvailable, kNeedsCtgp7};
@@ -2299,11 +2366,14 @@ InstallOutcome Library::InstallImpl(u64 title_id, const std::string& mod_id, boo
         std::lock_guard lock{mutex_};
         have = ReadManifest(dir, manifest);
     }
-    if (have && EffectiveActive(manifest.active, manifest.pending)) {
+    if (again && !have) { // AzaharVR layerpatches
+        return fail(InstallResult::NotAvailable, "No such mod for this game");
+    }
+    if (have && !again && EffectiveActive(manifest.active, manifest.pending)) {
         SetState(State::Phase::Done, mod_id, "");
         return {InstallResult::AlreadyInstalled, {}};
     }
-    if (have && manifest.active) { // AzaharFrame catalog3: it was going out when the game stops: it stays
+    if (have && !again && manifest.active) { // AzaharFrame catalog3: it was going out when the game stops: it stays
         std::lock_guard lock{mutex_};
         manifest.pending.clear();
         WriteManifest(dir, manifest);
@@ -2311,7 +2381,9 @@ InstallOutcome Library::InstallImpl(u64 title_id, const std::string& mod_id, boo
         return {InstallResult::AlreadyInstalled, {}};
     }
 
-    if (!have) {
+    // AzaharVR layerpatches: a reinstall leaves the installed one alone until the new one is complete
+    const std::string dest = again ? NextDir(title_id, entry.id) : dir;
+    if (!have || again) {
         // AzaharFrame catalog3: the files come from memory (one download) or from a folder on disk
         // (multipart); the same mapping puts them in the library either way.
         std::vector<ArchiveFile> archive;
@@ -2351,6 +2423,22 @@ InstallOutcome Library::InstallImpl(u64 title_id, const std::string& mod_id, boo
             }
             root = big_root_; // a download too big for memory was unpacked to disk
         }
+        if (layerpatches) { // AzaharVR layerpatches: from here on the finished files are the download
+            SetState(State::Phase::Installing, mod_id, fmt::format("Installing {}", entry.name));
+            if (!root.empty()) {
+                return fail(InstallResult::Error, LayerPatches::kBadPackage); // none is that large
+            }
+            const auto game = LayerPatches::OpenGame(game_source_ ? game_source_(title_id) : "", &error);
+            if (!game) {
+                return fail(InstallResult::Error, error);
+            }
+            auto built = LayerPatches::Build(
+                archive, *game, [this](u64 done, u64 total) { SetProgress(done, total); }, &cancel_);
+            if (!built.error.empty()) {
+                return fail(InstallResult::Error, built.error);
+            }
+            archive = std::move(built.files);
+        }
         if (!root.empty()) {
             for (const auto& f : ScanFiles(root)) {
                 paths.push_back(f);
@@ -2363,7 +2451,7 @@ InstallOutcome Library::InstallImpl(u64 title_id, const std::string& mod_id, boo
         // target path -> index in `paths` (the later of two files with one target wins)
         std::map<std::string, std::size_t> mod_targets, tex_targets, ct_targets;
         // AzaharFrame ctgp7: a CTGP-7 mod's mods-folder part only by its own rules (never detected)
-        const bool for_ctgp7 = !entry.requires_pack.empty();
+        const bool for_ctgp7 = entry.requires_pack == kRequiresCtgp7;
         const auto map_for = [&](u64 rules_tid) {
             mod_targets.clear();
             tex_targets.clear();
@@ -2418,7 +2506,7 @@ InstallOutcome Library::InstallImpl(u64 title_id, const std::string& mod_id, boo
         SetState(State::Phase::Installing, mod_id, fmt::format("Installing {}", entry.name));
         std::lock_guard lock{mutex_};
         std::error_code ec;
-        fs::remove_all(dir, ec);
+        fs::remove_all(dest, ec);
         manifest = {};
         manifest.id = entry.id;
         manifest.name = entry.name;
@@ -2477,29 +2565,206 @@ InstallOutcome Library::InstallImpl(u64 title_id, const std::string& mod_id, boo
         bool ok = true;
         for (const auto& [target, i] : mod_targets) {
             manifest.files.push_back(target);
-            ok = ok && put(dir + "files/" + target, i);
+            ok = ok && !(layerpatches && cancel_) && put(dest + "files/" + target, i);
         }
         for (const auto& [target, i] : tex_targets) {
             manifest.texture_files.push_back(target);
-            ok = ok && put(dir + "tex/" + target, i);
+            ok = ok && put(dest + "tex/" + target, i);
         }
         for (const auto& [target, i] : ct_targets) { // AzaharFrame ctgp7
             manifest.ctgp7_files.push_back(target);
-            ok = ok && put(dir + "ctgp7/" + target, i);
+            ok = ok && put(dest + "ctgp7/" + target, i);
         }
-        if (!ok || !WriteManifest(dir, manifest)) {
-            fs::remove_all(dir, ec);
-            return fail(InstallResult::Error, "Cannot write the mod library");
+        if (entry.code_manifest) { // AzaharVR timing: beside the code patch
+            const std::string target =
+                std::string(mod_targets.count("exefs/code.ips") + mod_targets.count("exefs/code.bps") > 0
+                                ? "exefs/"
+                                : "") +
+                FileSys::CodeManifest::kFileName;
+            if (mod_targets.count(target) == 0) {
+                manifest.files.push_back(target);
+            }
+            ok = ok && WriteFile(dest + "files/" + target, FileSys::CodeManifest::ToJson(*entry.code_manifest));
+        }
+        if (!ok || !WriteManifest(dest, manifest)) {
+            fs::remove_all(dest, ec);
+            return fail(InstallResult::Error, layerpatches && cancel_ ? "Cancelled" : "Cannot write the mod library");
         }
     }
     SetState(State::Phase::Installing, mod_id, fmt::format("Installing {}", entry.name));
 
     std::lock_guard lock{mutex_};
+    if (again) { // AzaharVR layerpatches
+        return SwapNextLocked(title_id, mod_id, entry.verified, false);
+    }
     return ActivateLocked(title_id, mod_id, manifest, entry.verified, replace);
 }
 
+// AzaharVR layerpatches
+InstallOutcome Library::SwapNextLocked(u64 title_id, const std::string& mod_id, bool verified, bool replace) {
+    const std::string dir = LibraryDir(title_id) + mod_id + "/";
+    const std::string next_dir = NextDir(title_id, mod_id);
+    const std::string old_dir = OldDir(title_id, mod_id);
+    const auto error = [&](const std::string& why) {
+        SetState(State::Phase::Failed, mod_id, "Install failed: " + why);
+        InstallOutcome o;
+        o.result = InstallResult::Error;
+        o.error = why;
+        return o;
+    };
+    std::error_code ec;
+    Manifest old, next;
+    if (!ReadManifest(dir, old) || !ReadManifest(next_dir, next)) {
+        fs::remove_all(next_dir, ec);
+        return error("Cannot write the mod library");
+    }
+    { // a conflict is known before anything changes: what is in the way later is ours (RepairSwapLocked)
+        Manifest in_place = old;
+        if (!old.active) {
+            in_place.ctgp7_files.clear();
+        }
+        const auto check = ActivateLocked(title_id, mod_id, next, verified, replace, &in_place);
+        if (check.result != InstallResult::Ok) {
+            fs::remove_all(next_dir, ec);
+            return check;
+        }
+    }
+    if (title_id == running_title_.load() && old.active) { // its files stay until the game stops
+        old.pending = "activate";
+        if (!WriteManifest(dir, old)) {
+            fs::remove_all(next_dir, ec);
+            return error("Cannot write the manifest");
+        }
+        SetState(State::Phase::Done, mod_id, fmt::format("{} Downloaded", next.name));
+        InstallOutcome staged;
+        staged.staged = true;
+        staged.textures_installed = !next.texture_files.empty();
+        return staged;
+    }
+
+    fs::remove_all(old_dir, ec);
+    Step();
+    fs::rename(dir, old_dir, ec);
+    if (ec) {
+        fs::remove_all(next_dir, ec);
+        return error("Cannot write the mod library");
+    }
+    Step();
+    fs::rename(next_dir, dir, ec);
+    InstallOutcome outcome;
+    if (ec) {
+        outcome = error("Cannot write the mod library");
+    } else {
+        const auto removed = old.active ? TakeOutLocked(title_id, old) : RemoveOutcome{};
+        outcome = removed.ok ? ActivateLocked(title_id, mod_id, next, verified, replace) : error(removed.error);
+    }
+    if (outcome.result == InstallResult::Ok) {
+        Step();
+        fs::remove_all(old_dir, ec);
+        return outcome;
+    }
+    fs::remove_all(next_dir, ec);
+    BringBackLocked(title_id, mod_id, old);
+    return outcome;
+}
+
+// AzaharVR
+RemoveOutcome Library::TakeOutLocked(u64 title_id, Manifest m) {
+    std::set<std::string> others, others_ctgp7;
+    for (const auto& other : ListLoadedLocked(title_id)) {
+        if (other.managed && other.id != m.id && (other.state == ModState::Active || !other.pending.empty())) {
+            others.insert(other.files.begin(), other.files.end());
+            others_ctgp7.insert(other.ctgp7_files.begin(), other.ctgp7_files.end());
+        }
+    }
+    std::erase_if(m.files, [&](const auto& f) { return others.contains(f); });
+    std::erase_if(m.ctgp7_files, [&](const auto& f) { return others_ctgp7.contains(f); });
+    auto removed = RemoveFilesOf(title_id, m.files);
+    if (removed.ok) {
+        removed = RemoveTextureFiles(title_id, m.id, m.texture_files);
+    }
+    if (removed.ok) {
+        removed = RemoveCtgp7Files(m.ctgp7_files);
+    }
+    return removed;
+}
+
+// AzaharVR: the installed one again, as it was, when the newer one couldn't take its place
+void Library::BringBackLocked(u64 title_id, const std::string& mod_id, Manifest old) {
+    const std::string dir = LibraryDir(title_id) + mod_id + "/";
+    const std::string old_dir = OldDir(title_id, mod_id);
+    const State failed = GetState();
+    const bool on = EffectiveActive(old.active, old.pending);
+    if (old.active) {
+        TakeOutLocked(title_id, old); // the rest of them
+    }
+    // Its files are out: cut off from here, it goes in at the next start like one that waited
+    old.active = false;
+    old.pending = on ? "activate" : "";
+    Step();
+    WriteManifest(old_dir, old);
+    std::error_code ec;
+    Step();
+    fs::remove_all(dir, ec);
+    Step();
+    fs::rename(old_dir, dir, ec);
+    if (!ec && on && ActivateLocked(title_id, mod_id, old, old.verified, true).result != InstallResult::Ok) {
+        SetOffLocked(title_id, old); // its files can't be written either: still in the library
+    }
+    SetState(failed.phase, failed.mod_id, failed.text);
+}
+
+// AzaharVR
+bool Library::SetOffLocked(u64 title_id, Manifest& m) {
+    m.active = false;
+    m.going_in = false;
+    m.pending.clear();
+    return WriteManifest(LibraryDir(title_id) + m.id + "/", m);
+}
+
+// AzaharVR: the app ended inside SwapNextLocked (or BringBackLocked): the old one's folder is still there.
+void Library::RepairSwapLocked(u64 title_id, const std::string& mod_id) {
+    const std::string dir = LibraryDir(title_id) + mod_id + "/";
+    const std::string old_dir = OldDir(title_id, mod_id);
+    std::error_code ec;
+    Manifest old, next;
+    const bool has_old = ReadManifest(old_dir, old);
+    if (!ReadManifest(dir, next)) { // between the renames, or half deleted: the old one again
+        if (has_old) {
+            fs::remove_all(dir, ec);
+            fs::rename(old_dir, dir, ec);
+            if (old.pending != "activate") { // else the newer one still goes in
+                fs::remove_all(NextDir(title_id, mod_id), ec);
+            }
+        }
+        return;
+    }
+    // The newer one is in or waits for the game to stop, or the old one was already being deleted
+    if (!has_old || next.active || (!next.pending.empty() && !next.going_in)) {
+        fs::remove_all(old_dir, ec);
+        return;
+    }
+    // Some of the old one's files may still be in, some of the newer one's already, the last one
+    // half written. All of them are this mod's: the swap only began with nothing else in the way
+    // but mods it was allowed to turn off, and TakeOutLocked leaves those theirs.
+    const bool on = EffectiveActive(old.active, old.pending);
+    auto removed = old.active ? TakeOutLocked(title_id, old) : RemoveOutcome{};
+    if (removed.ok) {
+        removed = TakeOutLocked(title_id, next);
+    }
+    // One the player had turned off stays off
+    if (removed.ok &&
+        (on ? ActivateLocked(title_id, mod_id, next, next.verified, true).result == InstallResult::Ok
+            : SetOffLocked(title_id, next))) {
+        Step();
+        fs::remove_all(old_dir, ec);
+        return;
+    }
+    BringBackLocked(title_id, mod_id, old);
+}
+
 InstallOutcome Library::ActivateLocked(u64 title_id, const std::string& mod_id, Manifest& manifest,
-                                       bool verified, bool replace) {
+                                       bool verified, bool replace, const Manifest* check_for) {
     const auto fail = [&](InstallResult r, const std::string& why) {
         SetState(State::Phase::Failed, mod_id, "Install failed: " + why);
         InstallOutcome o;
@@ -2550,6 +2815,10 @@ InstallOutcome Library::ActivateLocked(u64 title_id, const std::string& mod_id, 
     // (the player's, or CTGP-7's own) is never replaced: the player removes it first
     for (const auto& f : manifest.ctgp7_files) {
         std::error_code e;
+        if (check_for != nullptr && std::find(check_for->ctgp7_files.begin(), check_for->ctgp7_files.end(), f) !=
+                                        check_for->ctgp7_files.end()) {
+            continue; // AzaharVR layerpatches: this mod's own
+        }
         if (taken.count("ctgp7:" + f) == 0 && !ctgp7_dir_.empty() && fs::exists(ctgp7_dir_ + f, e)) {
             InstallOutcome o;
             o.result = InstallResult::Conflict;
@@ -2599,12 +2868,16 @@ InstallOutcome Library::ActivateLocked(u64 title_id, const std::string& mod_id, 
             SetState(State::Phase::Failed, mod_id, "Install failed: " + o.error);
             return o;
         }
-        for (const ModInfo* c : clashes) {
+        for (const ModInfo* c : check_for == nullptr ? clashes : std::vector<const ModInfo*>{}) {
             auto r = DeactivateLocked(title_id, c->id);
             if (!r.ok) {
                 return fail(InstallResult::Error, r.error);
             }
         }
+    }
+
+    if (check_for != nullptr) { // AzaharVR layerpatches
+        return {};
     }
 
     // AzaharFrame catalog3: the running game's folders are not touched: the mod waits in the library
@@ -2622,24 +2895,37 @@ InstallOutcome Library::ActivateLocked(u64 title_id, const std::string& mod_id, 
         return staged;
     }
 
+    // AzaharVR: said before the first file: cut off on the way, ApplyPending knows the files as this
+    // mod's (nothing else was in the way) and puts them in again
+    manifest.active = false;
+    manifest.pending = "activate";
+    manifest.going_in = true;
+    Step();
+    if (!WriteManifest(dir, manifest)) {
+        return fail(InstallResult::Error, "Cannot write the manifest");
+    }
     // Compose: copy the library files into the mods folder
     const std::string mods = ModsDir(title_id);
     std::vector<std::string> written;
     std::error_code ec;
     for (const auto& rel : manifest.files) {
+        written.push_back(rel); // AzaharVR: before the copy, half a file goes as well
+        Step();
         fs::create_directories(fs::path(mods + rel).parent_path(), ec);
         fs::copy_file(dir + "files/" + rel, mods + rel, fs::copy_options::overwrite_existing, ec);
         if (ec) {
             RemoveFilesOf(title_id, written);
+            SetOffLocked(title_id, manifest);
             return fail(InstallResult::Error, "Cannot copy " + rel);
         }
-        written.push_back(rel);
     }
     // AzaharFrame catalog3: the textures part, into load/textures/<TID>/<id>/ (a hard link of the
     // library copy when the file system allows it: a texture part can be large)
     const std::string tex_dir = TexturesDir(title_id, manifest.id);
     std::vector<std::string> tex_written;
     for (const auto& rel : manifest.texture_files) {
+        tex_written.push_back(rel); // AzaharVR: as above
+        Step();
         fs::create_directories(fs::path(tex_dir + rel).parent_path(), ec);
         fs::remove(tex_dir + rel, ec);
         ec.clear();
@@ -2651,13 +2937,15 @@ InstallOutcome Library::ActivateLocked(u64 title_id, const std::string& mod_id, 
         if (ec) {
             RemoveFilesOf(title_id, written);
             RemoveTextureFiles(title_id, manifest.id, tex_written);
+            SetOffLocked(title_id, manifest);
             return fail(InstallResult::Error, "Cannot copy " + rel);
         }
-        tex_written.push_back(rel);
     }
     // AzaharFrame ctgp7: CTGP-7's folder on the SD card
     std::vector<std::string> ct_written;
     for (const auto& rel : manifest.ctgp7_files) {
+        ct_written.push_back(rel); // AzaharVR: as above
+        Step();
         if (ctgp7_dir_.empty()) {
             ec = std::make_error_code(std::errc::no_such_file_or_directory);
         } else {
@@ -2668,16 +2956,19 @@ InstallOutcome Library::ActivateLocked(u64 title_id, const std::string& mod_id, 
             RemoveFilesOf(title_id, written);
             RemoveTextureFiles(title_id, manifest.id, tex_written);
             RemoveCtgp7Files(ct_written);
+            SetOffLocked(title_id, manifest);
             return fail(InstallResult::Error, "Cannot copy " + rel);
         }
-        ct_written.push_back(rel);
     }
     manifest.active = true;
     manifest.pending.clear();
+    manifest.going_in = false;
+    Step();
     if (!WriteManifest(dir, manifest)) {
         RemoveFilesOf(title_id, written);
         RemoveTextureFiles(title_id, manifest.id, tex_written);
         RemoveCtgp7Files(ct_written);
+        SetOffLocked(title_id, manifest);
         return fail(InstallResult::Error, "Cannot write the manifest");
     }
     SetState(State::Phase::Done, mod_id, fmt::format("{} Installed", manifest.name));
@@ -2723,13 +3014,36 @@ InstallOutcome Library::InstallFromLibrary(u64 title_id, const std::string& mod_
             self.busy_ = false;
         }
     } done{*this};
-    if (EffectiveActive(manifest.active, manifest.pending)) {
+    // AzaharVR: a newer one from a zip, after the question about another mod it clashes with
+    const bool swap = [&] {
+        std::lock_guard lock{mutex_};
+        Manifest next;
+        return manifest.source == kZipSource &&
+               !(manifest.active && manifest.pending == "activate") && // that one goes in by itself
+               ReadManifest(NextDir(title_id, mod_id), next);
+    }();
+    if (!swap && EffectiveActive(manifest.active, manifest.pending)) {
         SetState(State::Phase::Done, mod_id, "");
         return {InstallResult::AlreadyInstalled, {}};
     }
     SetState(State::Phase::Installing, mod_id, fmt::format("Installing {}", manifest.name));
     std::lock_guard lock{mutex_};
+    if (swap) {
+        return SwapNextLocked(title_id, mod_id, false, replace);
+    }
     return ActivateLocked(title_id, mod_id, manifest, false, replace);
+}
+
+bool Library::DropWaiting(u64 title_id, const std::string& mod_id) {
+    std::lock_guard lock{mutex_};
+    Manifest there, next;
+    if (!LocalIdOk(mod_id) || !ReadManifest(LibraryDir(title_id) + mod_id + "/", there) ||
+        !ReadManifest(NextDir(title_id, mod_id), next)) {
+        return false;
+    }
+    std::error_code ec;
+    fs::remove_all(NextDir(title_id, mod_id), ec);
+    return true;
 }
 
 InstallOutcome Library::InstallLocal(u64 title_id, const std::string& id, const std::string& name,
@@ -2768,9 +3082,11 @@ InstallOutcome Library::InstallLocal(u64 title_id, const std::string& id, const 
     };
     SetState(State::Phase::Installing, id, fmt::format("Installing {}", name));
     std::lock_guard lock{mutex_};
-    const std::string dir = LibraryDir(title_id) + id + "/";
     Manifest old;
-    if (ReadManifest(dir, old)) {
+    const bool swap = ReadManifest(LibraryDir(title_id) + id + "/", old);
+    // AzaharVR: replacing, the new one is made beside the old one, which stays when it can't be
+    const std::string dir = swap ? NextDir(title_id, id) : LibraryDir(title_id) + id + "/";
+    if (swap) {
         if (!replace_same) {
             // The same mod (by name) is installed: never replaced without a question.
             InstallOutcome o;
@@ -2780,9 +3096,6 @@ InstallOutcome Library::InstallLocal(u64 title_id, const std::string& id, const 
             o.conflict_name = old.name;
             SetState(State::Phase::Failed, id, "Install failed: " + o.error);
             return o;
-        }
-        if (auto r = DeactivateLocked(title_id, id); !r.ok) {
-            return fail(InstallResult::Error, r.error);
         }
     }
     std::error_code ec;
@@ -2808,7 +3121,14 @@ InstallOutcome Library::InstallLocal(u64 title_id, const std::string& id, const 
         fs::remove_all(dir, ec);
         return fail(InstallResult::Error, "Cannot write the mod library");
     }
-    return ActivateLocked(title_id, id, manifest, false, false);
+    if (!swap) {
+        return ActivateLocked(title_id, id, manifest, false, false);
+    }
+    // A clash with another mod is a question first: nothing changes till the answer
+    if (auto check = ActivateLocked(title_id, id, manifest, false, false, &old); check.result != InstallResult::Ok) {
+        return check;
+    }
+    return SwapNextLocked(title_id, id, false, false);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2832,6 +3152,30 @@ int Library::ApplyPending() {
         std::string pending;
     };
     std::vector<Item> removals, activations;
+    std::vector<std::pair<u64, std::string>> cut; // AzaharVR: cut off in SwapNextLocked
+    for (fs::directory_iterator t(root, ec), end; !ec && t != end; t.increment(ec)) {
+        const std::string name = t->path().filename().string();
+        constexpr std::string_view kOld = ".old-";
+        if (name.size() != 16 ||
+            !std::all_of(name.begin(), name.end(), [](char c) { return std::isxdigit(static_cast<unsigned char>(c)); })) {
+            continue;
+        }
+        const u64 tid = std::stoull(name, nullptr, 16);
+        if (tid == running_title_.load()) {
+            continue;
+        }
+        std::error_code e;
+        for (fs::directory_iterator m(t->path(), e), mend; !e && m != mend; m.increment(e)) {
+            const std::string folder = m->path().filename().string();
+            if (folder.size() > kOld.size() && folder.rfind(kOld, 0) == 0) {
+                cut.emplace_back(tid, folder.substr(kOld.size()));
+            }
+        }
+    }
+    for (const auto& [tid, id] : cut) {
+        RepairSwapLocked(tid, id);
+    }
+    ec.clear();
     for (fs::directory_iterator t(root, ec), end; !ec && t != end; t.increment(ec)) {
         const std::string name = t->path().filename().string();
         if (name.size() != 16 || !t->is_directory(ec) ||
@@ -2844,7 +3188,8 @@ int Library::ApplyPending() {
         }
         for (fs::directory_iterator m(t->path(), ec), mend; !ec && m != mend; m.increment(ec)) {
             Manifest manifest;
-            if (!m->is_directory(ec) || !ReadManifest(m->path().string() + "/", manifest) || manifest.pending.empty()) {
+            if (!m->is_directory(ec) || m->path().filename().string().front() == '.' || // AzaharVR layerpatches
+                !ReadManifest(m->path().string() + "/", manifest) || manifest.pending.empty()) {
                 continue;
             }
             (manifest.pending == "activate" ? activations : removals).push_back({tid, manifest.id, manifest.pending});
@@ -2863,12 +3208,26 @@ int Library::ApplyPending() {
         if (!ReadManifest(dir, manifest)) {
             continue;
         }
-        manifest.pending.clear();
-        manifest.active = false;
-        WriteManifest(dir, manifest);
+        // AzaharVR layerpatches: a newer release that waited takes this one's place
+        const bool swap = manifest.active && fs::exists(NextDir(item.tid, item.id) + "manifest.json", ec);
+        if (swap) { // AzaharVR: it waits until it's in, so a cut on the way tries again
+            if (SwapNextLocked(item.tid, item.id, manifest.verified, true).result == InstallResult::Ok) {
+                ++applied;
+            } else if (ReadManifest(dir, manifest) && manifest.active && !manifest.pending.empty()) {
+                manifest.pending.clear();
+                WriteManifest(dir, manifest);
+            }
+            continue;
+        }
+        if (manifest.going_in) { // AzaharVR: cut off on the way in
+            TakeOutLocked(item.tid, manifest);
+        }
         // conflicts were settled when it was staged; anything still in the way is replaced
-        const auto result = ActivateLocked(item.tid, item.id, manifest, manifest.verified, true);
-        applied += result.result == InstallResult::Ok ? 1 : 0;
+        if (ActivateLocked(item.tid, item.id, manifest, manifest.verified, true).result == InstallResult::Ok) {
+            ++applied;
+        } else {
+            SetOffLocked(item.tid, manifest); // AzaharVR: after, a cut before it doesn't forget the mod
+        }
     }
     return applied;
 }

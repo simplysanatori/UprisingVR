@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <atomic>
 #include <fstream>
 #include <functional>
 #include <fmt/format.h>
@@ -17,6 +18,12 @@ namespace Cheats {
 // we use the same value
 constexpr u64 run_interval_ticks = 50'000'000;
 
+static std::atomic<bool (*)()> g_rest{nullptr};
+
+void CheatEngine::SetRest(bool (*rest)()) {
+    g_rest.store(rest);
+}
+
 CheatEngine::CheatEngine(Core::System& system_) : system{system_} {}
 
 CheatEngine::~CheatEngine() {
@@ -30,6 +37,9 @@ void CheatEngine::Connect(u32 process_id) {
     event = system.CoreTiming().RegisterEvent(
         "CheatCore::run_event",
         [this](u64 thread_id, s64 cycle_late) { RunCallback(thread_id, cycle_late); });
+    // AzaharVR: a save state brings its own scheduled round back, and is loaded before this: one
+    // more each time, and the cheats ran that much more often.
+    system.CoreTiming().RemoveEvent(event);
     system.CoreTiming().ScheduleEvent(run_interval_ticks, event);
 }
 
@@ -110,13 +120,21 @@ void CheatEngine::LoadCheatFile(u64 title_id) {
 }
 
 void CheatEngine::RunCallback([[maybe_unused]] std::uintptr_t user_data, s64 cycles_late) {
-    {
+    int on = 0;
+    if (const auto rest = g_rest.load(); !rest || !rest()) {
         std::shared_lock lock{cheats_list_mutex};
         for (const auto& cheat : cheats_list) {
             if (cheat->IsEnabled()) {
                 cheat->Execute(system, process_id);
+                ++on;
             }
         }
+    }
+    // One line about every 5 s while a cheat is on: how many cheats ran and how many of their
+    // writes changed memory (a game that puts a value back shows up as changes in every round).
+    if (on > 0 && ++rounds % 27 == 0) {
+        LOG_INFO(Core_Cheats, "{} cheats on, {} memory changes in the last {} rounds", on,
+                 TakeChangedWrites(), 27);
     }
     system.CoreTiming().ScheduleEvent(run_interval_ticks - cycles_late, event);
 }

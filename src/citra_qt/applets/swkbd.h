@@ -82,7 +82,7 @@ private:
     QVBoxLayout* layout;
     QtKeyboard* keyboard;
     QString text;
-    u8 button;
+    u8 button = 0; // AzaharVR: Cancel, when it closes without one
 
     friend class QtKeyboard;
 };
@@ -121,7 +121,7 @@ private:
     QTimer* controller_poll_timer;
     QtKeyboard* keyboard;
     QString text;
-    u8 button;
+    u8 button = 0; // AzaharVR: Cancel, when it closes without one
     std::vector<std::vector<QPushButton*>> key_buttons;
     std::vector<std::vector<QPushButton*>> button_rows;
     SoftwareKeyboardInputInterpreter input_interpreter;

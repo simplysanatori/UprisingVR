@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <cstring>
 #include "video_core/shader/generator/pica_fs_config.h"
 
 namespace Pica::Shader {
@@ -190,6 +191,22 @@ LightConfig::LightConfig(const Pica::LightingRegs& regs) {
     }
 }
 
+void LightConfig::NoteBlack(const Pica::LightingRegs& regs) {
+    if (!enable) {
+        return;
+    }
+    const auto is_black = [](const Pica::LightingRegs::LightColor& color) {
+        return color.r == 0 && color.g == 0 && color.b == 0;
+    };
+    for (u32 light_index = 0; light_index < src_num; ++light_index) {
+        const auto& light = regs.light[lights[light_index].num];
+        lights[light_index].specular_0_zero.Assign(is_black(light.specular_0));
+        lights[light_index].specular_1_zero.Assign(is_black(light.specular_1));
+        lights[light_index].diffuse_zero.Assign(is_black(light.diffuse));
+        lights[light_index].ambient_zero.Assign(is_black(light.ambient));
+    }
+}
+
 ProcTexConfig::ProcTexConfig(const Pica::TexturingRegs& regs) {
     if (!regs.main_config.texture3_enable) {
         return;
@@ -217,6 +234,43 @@ ProcTexConfig::ProcTexConfig(const Pica::TexturingRegs& regs) {
 
 FSConfig::FSConfig(const Pica::RegsInternal& regs)
     : framebuffer{regs}, texture{regs.texturing}, lighting{regs.lighting}, proctex{regs.texturing} {
+}
+
+void FSConfig::KeepDepthOnly() {
+    const auto scissor = framebuffer.scissor_test_mode.Value();
+    const auto depthmap = framebuffer.depthmap_enable.Value();
+    const u32 from_viewport = framebuffer.depth_from_viewport.Value();
+    // The configuration is hashed and compared as bytes
+    std::memset(static_cast<void*>(this), 0, sizeof(*this));
+    framebuffer.scissor_test_mode.Assign(scissor);
+    framebuffer.depthmap_enable.Assign(depthmap);
+    framebuffer.depth_from_viewport.Assign(from_viewport);
+    framebuffer.alpha_test_func.Assign(Pica::FramebufferRegs::CompareFunc::Always);
+    framebuffer.logic_op.Assign(Pica::FramebufferRegs::LogicOp::Copy);
+    framebuffer.requested_logic_op = Pica::FramebufferRegs::LogicOp::Copy;
+    framebuffer.color_unused.Assign(1);
+}
+
+void FSConfig::LeaveOutUnused() {
+    // The blending itself is the pipeline's, a shader only has the emulation of min and max.
+    for (BlendConfig* blend :
+         {&framebuffer.requested_rgb_blend, &framebuffer.requested_alpha_blend}) {
+        if (!blend->RequiresMinMaxEmulation()) {
+            *blend = {};
+        }
+    }
+    if (framebuffer.alphablend_enable) { // see FramebufferConfig::ApplyProfile
+        framebuffer.requested_logic_op = Pica::FramebufferRegs::LogicOp::Copy;
+    }
+    // Only the emulated border asks how a texture goes on.
+    using WrapMode = Pica::TexturingRegs::TextureConfig::WrapMode;
+    for (TextureConfig::TextureWrap& wrap : texture.requested_wrap) {
+        wrap.s = wrap.s == WrapMode::ClampToBorder ? wrap.s : WrapMode::ClampToEdge;
+        wrap.t = wrap.t == WrapMode::ClampToBorder ? wrap.t : WrapMode::ClampToEdge;
+    }
+    if (texture.texture0_type != Pica::TexturingRegs::TextureConfig::Shadow2D) {
+        texture.shadow_texture_orthographic.Assign(0);
+    }
 }
 
 } // namespace Pica::Shader

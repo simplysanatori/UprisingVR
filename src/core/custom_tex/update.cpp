@@ -76,6 +76,12 @@ std::string GoodPack(const fs::path& p) {
     return m && m->id.rfind("zip:", 0) != 0 ? m->id : std::string{};
 }
 
+/// A pack from Install from Zip. Replacing one (core/mods/zip_install.cpp) moves the old one to
+/// OldPath for the moment; it has no update.
+bool ZipPack(const fs::path& p) {
+    return RealFolder(p) && Download::MarkerId(p.string()).value_or("").rfind("zip:", 0) == 0;
+}
+
 /// The title's library when no link is on the way from the load folder to it.
 fs::path Library(const Paths& paths, u64 title_id) {
     const fs::path library = Canon(Common::FS::PackRoot(paths.load_dir)) / "texture-packs" / TitleFolder(title_id);
@@ -297,7 +303,7 @@ Applied Apply(const Paths& paths, u64 title_id, const std::string& only) {
                     out.error = "Cannot put the update of " + folder + " in place";
                     continue;
                 }
-            } else if (!Exists(staged) && !old_id.empty()) {
+            } else if (!Exists(staged) && (!old_id.empty() || ZipPack(old))) {
                 if (!Rename(old, live)) {
                     out.error = "Cannot put " + folder + " back";
                 }
@@ -389,7 +395,8 @@ void Finish(const Paths& paths, u64 title_id) {
         const std::string id = GoodPack(live);
         const auto mine = Download::ReadMarker(live.string());
         const auto theirs = Download::ReadMarker(old.string());
-        if (!RealFolder(old) || id.empty() || !theirs || !Newer(*theirs, EntryOf(*mine))) {
+        if (!RealFolder(old) ||
+            (!ZipPack(live) && (id.empty() || !theirs || !Newer(*theirs, EntryOf(*mine))))) {
             continue; // the new one is not in place, or it is not certain that it is
         }
         std::error_code ec;

@@ -117,8 +117,8 @@ inline bool IsNarrowShape(float aspect) {
 /// `r` is the four registers, rows as stored. Nothing when they hold no perspective matrix, or
 /// one a top screen camera would not have: 10 to 150 degrees high, 1.2 to 3 times as wide (4:3
 /// to wider than 21:9; other matrices in the same registers, a shadow's or a reflection's, are
-/// often narrow).
-inline bool ProjectionFromRows(const float r[4][4], Projection& out) {
+/// often narrow). AzaharVR: `widest`, for a picture the app made wider still.
+inline bool ProjectionFromRows(const float r[4][4], Projection& out, float widest = 3.0f) {
     for (int i = 0; i < 4; i++) {
         for (int j = 0; j < 4; j++) {
             if (!std::isfinite(r[i][j])) {
@@ -144,7 +144,7 @@ inline bool ProjectionFromRows(const float r[4][4], Projection& out) {
     const float aspect = sy / sx;
     constexpr float kMinTan = 0.0875f; // 10 degrees high
     constexpr float kMaxTan = 3.732f;  // 150 degrees high
-    if (tan_half_y < kMinTan || tan_half_y > kMaxTan || aspect > 3.0f ||
+    if (tan_half_y < kMinTan || tan_half_y > kMaxTan || aspect > widest ||
         (aspect < kNarrowestShape && !IsNarrowShape(aspect))) {
         return false;
     }

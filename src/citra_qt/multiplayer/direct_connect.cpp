@@ -7,6 +7,7 @@
 #include <QIntValidator>
 #include <QRegularExpression>
 #include <QString>
+#include <QTimer>
 #include <QtConcurrent/QtConcurrentRun>
 #include "citra_qt/citra_qt.h"
 #include "citra_qt/multiplayer/direct_connect.h"
@@ -111,13 +112,16 @@ void DirectConnectWindow::EndConnecting() {
 }
 
 void DirectConnectWindow::OnConnection() {
+    using State = Network::RoomMember::State;
+    const auto room_member = Network::GetRoomMember().lock();
+    const State state = room_member ? room_member->GetState() : State::Idle;
+    if (state == State::Joining) {
+        // Join() is back, the room's answer isn't yet. A hung one ends as a lost connection.
+        QTimer::singleShot(50, this, &DirectConnectWindow::OnConnection);
+        return;
+    }
     EndConnecting();
-
-    if (auto room_member = Network::GetRoomMember().lock()) {
-        if (room_member->GetState() == Network::RoomMember::State::Joined ||
-            room_member->GetState() == Network::RoomMember::State::Moderator) {
-
-            close();
-        }
+    if (state == State::Joined || state == State::Moderator) {
+        close();
     }
 }

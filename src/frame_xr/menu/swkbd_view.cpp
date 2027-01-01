@@ -23,7 +23,7 @@ using Menu::Type;
 namespace Tok = Menu::Tok;
 
 constexpr float kKeyRadius = 12.0f;
-constexpr float kTextSize = 26.0f; ///< Type::Headline: the typed text and the letter keys
+constexpr float kTextSize = 26.0f; ///< Type::Typed: the typed text and the letter keys
 constexpr float kLineH = 32.0f;    ///< a line of typed text
 constexpr float kFieldInset = 16.0f;
 constexpr float kIconSize = 30.0f; ///< Shift and Backspace (Material Symbols, as Gboard)
@@ -58,7 +58,7 @@ std::vector<Line> Lines(const Kit& kit, const std::u32string& text, float width,
         if (wrap && i > cur.start) {
             const std::u32string part = text.substr(static_cast<std::size_t>(cur.start),
                                                     static_cast<std::size_t>(i + 1 - cur.start));
-            if (kit.TextWidth(Type::Headline, ToUtf8(part)) > width) {
+            if (kit.TextWidth(Type::Typed, ToUtf8(part)) > width) {
                 cur.end = i;
                 lines.push_back(cur);
                 cur = {i, i};
@@ -77,8 +77,13 @@ void DrawField(Kit& kit, const Model& m) {
     const Menu::Rect f = R(l.field);
     // Material 3 filled text field: the container with its top corners round, the active
     // indicator under it, the label (the game's hint) at the top.
-    kit.FillCorners(f, 4.0f, 4.0f, 0.0f, 0.0f, Tok::kSurfaceContainerHighest);
-    kit.Fill({f.x0, f.y1 - 2.0f, f.x1, f.y1}, 0.0f, error ? Tok::kError : Tok::kPrimary);
+    if (Menu::CurrentLook().parts.card) {
+        kit.Card(f, Menu::CardKind::Slot, 4.0f, Tok::kSurfaceContainerHighest, 1.0f,
+                 Tok::kOnSurface, State::Rest);
+    } else {
+        kit.FillCorners(f, 4.0f, 4.0f, 0.0f, 0.0f, Tok::kSurfaceContainerHighest);
+        kit.Fill({f.x0, f.y1 - 2.0f, f.x1, f.y1}, 0.0f, error ? Tok::kError : Tok::kPrimary);
+    }
     const float inner_w = f.W() - 2.0f * kFieldInset;
     const bool has_label = !spec.hint.empty();
     if (has_label) {
@@ -114,11 +119,11 @@ void DrawField(Kit& kit, const Model& m) {
             const std::string before =
                 ToUtf8(text.substr(static_cast<std::size_t>(ln.start),
                                    static_cast<std::size_t>(m.Caret() - ln.start)));
-            caret_x = kit.TextWidth(Type::Headline, before);
+            caret_x = kit.TextWidth(Type::Typed, before);
             shift = std::max(0.0f, caret_x - inner_w + 4.0f);
         }
         const float x = f.x0 + kFieldInset - shift;
-        kit.Text(x, base, Type::Headline, Tok::kOnSurface, s);
+        kit.Text(x, base, Type::Typed, Tok::kOnSurface, s);
         if (caret_x >= 0.0f) {
             kit.Fill({x + caret_x, base - 24.0f, x + caret_x + 2.0f, base + 6.0f}, 0.0f,
                      error ? Tok::kError : Tok::kPrimary);
@@ -145,7 +150,7 @@ void DrawKey(Kit& kit, const Model& m, const Key& k, State state) {
     bool filled = false;
     switch (k.kind) {
     case KeyKind::Char:
-        type = Type::Headline;
+        type = Type::Typed;
         break;
     case KeyKind::Space:
         break;
@@ -153,7 +158,7 @@ void DrawKey(Kit& kit, const Model& m, const Key& k, State state) {
         icon = Menu::Icon::kShift;
         if (m.GetShift() == Shift::Locked) {
             container = Tok::kPrimary;
-            content = Tok::kOnPrimary;
+            content = Menu::CurrentLook().parts.card ? Tok::kOnPrimaryContainer : Tok::kOnPrimary;
             icon = Menu::Icon::kShiftLock;
             filled = true;
         } else if (m.GetShift() == Shift::Once) {
@@ -182,11 +187,12 @@ void DrawKey(Kit& kit, const Model& m, const Key& k, State state) {
         return;
     }
     }
-    kit.Fill(r, kKeyRadius, container);
-    kit.StateLayer(r, kKeyRadius, content, state);
+    const bool lit = k.kind == KeyKind::Shift && m.GetShift() != Shift::Off;
+    kit.Card(r, lit ? Menu::CardKind::KeyLit : Menu::CardKind::Key, kKeyRadius, container, 1.0f,
+             content, state);
     if (icon) {
         kit.Icon(r.Cx(), r.Cy(), kIconSize, icon, filled, content);
-    } else if (type == Type::Headline) {
+    } else if (type == Type::Typed) {
         kit.TextMid(r.Cx(), r.Cy(), type, content, k.label, 1);
     } else {
         kit.TextMid(r.Cx(), r.Cy(), type, content, kit.Fit(type, k.label, r.W() - 12.0f), 1);
@@ -196,7 +202,8 @@ void DrawKey(Kit& kit, const Model& m, const Key& k, State state) {
 } // namespace
 
 void Draw(Kit& kit, const Model& m, int hover, int pressed) {
-    kit.Fill({0, 0, kPanelW, kPanelH}, kPanelRadius, Tok::kSurfaceContainer);
+    kit.Card({0, 0, kPanelW, kPanelH}, Menu::CardKind::Keyboard, kPanelRadius,
+             Tok::kSurfaceContainer, 1.0f, Tok::kOnSurface, State::Rest);
     DrawField(kit, m);
     const auto& keys = m.GetLayout().keys;
     for (int i = 0; i < static_cast<int>(keys.size()); i++) {

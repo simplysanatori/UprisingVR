@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include "common/settings.h"
@@ -23,11 +24,17 @@ struct State {
     std::array<bool, Settings::NativeButton::NumButtons> buttons{};
     /// x right, y up, -1 to 1
     std::array<std::pair<float, float>, Settings::NativeAnalog::NumAnalogs> analogs{};
+    bool stick_click = false; ///< the left stick's, for the Filter; the game has no such button
 };
 
 /// Fills `out`; false for nothing (no gamepad, or one listening in Edit Controls). Any thread.
 using Source = bool (*)(State& out);
 void SetSource(Source source);
+
+/// An app's own change to what the gamepads give the game, after each read; null: none (Azahar VR).
+/// Any thread, one at a time.
+using Filter = void (*)(State& state, std::int64_t now_ns);
+void SetFilter(Filter filter);
 
 /// The gamepads now (read at most every 2 ms, so the services' many reads cost one).
 State Read();

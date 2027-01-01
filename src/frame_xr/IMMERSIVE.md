@@ -35,7 +35,7 @@ Modes 2 and 3 need hardware shaders (Graphics, Enable Hardware Shader; on by def
 | Control | In immersive mode |
 | --- | --- |
 | Left Bumper + Right Bumper + View | Shows or hides the bottom screen (CitraVR's left Menu button; the left bumper is L here, so it is a chord). Hold both bumpers, then press View. Every game starts with it hidden. The game does not see that View press. In modes 2 and 3, showing it pauses immersive mode (normal screens, the game camera stops following the head) until you hide it again; in mode 1 it shows below the middle of the wide screen and nearer than it, so it is drawn over it. |
-| Left Stick Click, tap | Shows or hides the bottom screen, the same switch as the chord (screen focus, [docs/CONTROLS.md](../../docs/CONTROLS.md#swapping-the-screens)). |
+| Left Stick Click, tap | Shows or hides the bottom screen, the same switch as the chord (screen focus). |
 | Right Stick Click, tap | Swaps the screens: the bottom screen becomes the main one. Immersive mode pauses (all three modes, `Immersive::SetBottomFocused`) until you tap again. |
 | Grip (either hand) | Holds the immersive screen: move the hand up or down and the screen follows (the point under the laser stays under it). The stick of that hand: up moves it farther, down nearer; right makes it bigger, left smaller (past half way, as in the normal placement). Let go and the placement is saved for this game. The grip, and that hand's stick, do not reach the game meanwhile. Stick Click taps do nothing meanwhile (`Immersive::HoldingScreen`). A grab shows the hint chip low in front of you (`VrUi::ShowGripHint`, at most once per 10 s). |
 | D-Pad, while both grips are down and one holds the screen | AzaharFrame immersive2 (AzaharFrame kiu: signed). Right makes the screen wider, left narrower (Horizontal Scale); up makes it taller, down shorter (Vertical Scale); 5 % per press, held: again after 0.4 s, then every 0.1 s, -30 % to +30 % (positive is larger). Live, saved for this game, toast "Horizontal Scale: -10%" or "Vertical Scale: +5%" (`Immersive::StepScale`). Grip + D-pad with one grip keeps the offset and Render Margin below; the second grip only chooses which. 1.2.0 fix lane B (session 651, triage item 6): latched (`Layout::ScaleChord`): once both grips are down while one holds the screen, the D-pad stays on the scales (and off the game) until both are up, so a late second grip or one easing off no longer drops to the one-grip chord; a diagonal steps both in one call and one toast ("Horizontal Scale: +45% · Vertical Scale: +100% (Max)"; toasts are last-wins a frame); the ends add "(Max)" or "(Min)"; a press with no grip holding the screen (the latch after the holding grip let go, or the screen paused) shows "Hold the Screen First" instead of nothing. |
@@ -776,6 +776,20 @@ position holds the quad exactly where the rigid placement puts it: the ring's ca
 the picture's own screen, so only the head's turn is reprojected. `AZAHARFRAME_IMMERSIVE_HOLD=rigid` (a live test switch) holds it rigid again; the
 per-second line says in how many frames the picture's camera was found
 (`xr: immersive: a picture shown again held ...`).
+
+AzaharVR: a battle's 2D with the head (Uprising VR only, `Kiu::FirstPerson::HudLocked`). In first
+person the picture is anchored to the head it was drawn with, so the world is right and all that is
+drawn into the picture for the head is behind by the turn since: at 60 degrees a second on the mock
+headset the powers' quad was 36 to 42 ms behind and jumped by 0.52 degrees a refresh (mean). Now
+nothing of it hangs on that anchor. The powers, the time dots and the portraits are layers in VIEW
+space. The game's own 2D (health bar, score, words, direction marks) is drawn once, not into the
+eyes' pictures but over black and over white into a picture of its own
+(`video_core/kiu_hud_apart.h`), from which its colour and what it lets through are known whatever
+the blend, and goes with the bottom screen's pieces into a fourth XR image, two quads (an eye each)
+in VIEW space in place of the two those pieces had. It is drawn over the world, under the portraits.
+A page's 2D, the reticle and the markers stay in the picture. So does the battle's while the top
+screen isn't with the head (the menu, the swapped screens), from the next picture on: one held
+while the menu pauses the game is without it. `AZAHARFRAME_KIU_HUD_LOCK=0`: all as before.
 
 AzaharFrame imglag: the picture on view, not the one sent. SteamVR shows the image an `xrEndFrame`
 carries one refresh later, with the NEXT frame's layer pose (the headset A/B of 2026-11-14: the

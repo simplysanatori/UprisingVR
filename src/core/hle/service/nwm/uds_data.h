@@ -12,6 +12,7 @@
 #include "core/hle/service/nwm/uds_beacon.h"
 #include "core/hle/service/nwm/uds_common.h"
 #include "core/hle/service/service.h"
+#include "network/room_member.h"
 
 namespace Service::NWM {
 
@@ -114,6 +115,12 @@ struct EAPoLLogoffPacket {
 };
 
 static_assert(sizeof(EAPoLLogoffPacket) == 0x298, "EAPoLLogoffPacket has the wrong size");
+
+/**
+ * Whether a frame from another player holds what its own words promise. The functions here read a
+ * frame without looking at its size, so nothing else may reach them.
+ */
+bool IsWellFormed(const Network::WifiPacket& packet);
 
 /**
  * Generates an unencrypted 802.11 data payload.

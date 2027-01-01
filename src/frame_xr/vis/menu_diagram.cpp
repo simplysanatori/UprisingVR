@@ -142,7 +142,7 @@ Placed PlaceDiagram(Menu::Kit& kit, const Rect& area, const DiagramPage& page,
     }
     // Label text in help panel pixels for the layout; drawn at sc dp a pixel.
     const auto measure = [&](float size, bool bold, const std::string& text) {
-        return kit.TextWidthSized(size * sc, bold, text) / sc;
+        return kit.TextWidthSized(size * sc * Menu::Dim::kDiagramText, bold, text) / sc;
     };
     out.labels = LayoutHelpDiagram(page, an, measure);
     return out;
@@ -192,9 +192,9 @@ void DrawMenuDiagram(Menu::Kit& kit, const Rect& area, const HelpDiagram& d, Dia
             if (l.heading && i > 0) {
                 y += kDiagramHeadingGap;
             }
-            const float size = kDiagramLabelSize * sc;
+            const float size = kDiagramLabelSize * sc * Menu::Dim::kDiagramText;
             const float base =
-                pl.Y(y + kDiagramLabelLine * 0.5f) + kit.CapHeightSized(size, l.title) * 0.5f;
+                pl.Y(y + p.label->line * 0.5f) + kit.CapHeightSized(size, l.title) * 0.5f;
             float x = pl.X(p.x0 + (l.sub ? kDiagramSubIndent : 0.0f));
             if (l.heading) {
                 kit.TextSized(x, base, size, true, Tok::kPrimary, l.key);
@@ -204,7 +204,7 @@ void DrawMenuDiagram(Menu::Kit& kit, const Rect& area, const HelpDiagram& d, Dia
                 }
                 kit.TextSized(x, base, size, l.title, Tok::kOnSurface, l.action);
             }
-            y += kDiagramLabelLine;
+            y += p.label->line;
         }
     }
 }

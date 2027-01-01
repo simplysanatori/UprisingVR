@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <mutex>
+#include <tuple>
 #include "common/frame_flat.h" // AzaharFrame: flat mode's own screen layout
 #include "common/logging/log.h"
 #include "common/settings.h"
@@ -59,7 +60,14 @@ public:
 private:
     class Device : public Input::TouchDevice {
     public:
-        explicit Device(std::weak_ptr<TouchState>&& touch_state) : touch_state(touch_state) {}
+        explicit Device(std::weak_ptr<TouchState>&& touch_state) : touch_state(touch_state) {
+            // devices are recreated relatively often, including on certain hotkey presses
+            // so need to keep the old press_count to avoid phantom presses
+            if (auto state = touch_state.lock()) {
+                std::scoped_lock guard{state->mutex};
+                seen_press_count = state->press_count;
+            }
+        }
         std::tuple<float, float, bool> GetStatus() const override {
             if (auto state = touch_state.lock()) {
                 std::scoped_lock guard{state->mutex};
@@ -149,6 +157,20 @@ void EmuWindow::CreateTouchState() {
 }
 
 bool EmuWindow::TouchPressed(unsigned framebuffer_x, unsigned framebuffer_y) {
+    // AzaharVR: the program's own places for what the bottom screen has.
+    if (const auto app_touch = Layout::g_app_touch.load(std::memory_order_acquire);
+        app_touch && !framebuffer_layout.bottom_screen_enabled) {
+        std::scoped_lock guard(touch_state->mutex);
+        const auto at =
+            app_touch(framebuffer_layout, framebuffer_x, framebuffer_y, touch_state->touch_pressed);
+        if (!at) {
+            return false;
+        }
+        std::tie(touch_state->touch_x, touch_state->touch_y) = *at;
+        touch_state->press_count += touch_state->touch_pressed ? 0 : 1;
+        touch_state->touch_pressed = true;
+        return true;
+    }
     if (!framebuffer_layout.IsWithinTouchscreen(framebuffer_x, framebuffer_y))
         return false;
     Settings::StereoRenderOption render_3d_mode = get3DMode();
@@ -190,6 +212,19 @@ bool EmuWindow::TouchPressed(unsigned framebuffer_x, unsigned framebuffer_y) {
     return true;
 }
 
+bool EmuWindow::TouchBottom(float x, float y) {
+    if (framebuffer_layout.bottom_screen_enabled ||
+        !Layout::g_app_touch.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::scoped_lock guard(touch_state->mutex);
+    touch_state->touch_x = x;
+    touch_state->touch_y = y;
+    touch_state->press_count += touch_state->touch_pressed ? 0 : 1;
+    touch_state->touch_pressed = true;
+    return true;
+}
+
 void EmuWindow::TouchReleased() {
     std::scoped_lock guard{touch_state->mutex};
     if (touch_state->touch_pressed) {
@@ -205,7 +240,9 @@ void EmuWindow::TouchMoved(unsigned framebuffer_x, unsigned framebuffer_y) {
     if (!touch_state->touch_pressed)
         return;
 
-    if (!framebuffer_layout.IsWithinTouchscreen(framebuffer_x, framebuffer_y))
+    const bool app_touch = !framebuffer_layout.bottom_screen_enabled && // AzaharVR: it clips
+                           Layout::g_app_touch.load(std::memory_order_acquire) != nullptr;
+    if (!app_touch && !framebuffer_layout.IsWithinTouchscreen(framebuffer_x, framebuffer_y))
         std::tie(framebuffer_x, framebuffer_y) = ClipToTouchScreen(framebuffer_x, framebuffer_y);
 
     TouchPressed(framebuffer_x, framebuffer_y);
@@ -257,7 +294,26 @@ void EmuWindow::UpdateCurrentFramebufferLayout(u32 width, u32 height, bool is_po
     if (render_full_stereo) {
         width = width / 2;
     }
-    if (is_portrait_mode) {
+    // AzaharVR: a program's window that shows the picture turned or once for each eye: all below is
+    // laid out in the picture.
+    const u32 frame_width = width, frame_height = height;
+    Layout::WindowView view{};
+    if (!is_portrait_mode && !alt_screens) {
+        view = Layout::g_window_view.load();
+        if (is_secondary) { // the bottom screen has one picture for both eyes
+            view = {.turns = view.turns, .sharp = view.sharp};
+        }
+    }
+    std::tie(width, height) = Layout::PictureSize(view, width, height);
+    // AzaharVR: the program's own layout.
+    const Layout::AppLayout app_layout = Layout::g_app_layout.load(std::memory_order_acquire);
+    std::optional<Layout::FramebufferLayout> own;
+    if (app_layout && !is_secondary && !is_portrait_mode && !alt_screens) {
+        own = app_layout(width, height, swap_screen);
+    }
+    if (own) {
+        layout = *own;
+    } else if (is_portrait_mode) {
         switch (portrait_layout_option) {
         case Settings::PortraitLayoutOption::PortraitTopFullWidth:
             layout = Layout::PortraitTopFullFrameLayout(width, height, swap_screen,
@@ -271,6 +327,9 @@ void EmuWindow::UpdateCurrentFramebufferLayout(u32 width, u32 height, bool is_po
                                                     Settings::values.upright_screen.GetValue());
             break;
         }
+    } else if (is_secondary && Settings::frame_second_window != Settings::SecondWindow::ByLayout) {
+        // AzaharVR: a program's own second window (common/frame_flat.h).
+        layout = Layout::SingleFrameLayout(width, height, !swap_screen, false);
     } else {
         switch (layout_option) {
         case Settings::LayoutOption::CustomLayout:
@@ -326,6 +385,11 @@ void EmuWindow::UpdateCurrentFramebufferLayout(u32 width, u32 height, bool is_po
         layout = Layout::GetCardboardSettings(layout);
     }
     layout.render_3d_mode = stereo_option;
+    if (!view.Plain()) { // AzaharVR
+        layout.view = view;
+        layout.frame_width = frame_width;
+        layout.frame_height = frame_height;
+    }
     NotifyFramebufferLayoutChanged(layout);
 }
 

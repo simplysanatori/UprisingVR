@@ -42,6 +42,18 @@ struct PanelGeometry {
     /// AzaharFrame kiu1s: the screens' place is the game's (Angel's Aim's menu panel): a grip on
     /// either grabs nothing.
     bool no_drag = false;
+    /// AzaharVR: the bottom screen's parts are in the top one's picture (common/frame_way.h
+    /// Hooks::point): what a pull at `u`, `v` of it touches of the bottom screen (0 to 1).
+    /// `held`: the pull goes on. False: nothing, the pull is ZL/ZR. Null: as without.
+    bool (*top_touch)(float& u, float& v, bool held) = nullptr;
+    /// AzaharVR: the same for the bottom screen's own quad, where its parts are elsewhere in it
+    /// than on the game's screen (Angel's Aim's hub and pause): beside them a pull is nothing.
+    bool (*bottom_touch)(float& u, float& v, bool held) = nullptr;
+    /// AzaharVR: a pull that touches nothing is no button either (a menu, worked by pointing).
+    bool pulls_only_touch = false;
+    /// AzaharVR: a page is up: a hand on the top screen has its dot too, while no hand is on
+    /// something to touch. For seeing where it points; its pull stays what it is.
+    bool top_dot = false;
 };
 
 struct MapperConfig {
@@ -328,6 +340,7 @@ private:
     /// AzaharFrame kiupanel: it began on Angel's Aim's wrist screen (PanelGeometry::bottom_fixed);
     /// when the bottom screen stops being it (the wrist turned away), the touch ends at once.
     bool touch_on_fixed_ = false;
+    bool touch_on_top_ = false; ///< AzaharVR: it began on a part in the top screen's picture
     Vec2f touch_last_px_;
 
     // Drag in progress (a grip held on a screen)

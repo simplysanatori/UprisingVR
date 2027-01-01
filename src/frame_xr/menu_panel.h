@@ -3,19 +3,20 @@
 // Refer to the license.txt file included.
 
 // AzaharFrame tabmenu
-// Internal: the in-game menu in VR (menu/tab_menu.h) on a quad in front of the paused game, on
-// the XR thread. Each frame it reads the settings into the menu's model, casts the controller
-// rays at the quad, and turns trigger (or A) clicks, B, the sticks and a beam's rest into what
-// the menu shows and does. The pixels are drawn on a thread of its own (a redraw takes a few
-// milliseconds, too long for a frame) and uploaded without waiting (vis/async_overlay.h).
+// Internal: the in-game menu (menu/tab_menu.h) without where it shows: its host's (in VR
+// menu_quad.h, a quad in front of the paused game), on the host's thread (VR: the XR thread).
+// Each frame it reads the settings into the menu's model and turns the host's pointer, its
+// clicks, B, the sticks and a pointer's rest into what the menu shows and does. The pixels are
+// drawn on a thread of its own (a redraw takes a few milliseconds, too long for a frame), and the
+// host takes the newest.
 //
 // What the menu does is mostly the Qt side's (FrontendHooks::menu_request): pausing, save
 // states, the settings files. A setting is also set here at once, so the menu shows it in the
 // next frame; the Qt side sets it again and saves it (per game when Per-Game is chosen).
 //
 // Controls: Trigger or A clicks (on release, where it was pressed); a held slider follows the
-// beam. B closes an open drop-down menu, then a slot list, then the menu (Continue). Either
-// stick up or down scrolls a list (faster the further it is pushed and the longer it is held; a
+// beam. B closes an open drop-down menu, then a slot list or a page of Graphics, then the menu
+// (Continue). Either stick up or down scrolls a list (faster the further it is pushed and the longer it is held; a
 // tap moves a row); a press that moves drags the list, and the scrollbar can be held and dragged
 // or clicked to page (AzaharFrame scroll, menu/list_scroll.h). A beam that rests 0.6 s on a
 // setting shows a one-line tooltip.
@@ -35,17 +36,15 @@
 #include <utility>
 #include <vector>
 
+#include "frame_xr/optimize_probe.h"
 #include "frame_xr/frame_xr.h"
 #include "frame_xr/input/default_bindings.h"
 #include "frame_xr/input/input_frame.h"
 #include "frame_xr/menu/remap.h"
 #include "frame_xr/menu/tab_menu.h"
-#include "frame_xr/vis/async_overlay.h"
 #include "frame_xr/vis/help_content.h" // AzaharVR pchelp
 
 namespace FrameXr {
-
-class Runtime;
 
 class MenuPanel {
 public:
@@ -76,56 +75,92 @@ public:
         std::function<void(int)> set_secondary_size;
     };
 
-    /// After a session exists: the swapchain, the drawing thread.
-    void Create(Runtime& rt);
-    /// Before the session is destroyed.
-    void DestroyXr();
+    /// Where the host's pointer (a beam) is on the menu this frame, and its button (the trigger).
+    struct Pointer {
+        bool here = false;     ///< on the panel, or it holds a press (then maybe beside it)
+        bool on_plane = false; ///< x and y are set
+        bool on_panel = false; ///< within the panel's edges
+        float x = 0.0f, y = 0.0f; ///< dp from the panel's top left
+        bool press = false;       ///< its button went down this frame
+        bool held = false;        ///< its button is down
+        bool press_beside = false; ///< a button went down with no pointer here
+    };
+
+    /// The drawing thread, at this scale: pictures of PixelsW x PixelsH.
+    void Start(float px_per_dp);
+    /// The menu closed and the drawing thread gone.
+    void Stop();
+    int PixelsW() const {
+        return tex_w;
+    }
+    int PixelsH() const {
+        return tex_h;
+    }
 
     /// Any thread (the Qt side, as the menu opens): the game's title, its save state slots
     /// (slot 0 is the quick save) and whether it can have settings of its own (a title id).
     void SetInfo(const std::string& title, const std::vector<MenuSaveSlot>& slots, bool per_game);
 
-    /// XR thread: the menu opens here, this wide (metres); `stats` are the Stats tab's rows.
-    void Open(const XrPosef& pose, float width_m,
-              std::vector<std::pair<std::string, std::string>> stats);
+    /// XR thread: the menu opens; `stats` are the Stats tab's rows, a list per group (AzaharVR
+    /// statsorder).
+    void Open(std::vector<std::vector<std::pair<std::string, std::string>>> stats);
     /// XR thread, after Open: on the Settings tab.
     void ShowSettings();
     /// XR thread: the menu closed (or shows Azahar's window instead).
     void Close();
     /// XR thread: back from Azahar's window, on the tab it was on.
     void Resume();
+    /// XR thread: AzaharVR Optimize's result (optimize_probe.h): the game's remembered level,
+    /// Dynamic Resolution on where the core has it, then Internal Resolution; at the scope the
+    /// menu was on.
+    void ApplyOptimize(const Optimize::Plan& plan, Host& host);
     bool IsOpen() const {
         return open;
     }
 
-    /// XR thread, each frame the menu shows: input, a redraw when anything changed, the quad.
-    /// `cursor` gets the pointer dot's pose while a beam is on the menu.
-    void Frame(const FrameInfo& info, const Input::InputFrame& in, bool have_input, Host& host,
-               std::vector<Quad>& layers, std::optional<XrPosef>& cursor);
-
-    XrPosef Pose() const {
-        return pose;
+    /// XR thread, each frame the menu shows: input. `time_ns` runs on; the buttons and the sticks
+    /// (A clicks where the pointer is, B is back) come from `in`.
+    void Frame(int64_t time_ns, const Pointer& pointer, const Input::InputFrame& in,
+               bool have_input, Host& host);
+    /// A press is held: its pointer stays the menu's until it lets go.
+    bool Pressing() const {
+        return pressing;
     }
-    /// XR thread: AzaharVR menugrab: moved by a grip (VrUi::MoveMenuByGrip).
-    void Move(const XrPosef& at) {
-        pose = at;
-    }
-    float Width() const {
-        return width_m;
-    }
-    /// AzaharFrame kbd: the game's keyboard (swkbd_panel.h) draws on this swapchain while the
-    /// menu is closed; Forget then makes the menu draw itself again before it next shows.
-    Vis::AsyncOverlay& Chain() {
-        return chain;
-    }
+    /// After Frame: asks for a redraw when anything changed.
+    void Redraw();
+    /// The newest drawing, once: `take` gets its pixels (premultiplied RGBA8, rows top down), and
+    /// the pointer is on that drawing from now on. False: nothing new.
+    bool Take(const std::function<void(const uint32_t*)>& take);
+    /// The next Redraw draws, whatever changed.
     void Forget() {
         posted_any = false;
-        stale = true;
-        stale_uploaded = false;
     }
-    float Height() const {
-        return width_m * Menu::kPanelH / Menu::kPanelW;
+    // AzaharVR windowmenu: a host that moves a focus instead of a beam (menu/focus.h). Its thread.
+    const Menu::MenuLayout& Layout() const {
+        return layout;
     }
+    const Menu::MenuView& View() const {
+        return view;
+    }
+    /// Scrolls the page's list by that many dp.
+    void ScrollBy(float dp);
+    /// The slider goes that many steps.
+    void StepSlider(Menu::Id id, int steps, Host& host);
+    /// What Take gave last has everything asked for since.
+    bool Current() const {
+        return uploaded == posted;
+    }
+    /// The rail's button of the page that shows.
+    Menu::Target TabOn() const;
+    /// The next (1) or previous (-1) tab of the rail.
+    void StepTab(int by, Host& host);
+    /// A button waits for a press of what it's to be (Edit Controls): keys are that then.
+    bool Listening() const {
+        return remap.Listening() >= 0;
+    }
+    /// Edit Controls waits for a key and can't read the keyboard itself: it's this one (a Linux key
+    /// code). False: it doesn't.
+    bool GiveKey(int code, Host& host);
     /// AzaharFrame kiuaim: the Angel's Aim page's Bottom Screen page is on view (XR thread).
     bool AimBottomPageOpen() const {
         return open && Menu::AimBottomPageOpen(model, view);
@@ -133,6 +168,8 @@ public:
     /// AzaharVR: the controller scheme in use (controls.cpp sets it each frame): Edit Controls
     /// listens to what the game gets from a PC controller (its grips as L and R, ...).
     Input::ControllerScheme scheme = Input::ControllerScheme::Frame;
+    /// AzaharVR: the host has words of its own where the tooltips are, for as long.
+    bool no_tooltip = false;
 
 private:
     struct Shared;
@@ -155,14 +192,13 @@ private:
     void EditInput(const Input::InputFrame& in, bool have_input, float dt, Host& host);
 
     // XR thread.
-    Vis::AsyncOverlay chain;
-    XrPosef pose{{0, 0, 0, 1}, {0, 0, -1}};
-    float width_m = 1.0f;
+    float px_per_dp = 1.0f; ///< the drawing thread's, set before it starts
+    int tex_w = 0, tex_h = 0;
     bool open = false;
     Menu::MenuModel model;
     Menu::MenuView view;
     Menu::MenuLayout layout; ///< as last drawn
-    std::vector<std::pair<std::string, std::string>> stats;
+    std::vector<std::vector<std::pair<std::string, std::string>>> stats;
     int scope = 0;
     int controls_page = 0;
     /// AzaharVR pchelp: the Controls tab's text rows (MenuModel::controls_text_rows), and the
@@ -171,10 +207,8 @@ private:
     Vis::HelpBindings text_rows_bindings;
     Vis::HelpContext text_rows_ctx;
     bool text_rows_counted = false;
-    std::array<bool, 2> trigger_down{};
     bool a_down = false, b_down = false;
-    int active_hand = 1;
-    int press_hand = -1; ///< the hand that holds a press (-1: none)
+    bool pressing = false; ///< a press is held
     // AzaharFrame scroll: the lists' scrolling (menu/list_scroll.h): the sticks, the scrollbar
     // held, the list dragged by a press (and its fling); the same in every list.
     Menu::Scrolling::StickScroll stick_scroll;
@@ -192,6 +226,10 @@ private:
     float press_s = 0.0f; ///< seconds the press has held (the drag's clock)
     Menu::Tab scroll_tab = Menu::Tab::Main;
     float scroll_seen = 0.0f; ///< the scroll as the last frame left it
+    /// What `layout` was drawn for: a page just opened or left isn't drawn yet.
+    Menu::Page layout_page = Menu::Page::Tabs;
+    bool layout_browser = false;
+    Menu::BrowserReturn browser_return;
     /// The Cheats list's For Another Version section, open or not, per game (by title) for
     /// this session only (never saved).
     std::map<std::string, bool> cheats_other_open;
@@ -203,11 +241,11 @@ private:
     long long catalog_ask_ms = -1; ///< AzaharFrame jsoncrash: when Install Mods last asked for its list
     int turned_off_seen = 0; ///< AzaharFrame compat: ModsListModel::turned_off_serial last shown
     float rest_s = 0.0f;
-    XrTime last_time = 0;
+    int64_t last_time = 0;
+    int64_t last_hover_sound_ns = 0;
     uint64_t posted = 0;   ///< redraws asked for
     uint64_t uploaded = 0; ///< the newest drawn pixels uploaded
     bool posted_any = false;
-    bool stale = false, stale_uploaded = false; ///< AzaharFrame kbd: Forget
     // AzaharFrame remap: Edit Controls. `edit_buttons` is the profile's 3DS buttons as last
     // written; `edit_table` the same as the state machine's table (to see what changed).
     Menu::Remap remap;
@@ -231,6 +269,9 @@ private:
     Menu::MenuModel posted_model;
     Menu::MenuView posted_view;
 
+    Menu::Id stepped = Menu::Id::None; ///< StepSlider's last, till a drawing has it
+    float stepped_t = 0.0f;
+    std::optional<float> settings_scroll; ///< where Settings was, while its About shows
     // The drawing thread and what it shares with the XR thread.
     std::unique_ptr<Shared> shared;
     std::thread worker;

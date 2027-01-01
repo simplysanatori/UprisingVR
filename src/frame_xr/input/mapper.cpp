@@ -41,6 +41,30 @@ PanelHit NearestInBounds(const Ray& ray, const PanelGeometry& panels) {
     return best;
 }
 
+/// AzaharVR: the bottom screen's pixel a hit on its own quad touches; false: nothing is there.
+bool BottomTouch(const PanelGeometry& panels, const QuadHit& hit, bool held, Vec2f& px) {
+    float u = hit.u, v = hit.v;
+    if (!panels.bottom_touch) {
+        px = HitToPixels(hit, kBottomScreenWidthPx, kBottomScreenHeightPx, true);
+        return true;
+    }
+    if (!panels.bottom_touch(u, v, held)) {
+        return false;
+    }
+    px = {u * kBottomScreenWidthPx, v * kBottomScreenHeightPx};
+    return true;
+}
+
+/// AzaharVR: the bottom screen's pixel a hit on the top one's picture touches.
+bool TopTouch(const PanelGeometry& panels, const PanelHit& target, bool held, Vec2f& px) {
+    float u = target.hit.u, v = target.hit.v;
+    if (!panels.top_touch || target.panel != Panel::Top || !panels.top_touch(u, v, held)) {
+        return false;
+    }
+    px = {u * kBottomScreenWidthPx, v * kBottomScreenHeightPx};
+    return true;
+}
+
 float Clamp01(float v) {
     return std::clamp(v, 0.0f, 1.0f);
 }
@@ -229,8 +253,8 @@ MapperOutput Mapper::Update(const InputFrame& frame, const PanelGeometry& panels
     // ---- Fast forward: View first (as for Quick Save), then the Right Trigger, let go ----
     {
         const HandInput& right = frame.hand[1];
-        const bool down = Hysteresis(ff_trigger_prev_, right.trigger, config_.trigger_press,
-                                     config_.trigger_release);
+        const bool down = Hysteresis(ff_trigger_prev_, right.AnyTrigger(), // AzaharVR scframe
+                                     config_.trigger_press, config_.trigger_release);
         const bool edge = down && !ff_trigger_prev_;
         ff_trigger_prev_ = down;
         if (!down) {
@@ -459,9 +483,11 @@ MapperOutput Mapper::Update(const InputFrame& frame, const PanelGeometry& panels
         HandState& state = hands_[static_cast<std::size_t>(h)];
         const HandInput& input = frame.hand[static_cast<std::size_t>(h)];
         const bool swallowed = h == 1 && swallow_trigger_r_; // the fast forward pull
-        const bool pressed = input.active && !swallowed &&
-                             Hysteresis(state.trigger_down, input.trigger, config_.trigger_press,
-                                        config_.trigger_release);
+        // AzaharVR scframe: a Steam Controller's trigger (pad_trigger) counts with no aim.
+        const bool pad_pull = input.pad_trigger > input.trigger;
+        const bool pressed = (input.active || pad_pull) && !swallowed &&
+                             Hysteresis(state.trigger_down, input.AnyTrigger(),
+                                        config_.trigger_press, config_.trigger_release);
         const bool was_pressed = state.trigger_down;
         state.trigger_down = pressed;
         const Ray ray = RayFromPose(input.aim);
@@ -470,17 +496,29 @@ MapperOutput Mapper::Update(const InputFrame& frame, const PanelGeometry& panels
             // The hand that pulled last is the pointing hand.
             preferred_hand_ = hand;
             // AzaharFrame kiuaim3: a controller whose aim Direct Aim holds touches nothing.
-            const PanelHit target =
-                input.active && !input.aim_locked ? NearestInBounds(ray, panels) : PanelHit{};
-            if (target.panel == Panel::Bottom && !touch_active_) {
+            // AzaharVR scframe: a Steam Controller's pull has no aim: ZL/ZR.
+            const PanelHit target = input.active && !input.aim_locked && !pad_pull
+                                        ? NearestInBounds(ray, panels)
+                                        : PanelHit{};
+            Vec2f top_px; // AzaharVR
+            if (!touch_active_ && TopTouch(panels, target, false, top_px)) {
+                state.gesture = Gesture::Touch;
+                touch_active_ = touch_on_top_ = true;
+                touch_on_fixed_ = false;
+                touch_last_px_ = top_px;
+                push_touch(TouchEventType::Pressed, touch_last_px_);
+            } else if (target.panel == Panel::Bottom && !touch_active_ &&
+                       BottomTouch(panels, target.hit, false, top_px)) {
                 state.gesture = Gesture::Touch;
                 touch_active_ = true;
+                touch_on_top_ = false;
                 touch_on_fixed_ = panels.bottom_fixed; // AzaharFrame kiupanel
-                touch_last_px_ = HitToPixels(target.hit, kBottomScreenWidthPx,
-                                             kBottomScreenHeightPx, true);
+                touch_last_px_ = top_px;
                 push_touch(TouchEventType::Pressed, touch_last_px_);
             } else if (target.panel == Panel::Bottom) {
                 state.gesture = Gesture::Blocked; // a second touch: not ZL/ZR either
+            } else if (panels.pulls_only_touch && input.active && !input.aim_locked && !pad_pull) {
+                state.gesture = Gesture::Blocked; // AzaharVR
             } else {
                 // Over the top screen or over nothing: always ZL/ZR.
                 state.gesture = Gesture::Passthrough;
@@ -512,10 +550,11 @@ MapperOutput Mapper::Update(const InputFrame& frame, const PanelGeometry& panels
             }
             break;
         case Gesture::Touch: {
-            const QuadHit hit = IntersectQuad(ray, panels.bottom);
-            if (hit.on_plane) {
-                const Vec2f px = HitToPixels(hit, kBottomScreenWidthPx, kBottomScreenHeightPx,
-                                             true);
+            const QuadHit hit = IntersectQuad(ray, touch_on_top_ ? panels.top : panels.bottom);
+            Vec2f top_px = touch_last_px_; // AzaharVR
+            if (hit.on_plane && (touch_on_top_ ? TopTouch(panels, {Panel::Top, hit}, true, top_px)
+                                               : BottomTouch(panels, hit, true, top_px))) {
+                const Vec2f px = top_px;
                 if (std::abs(px.x - touch_last_px_.x) >= config_.touch_move_epsilon_px ||
                     std::abs(px.y - touch_last_px_.y) >= config_.touch_move_epsilon_px) {
                     touch_last_px_ = px;
@@ -544,6 +583,7 @@ MapperOutput Mapper::Update(const InputFrame& frame, const PanelGeometry& panels
             drag_panel_ = Panel::None;
         }
         if (state.grip_down && !state.dragging && !drag_active_ && input.active &&
+            !input.grip_from_pad && // AzaharVR scframe: no aim, no grab
             !grip_was_down_[static_cast<std::size_t>(h)]) {
             const PanelHit target = NearestInBounds(ray, panels);
             // AzaharFrame kiuwrist: not the wrist screen (it goes with the hand).
@@ -635,7 +675,7 @@ MapperOutput Mapper::Update(const InputFrame& frame, const PanelGeometry& panels
             const HandState& state = hands_[static_cast<std::size_t>(HandIndex(hand))];
             if (state.gesture == Gesture::Touch) {
                 owner = &hand;
-                owner_panel = Panel::Bottom;
+                owner_panel = touch_on_top_ ? Panel::Top : Panel::Bottom;
                 break;
             }
             if (state.dragging) {
@@ -659,9 +699,31 @@ MapperOutput Mapper::Update(const InputFrame& frame, const PanelGeometry& panels
                     continue;
                 }
                 const PanelHit target = NearestInBounds(RayFromPose(input.aim), panels);
+                Vec2f px;
                 if (target.panel == Panel::Bottom) {
+                    if (panels.bottom_touch) { // AzaharVR: tells the program what is pointed at
+                        BottomTouch(panels, target.hit, false, px);
+                    }
                     fill(hand, target.panel, target.hit, panels.bottom, false);
                     break;
+                }
+                if (target.panel == Panel::Top && // AzaharVR: a menu, or on a part
+                    // (asked first, always: this is how the program learns what is pointed at)
+                    (TopTouch(panels, target, false, px) ||
+                     (panels.top_touch && panels.pulls_only_touch))) {
+                    fill(hand, target.panel, target.hit, panels.top, false);
+                    break;
+                }
+            }
+            for (const Hand& hand : order) { // AzaharVR
+                const HandInput& input = frame.hand[static_cast<std::size_t>(HandIndex(hand))];
+                if (out.cursor.visible || !panels.top_dot || !input.active || input.reticle ||
+                    input.aim_locked) {
+                    continue;
+                }
+                const PanelHit target = NearestInBounds(RayFromPose(input.aim), panels);
+                if (target.panel == Panel::Top) {
+                    fill(hand, target.panel, target.hit, panels.top, false);
                 }
             }
         }

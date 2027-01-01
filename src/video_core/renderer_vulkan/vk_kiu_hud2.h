@@ -9,6 +9,7 @@
 #pragma once
 
 #include <array>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -46,13 +47,17 @@ public:
     }
     /// A draw from the vertex buffers, about to be drawn: kept when it is a piece's.
     void Note(const Pica::RegsInternal& regs, Memory::MemorySystem& memory);
+    /// AzaharVR: any draw about to be drawn: the health bar's picture on the top screen has the
+    /// sheet for what an enemy did to Pit. Nothing for a program that doesn't ask.
+    void NoteBar(const Pica::RegsInternal& regs, Memory::MemorySystem& memory);
     /// The game's last bottom screen's (it draws every other frame).
     bool Fresh() const {
         return tick - drawn <= 6;
     }
-    /// The item held's: only its last draw (the icon, not its tab).
+    /// The item held's: only its icon.
     bool Keep(const Sprite& s) const {
-        return s.region != VideoCore::KiuHud2::Region::Held || s.draw + 1 == held_draws;
+        return s.region != VideoCore::KiuHud2::Region::Held ||
+               VideoCore::KiuHud2::IsHeldIcon(s.draw, held_draws);
     }
     const std::vector<Sprite>& Sprites() const {
         return sprites;
@@ -65,6 +70,19 @@ public:
         return pairs;
     }
 
+    /// AzaharVR: the sheets for what is at work (video_core/kiu_effects.h): which of Pairs() has the
+    /// icons' and the digits'. kNoSheet: the game didn't draw from it.
+    static constexpr uint32_t kNoSheet = UINT32_MAX;
+    uint32_t IconSheet() const {
+        return icon_sheet;
+    }
+    uint32_t DigitSheet() const {
+        return digit_sheet;
+    }
+    uint32_t AilmentSheet() const {
+        return bar_sheet;
+    }
+
 private:
     void NewPicture();
 
@@ -72,6 +90,9 @@ private:
     std::vector<Pica::TexturingRegs::FullTextureConfig> textures;
     std::vector<std::pair<uint32_t, uint32_t>> pairs;
     uint32_t held_draws = 0;
+    uint32_t icon_sheet = kNoSheet, digit_sheet = kNoSheet, bar_sheet = kNoSheet;
+    std::optional<Pica::TexturingRegs::FullTextureConfig> kept_icons, kept_digits, kept_bar;
+    u64 bar_drawn = 0;
     std::string traced;
     u64 tick = 0, drawn = 0;
     u32 offset = UINT32_MAX;
