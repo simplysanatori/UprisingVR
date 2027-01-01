@@ -394,6 +394,7 @@ void WebcamPicked(void (*)()) {
 
 #else
 
+#include <QCameraDevice>
 #include <QMediaDevices>
 #include "common/settings.h"
 #include "frame_xr/frame_xr.h"
