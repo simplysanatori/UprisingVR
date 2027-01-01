@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 #include "common/logging/log.h"
+#include "common/settings.h"
 #include "common/stall_telemetry.h"
 #include "video_core/renderer_vulkan/vk_gpu_busy.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -14,13 +15,12 @@ namespace Vulkan {
 
 GpuBusyTimer::GpuBusyTimer(const Instance& instance) {
     // Off by default (owner decision for 1.2.0): AZAHARFRAME_GPU_BUSY=1 turns it on. AzaharFrame
-    // frameblack: on the standalone headsets also while Dynamic Resolution is on (Begin decides
-    // per command buffer). When it can never run, no query pool is made, so Begin and End write
+    // frameblack: also while Dynamic Resolution is on (Begin decides per command buffer). When it can never run, no query pool is made, so Begin and End write
     // no timestamps.
     namespace DR = VideoCore::DynamicResolution;
     const DR::GpuBusySwitch from = DR::GpuBusySwitchFrom(std::getenv("AZAHARFRAME_GPU_BUSY"));
     sw = static_cast<int>(from);
-    if (!DR::GpuBusyMayRun(from)) {
+    if (from == DR::GpuBusySwitch::Off) {
         return;
     }
     const vk::PhysicalDevice physical = instance.GetPhysicalDevice();
@@ -65,8 +65,11 @@ void GpuBusyTimer::Begin(vk::CommandBuffer cmdbuf) {
     }
     // AzaharFrame frameblack: follows Dynamic Resolution live where it may (one relaxed load).
     namespace DR = VideoCore::DynamicResolution;
-    const bool now = DR::GpuBusyRuns(static_cast<DR::GpuBusySwitch>(sw),
-                                     DR::g_on.load(std::memory_order_relaxed));
+    const auto sw_mode = static_cast<DR::GpuBusySwitch>(sw);
+    const bool now = DR::GpuBusyRuns(sw_mode, DR::g_on.load(std::memory_order_relaxed)) ||
+                     (sw_mode == DR::GpuBusySwitch::Unset &&
+                      (Settings::values.vr_show_stats.GetValue() ||
+                       DR::g_probe.load(std::memory_order_relaxed))); // AzaharVR: Optimize
     if (now != running) {
         running = now;
         Common::StallTelemetry::Get().gpu_busy_on.store(now); // AzaharFrame bfidr: the perf line

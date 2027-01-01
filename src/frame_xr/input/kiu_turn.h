@@ -52,6 +52,15 @@ inline constexpr uint32_t kAimX = 0xA4;              ///< float: the reticle's p
 inline constexpr uint32_t kAimY = 0xA8;
 inline constexpr uint32_t kAimGamePlaces = 0xD5;     ///< u8: the game places the reticle itself
 inline constexpr uint32_t kOwnerCam = 0x2C;
+/// AzaharVR: whom the camera follows. The girl, the dog and Magnus (Chapter 18) have no reticle of
+/// their own: the game says it places it (kAimGamePlaces) all the time, the camera turns all the
+/// same. (Whom, and by which fields: UprisingHack, MIT; fearkov, Patrick Mill.)
+inline constexpr uint32_t kCamWho = 0x9C;            ///< -> what he is, its number a u16 at +0x20
+inline constexpr uint32_t kCamTarget = 0xA0;         ///< -> him, his aim at +0x28
+inline constexpr uint32_t kWhoNumber = 0x20, kTargetAim = 0x28;
+inline constexpr uint32_t kMagnus = 800, kGirl = 802;
+/// The same in a vehicle: the one Pit is in, 0 on foot.
+inline constexpr uint32_t kVehicle = 0xE5E03C;
 
 inline constexpr uint32_t kCamVtable = 0xCEEA74;     ///< the battle camera
 inline constexpr uint32_t kCamGlobal = 0xD3A18C;     ///< the camera of the last camera update
@@ -256,7 +265,8 @@ inline float AsFloat(uint32_t bits) {
 /// mapped; the aim's vtable the land one (the air one has no camera); aim +0x81 == 1 and +0xD5 ==
 /// 0; the owner mapped; the camera non-zero, aligned, the battle camera's vtable; the current
 /// camera ([0xD3A18C]); the camera mode 1 or 2.
-inline Camera FindCamera(const Reader& m, const Build& build = kBuildEur) {
+/// `others`: Chapter 18's and Pit in a vehicle too (AzaharVR; not in Azahar VR).
+inline Camera FindCamera(const Reader& m, const Build& build = kBuildEur, bool others = false) {
     Camera c;
     uint8_t b = 0;
     if (!m.Read8(kPlaying, b) || b != 1) {
@@ -286,7 +296,7 @@ inline Camera FindCamera(const Reader& m, const Build& build = kBuildEur) {
     c.land = true;
     uint8_t ground = 0, places = 0;
     if (!m.Read8(c.aim + kAimGround, ground) || !m.Read8(c.aim + kAimGamePlaces, places) ||
-        ground != 1 || places != 0) {
+        ground != 1 || (places != 0 && !others)) {
         c.guard = Guard::AimBusy;
         return c;
     }
@@ -306,6 +316,17 @@ inline Camera FindCamera(const Reader& m, const Build& build = kBuildEur) {
     if (!m.Read32(kCamGlobal, current) || current != cam) {
         c.guard = Guard::NotCurrent;
         return c;
+    }
+    if (places != 0) {
+        uint32_t who = 0, number = 0, target = 0, aim = 0, vehicle = 0;
+        const bool rides = m.Read32(kVehicle, vehicle) && vehicle != 0;
+        if (!m.Read32(cam + kCamWho, who) || who == 0 || !m.Read32(who + kWhoNumber, number) ||
+            !m.Read32(cam + kCamTarget, target) || target == 0 ||
+            !m.Read32(target + kTargetAim, aim) || aim != c.aim ||
+            !(rides || ((number & 0xFFFF) >= kMagnus && (number & 0xFFFF) <= kGirl))) {
+            c.guard = Guard::AimBusy;
+            return c;
+        }
     }
     uint8_t mode = 0;
     if (!m.Read8(cam + kCamMode, mode)) {

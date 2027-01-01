@@ -11,12 +11,17 @@
 #include "video_core/renderer_vulkan/vk_kiu_sky.h" // AzaharVR
 #include "video_core/renderer_vulkan/vk_kiu_talk.h" // AzaharFrame kiutalk
 #include "video_core/renderer_vulkan/vk_kiu_hud2.h" // AzaharFrame kiuhud2
+#include "video_core/renderer_vulkan/vk_kiu_hud_layer.h" // AzaharVR
+#include "video_core/renderer_vulkan/vk_kiu_menu.h" // AzaharVR
+#include "video_core/kiu_question.h" // AzaharVR
 #include "video_core/rasterizer_accelerated.h"
+#include "video_core/redrawn_targets.h" // AzaharVR
 #include "video_core/renderer_vulkan/vk_descriptor_update_queue.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_render_manager.h"
 #include "video_core/renderer_vulkan/vk_stream_buffer.h"
 #include "video_core/renderer_vulkan/vk_texture_runtime.h"
+#include "video_core/vr_sky_draw.h" // Next-gen 3D
 
 namespace Frontend {
 class EmuWindow;
@@ -105,6 +110,26 @@ public:
     const KiuTalkDraws& KiuTalk() const {
         return kiu_talk;
     }
+    /// AzaharVR: the words on the top screen now, an eye's own where the game draws both (then they
+    /// are as deep as it has them), or null, and their texture.
+    const KiuWords* KiuWordsNow(int eye) const {
+        const KiuWords& words = kiu_words[eye];
+        return words.texture && powers_tick - words.drawn <= 4 ? &words : nullptr;
+    }
+    std::pair<vk::ImageView, vk::Sampler> KiuTextureOf(const KiuWords& words) {
+        Surface& surface = res_cache.GetTextureSurface(*words.texture);
+        return {surface.ImageView(), res_cache.GetSampler(words.texture->config).Handle()};
+    }
+    const KiuHudLayer& KiuHudApart() const { // AzaharVR
+        return kiu_hud_layer;
+    }
+    const KiuMenuLayer& KiuMenu() const { // AzaharVR
+        return kiu_menu;
+    }
+    /// AzaharVR: how much the game's fade leaves of the lower screen, 1: it doesn't fade.
+    float KiuFade() const {
+        return kiu_fade_shown;
+    }
     template <typename F>
     void KiuTalkTextures(F&& each) {
         if (!kiu_talk.Fresh()) {
@@ -163,6 +188,10 @@ private:
     /// Next-gen 3D: True 3D (vk_true_stereo.h). After a draw: the same draw into the right eyes of
     /// its framebuffer when it draws into a target, else the right eyes it wrote past are stale.
     void DrawRightEye(const Framebuffer* framebuffer, const Common::Rectangle<u32>& draw_rect);
+    /// Before a draw: Window Parallax with True 3D. A draw that gets a right eye moves its left
+    /// (the game's own) by the head's sideways move too (vr_depth_shift.h g_holo_frame, in eyes' shifts),
+    /// through the same vertex shift as the right eye's (glsl_shader_gen.cpp EyeShift); 0 otherwise.
+    void SyncLeftEyeShift(const Framebuffer* framebuffer);
     /// Before a draw: when the draws into a source (vk_true_stereo.h MarkSource) end, its depth
     /// gives the convergence (DepthShift::ProbeScene).
     void EyeSceneProbe(const Framebuffer* framebuffer, const Common::Rectangle<u32>& draw_rect,
@@ -202,6 +231,10 @@ private:
 
     /// Generic draw function for DrawTriangles and AccelerateDrawBatch
     bool Draw(bool accelerate, bool is_indexed);
+
+    /// AzaharVR: a draw into this picture may be left out while its shader is built
+    /// (redrawn_targets.h)
+    bool MayLeaveOut() const;
 
     /// Internal implementation for AccelerateDrawBatch
     bool AccelerateDrawBatchInternal(bool is_indexed);
@@ -260,8 +293,61 @@ private:
     static constexpr std::size_t kMostPowersSprites = 64; ///< the bar has 25
     VideoCore::KiuClear::Pictures kiu_pictures; ///< AzaharFrame kiuhs3
     KiuTalkDraws kiu_talk; ///< AzaharFrame kiutalk
+    std::array<KiuWords, 2> kiu_words; ///< AzaharVR: an eye each; one for both: the first
+    bool kiu_words_put = false;        ///< the draw begun is theirs
     KiuHud2Draws kiu_hud2; ///< AzaharFrame kiuhud2
+
+    /// AzaharVR: a menu on one screen (video_core/kiu_menu.h): what the draw about to be made is.
+    enum class KiuMenuAs { Game, Parts, Drop, Fade };
+    KiuMenuAs AsKiuMenu(int& part) const;
+    /// Shaded on the CPU: the triangles that are parts, put at their places and drawn into the
+    /// menu's own picture. What is left in vertex_batch is the game's.
+    void DrawKiuMenu();
+    void LightKiuPlate(); ///< a question's button that is pointed at (kiu_menu.h PlateAt)
+    /// AzaharVR: the How to Play film on one screen: the draw about to be made may be its words,
+    /// white on white pages. The lower screen had a dark ground for them; here they get the dark
+    /// edge a menu's words can have.
+    VideoCore::KiuHud::Draw KiuTopDraw() const; ///< what is known of the draw
+    bool IsKiuSubtitle() const;
+    /// The battle's words, where they have just been put: for the portraits on one screen. Those of
+    /// `color`'s eye.
+    void NoteKiuWords(const Surface& color);
+    /// A film's picture is 400 x 240 of a larger texture and what is beside it is no picture: it
+    /// showed as a line at the right and the foot once enlarged. Its edge a texel further in.
+    bool IsKiuFilmPicture() const;
+    void CutKiuFilmPicture();
+    enum class KiuFilm { Game, Words, Title };
+    KiuFilm AsKiuFilm() const;
+    void EdgeKiuFilmWords();
+    void FadeKiuFilmTitle(); ///< the lesson's title in its corner comes and goes with Quit
+    /// AzaharVR: the draw about to be made may be the plane the game fades a screen with
+    /// (kiu_menu.h). What of the lower screen is over the top screen's picture fades with it: the
+    /// menus' parts in DrawKiuMenu, a battle's and a film's by KiuFade.
+    bool MayBeKiuFade() const;
+    /// AzaharVR: the CPU's draw is a question's veil over all of the screen (kiu_hud_apart.h).
+    bool IsKiuVeil() const;
+    void NoteKiuFade();
+    void FadeKiuMenu();
+    /// A piece of a question's box (kiu_menu.h Part::asks) is about to be drawn: the dark layer over
+    /// what is in the picture, before the first.
+    void BeginKiuQuestion(const VideoCore::KiuMenu::Table& table, int part);
+    /// What the fade leaves of the lower screen's picture: the one being drawn, the one shown.
+    float kiu_fade_drawn = 1.0f, kiu_fade_shown = 1.0f;
+    KiuMenuLayer kiu_menu;
+    KiuMenuLayer::ByColor kiu_menu_by_color =
+        KiuMenuLayer::ByColor::No;  ///< KiuMenuLayer::CoverByColor, for the draw being made
+    bool kiu_menu_fade = false;     ///< it is the game's fade, over what is in the layer
+    std::optional<VideoCore::KiuMenu::Box> kiu_menu_clip; ///< of the draw being made, in it
+    int kiu_question = VideoCore::KiuMenu::kLeave; ///< the part of a question's words, while it's up
+    std::optional<KiuMenuLayer::Layer> kiu_menu_dim; ///< the draw is the dark layer over this one
+    bool kiu_dimmed = false;       ///< there is one in this picture
+    int kiu_dims = 0;              ///< in so many, one after another
+    VideoCore::KiuMenu::TextLines kiu_lines; ///< of a question's box
+    VideoCore::KiuMenu::Blocks kiu_blocks;
+    bool kiu_unknown_asks = false; ///< in this picture Table::unknown had its dim
+    VideoCore::KiuMenu::Under kiu_under;
     KiuHudFade kiu_hud_fade; ///< AzaharFrame kiuhs3a
+    KiuHudLayer kiu_hud_layer; ///< AzaharVR
     /// AzaharFrame gpumerge: the images the draw being set up samples (RenderManager::Sampling).
     std::array<vk::Image, 24> sampled{};
     u32 num_sampled = 0;
@@ -286,6 +372,7 @@ private:
     std::array<u32, 16> binding_sizes{};      ///< SetupVertexArray's, with binding_offsets
     u32 index_offset_now = 0, index_size_now = 0; ///< SetupIndexArray's
     vk::IndexType index_type_now = vk::IndexType::eUint16;
+    VideoCore::Redrawn::Targets redrawn;
     bool draw_recorded = false; ///< AccelerateDrawBatchInternal recorded its draw
     /// Next-gen 3D: the draw just recorded, for True 3D's right eye (DrawRightEye)
     struct EyeDraw {
@@ -306,6 +393,9 @@ private:
         bool copy = false;
     };
     std::array<EyeUnitBound, 4> eye_units{}; ///< SyncTextureUnits's, units 0-3
+    float parallax_holo = 0.0f; ///< SyncLeftEyeShift's Window Parallax, for this draw's right eye
+    VideoCore::SkyDraw::Pictures sky_pictures; ///< True 3D: what tells the sky's draws
+    bool sky_draw = false;                     ///< this draw is the sky: at the far plane
     bool eye_units_ok = true;                ///< false: a cube unit (not bound again)
     VideoCore::KiuSky::Ages kiu_sky_ages;
     static constexpr u32 kKiuSkyLayers = 6; ///< the sky and up to five layers

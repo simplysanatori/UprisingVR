@@ -21,7 +21,8 @@
 namespace FrameXr::TestSwitches {
 
 /// AzaharFrame imglag: Retired, a switch no longer read (its line is ignored).
-enum class Apply : uint8_t { Live, Restart, Retired };
+/// AzaharVR: Quiet, live and shown by what it does: no toast over the picture.
+enum class Apply : uint8_t { Live, Restart, Retired, Quiet };
 
 /// The switches applied as they change; every other one is read only at the start (it sizes or
 /// makes something once: the session, the screen's place, a thread, a trace) and needs a restart.
@@ -46,7 +47,16 @@ inline Apply ApplyFor(std::string_view name) {
         "AZAHARFRAME_XR_FOVEATION_FLIP", // AzaharVR foveation (video_core/vr_gaze.h)
         "AZAHARFRAME_XR_PACE_REALIGN", // AzaharFrame cheaprender (pacing.cpp, xr_pacer.h Realign)
         "AZAHARFRAME_XR_FRAME_ENDS", // AzaharFrame frameblack (frame_ends.h)
+        "AZAHARFRAME_XR_PASSTHROUGH_ALPHA", // AzaharVR pcpt (kPassthroughAlphaSwitch)
+        "AZAHARFRAME_DS_SKIP_UNSEEN", // AzaharVR (frame_cores/nds_skip_unseen.h)
+        "AZAHARFRAME_SM3DL_FIXES", // AzaharVR sm3dl (sm3dl_hooks.h)
+        "AZAHARFRAME_DQ8_FIXES",   // AzaharVR dq8 (dq8_hooks.h)
     };
+    // Uprising VR: its way to play, and 3D and the camera, change under the player's eyes.
+    constexpr std::string_view kQuiet[] = {"AZAHARFRAME_UPRISING_WAY", "AZAHARFRAME_UPRISING_PLAY"};
+    if (std::find(std::begin(kQuiet), std::end(kQuiet), name) != std::end(kQuiet)) {
+        return Apply::Quiet;
+    }
     // AzaharFrame imglag: replaced by AZAHARFRAME_XR_IMAGE_LAG.
     constexpr std::string_view kRetired[] = {"AZAHARFRAME_IMMERSIVE_ANCHOR_LAG"};
     if (std::find(std::begin(kRetired), std::end(kRetired), name) != std::end(kRetired)) {
@@ -71,9 +81,9 @@ inline std::string LogLine(const Common::FrameTestSwitches::Change& c) {
     const std::string what = c.removed ? c.name + " removed (its default)" : c.name + "=" + c.value;
     const Apply a = ApplyFor(c.name);
     return "test switch " + what +
-           (a == Apply::Live      ? " (live)"
-            : a == Apply::Retired ? " (no longer read)"
-                                  : " (restart needed)");
+           (a == Apply::Live || a == Apply::Quiet ? " (live)"
+            : a == Apply::Retired                 ? " (no longer read)"
+                                                  : " (restart needed)");
 }
 
 /// One toast for the changes of one read ("" when none shows): "Test Switch: NAME=value", two
@@ -81,11 +91,12 @@ inline std::string LogLine(const Common::FrameTestSwitches::Change& c) {
 inline std::string ToastText(const std::vector<Common::FrameTestSwitches::Change>& changes) {
     std::vector<std::string> parts;
     for (const auto& c : changes) {
-        if (c.env_wins || ApplyFor(c.name) == Apply::Retired) {
+        const Apply a = ApplyFor(c.name);
+        if (c.env_wins || a == Apply::Retired || a == Apply::Quiet) {
             continue; // AzaharFrame imglag: a retired switch shows no toast
         }
         std::string p = c.removed ? c.name + " Cleared" : c.name + "=" + c.value;
-        if (ApplyFor(c.name) == Apply::Restart) {
+        if (a == Apply::Restart) {
             p += " (Restart to Apply)";
         }
         parts.push_back(std::move(p));
@@ -155,6 +166,19 @@ inline bool OnFrom(const std::optional<std::string>& v) {
 inline constexpr const char* kCStickEdgeSwitch = "AZAHARFRAME_CSTICK_EDGE";
 inline bool CStickEdgeOn(const std::optional<std::string>& test_switch, bool setting) {
     return setting && OnFrom(test_switch);
+}
+
+/// AzaharVR pcpt: AZAHARFRAME_XR_PASSTHROUGH_ALPHA=1 (live, PC only): where the runtime has neither
+/// the alpha blend mode nor a passthrough extension it can start (SteamVR with a streamed headset:
+/// ALVR, VIVE Streaming, Virtual Desktop's SteamVR mode), Background Passthrough is offered all
+/// the same and sends the transparent projection layer under the opaque blend mode, so the
+/// picture's alpha is 0 round the screens, for a streamer that shows the room by the picture's
+/// alpha (VIVE Business Streaming's mixed reality mode). Elsewhere the room stays black.
+inline constexpr const char* kPassthroughAlphaSwitch = "AZAHARFRAME_XR_PASSTHROUGH_ALPHA";
+/// Whether Background Passthrough goes by the picture's alpha under the opaque blend mode.
+inline bool OpaqueAlphaPassthroughOn(bool pc, bool alpha_blend, bool extension,
+                                     const std::optional<std::string>& test_switch) {
+    return pc && !alpha_blend && !extension && OnFrom(test_switch);
 }
 
 /// AzaharFrame flash: AZAHARFRAME_XR_FLASH_BACKING (live): "0" leaves the top screen's layer out

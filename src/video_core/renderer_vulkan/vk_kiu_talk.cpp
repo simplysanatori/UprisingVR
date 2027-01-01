@@ -224,11 +224,38 @@ layout (push_constant, std140) uniform DrawInfo {
 
 layout (set = 0, binding = 0) uniform sampler2D textures[3];
 
+// AzaharVR: Dubois's factors (vulkan_present_anaglyph.frag), of each eye those for the colours its
+// lens lets through.
+#if defined(EYE_RED)
+vec3 ForEye(vec3 c) {
+    return vec3(dot(c, vec3(0.437, 0.449, 0.164)), 0.0, 0.0);
+}
+#elif defined(EYE_CYAN)
+vec3 ForEye(vec3 c) {
+    return vec3(0.0, dot(c, vec3(0.377, 0.761, 0.009)), dot(c, vec3(-0.026, -0.093, 1.234)));
+}
+#endif
+
 vec3 ToLinear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
 }
 
+// AzaharVR: where to look in the texture so that its linear filter only counts within one pixel of
+// the target's around the line between two of its own. In a smaller picture: as always.
+vec2 Sharp(vec2 uv) {
+    vec2 size = vec2(textureSize(textures[0], 0));
+    vec2 at = uv * size;
+    vec2 line = floor(at + 0.5);
+    vec2 one = clamp(fwidth(at), 0.0001, 1.0);
+    return (line + clamp((at - line) / one, -0.5, 0.5)) / size;
+}
+
 void main() {
+#ifdef EYE_ROWS
+    if ((int(gl_FragCoord.y) & 1) != int(unused.x)) {
+        discard;
+    }
+#endif
     vec4 t = texture(textures[0], frag_tex_coord);
     vec4 c = frag_tint;
     if (tev == 1) {
@@ -241,6 +268,12 @@ void main() {
     } else if (tev == 6) { // AzaharFrame kiuhud2: an icon on white: alpha twice its 1 - red, 1 - green
         c.rgb *= t.rgb;
         c.a *= min(2.0 * min(2.0 - t.r - t.g, 1.0), 1.0);
+    } else if (tev == 7) { // AzaharFrame kiubosscard: a boss's card: opaque, its texture's alpha unused
+        c.rgb *= t.rgb;
+    } else if (tev == 10) { // AzaharVR: the same, a pixel blended only where it meets the next
+        c.rgb *= texture(textures[0], Sharp(frag_tex_coord)).rgb;
+    } else if (tev == 8) { // AzaharVR: a power's icon (kiu_powers.h Tev::Icon), greyed by the colour
+        c = vec4(mix(t.rgb, c.rgb, c.a) * (1.0 - constant.r), t.a * constant.a);
     } else if (tev == 2) {
         c.rgb *= 1.0 - clamp((1.0 - t.rgb) * constant.rgb, 0.0, 1.0);
         // A texture pack's black may be a step or two off (4 of 255 in the HD pack: a faint square
@@ -249,24 +282,75 @@ void main() {
         c.a *= max(a - 0.04, 0.0) / 0.96;
     }
     c = clamp(c, 0.0, 1.0);
-    if (tev != 0) {
+    if (tev == 11) { // AzaharVR: a battle's 2D (kiu_hud_apart.h), drawn over black and over white.
+                     // The colour's red: what a fade leaves of it, the constant: what that adds
+                     // where it covers what is behind (its alpha: the light the world is shown
+                     // with); the colour's alpha: HUD Opacity
+        vec3 black = t.rgb * frag_tint.a;
+        vec3 white = texture(textures[0], frag_tex_coord + vec2(0.0, 0.5)).rgb * frag_tint.a +
+                     1.0 - frag_tint.a;
+        vec3 through = clamp(white - black, 0.0, 1.0);
+        vec3 shown = black * frag_tint.r + constant.rgb * (1.0 - through);
+#ifdef XR_SRGB_TARGET
+        // The target mixes linear light, the game doesn't: so that what is half clear comes out as
+        // in the game over a dark picture (0.1) and over white, and near it between.
+        vec3 dark = ToLinear(clamp(shown + 0.1 * through, 0.0, 1.0));
+        vec3 light = ToLinear(clamp(shown + through, 0.0, 1.0));
+        vec3 behind = ToLinear(vec3(0.1));
+        float leaves = clamp(dot((light - dark) / (1.0 - behind), vec3(1.0 / 3.0)), 0.0, 1.0);
+        c = vec4(max(dark - leaves * behind, 0.0) * constant.a, 1.0 - leaves);
+#else
+        c = vec4(shown * pow(constant.a, 1.0 / 2.2),
+                 1.0 - clamp(dot(through, vec3(1.0 / 3.0)), 0.0, 1.0));
+#endif
+    } else if (tev == 9) { // AzaharVR: a menu's own picture (vk_kiu_menu.h): its alpha is what shows
+                    // behind; the bottom screen's parts over the top screen's
+        vec4 top = texture(textures[1], frag_tex_coord);
+        float behind = t.a * top.a;
+        c = vec4(t.rgb + t.a * top.rgb, 1.0 - behind);
+#ifdef XR_SRGB_TARGET
+        // The target mixes linear light, the game doesn't: of what is behind, as much as comes out
+        // as in the game's over a middle grey. Else a dark layer leaves twice too much.
+        float over = dot(c.rgb, vec3(1.0 / 3.0));
+        vec3 mixed = ToLinear(vec3(over + 0.5 * behind, over, 0.5));
+        c = vec4(ToLinear(c.rgb), 1.0 - clamp((mixed.x - mixed.y) / mixed.z, 0.0, 1.0));
+#endif
+    } else if (tev != 0) {
         c.rgb *= c.a;
 #ifdef XR_SRGB_TARGET
         c.rgb = ToLinear(c.rgb);
 #endif
     }
+#if defined(EYE_RED) || defined(EYE_CYAN)
+    c.rgb = ForEye(c.rgb);
+#endif
     color = c;
 }
 )";
 
+std::string DefinesFor(bool srgb, KiuTalkPass::Eye eye) {
+    std::string out = srgb ? "#define XR_SRGB_TARGET\n" : "";
+    out += eye == KiuTalkPass::Eye::Red    ? "#define EYE_RED\n"
+           : eye == KiuTalkPass::Eye::Cyan ? "#define EYE_CYAN\n"
+           : eye == KiuTalkPass::Eye::Rows ? "#define EYE_ROWS\n"
+                                           : "";
+    return out;
+}
+
+vk::ColorComponentFlags WrittenBy(KiuTalkPass::Eye eye) {
+    using C = vk::ColorComponentFlagBits;
+    return eye == KiuTalkPass::Eye::Red    ? vk::ColorComponentFlags{C::eR}
+           : eye == KiuTalkPass::Eye::Cyan ? C::eG | C::eB
+                                           : C::eR | C::eG | C::eB | C::eA;
+}
+
 } // Anonymous namespace
 
 KiuTalkPass::KiuTalkPass(const Instance& instance, vk::RenderPass render_pass,
-                         vk::PipelineLayout layout, bool srgb_)
-    : device{instance.GetDevice()}, srgb{srgb_} {
+                         vk::PipelineLayout layout, bool srgb_, Eye eye_)
+    : device{instance.GetDevice()}, srgb{srgb_}, eye{eye_} {
     vertex = Compile(VERT, vk::ShaderStageFlagBits::eVertex, device);
-    fragment = Compile(FRAG, vk::ShaderStageFlagBits::eFragment, device,
-                       srgb ? "#define XR_SRGB_TARGET\n" : "");
+    fragment = Compile(FRAG, vk::ShaderStageFlagBits::eFragment, device, DefinesFor(srgb, eye));
     over = Create(render_pass, layout, false);
     scale = Create(render_pass, layout, true);
 }
@@ -328,8 +412,7 @@ vk::Pipeline KiuTalkPass::Create(vk::RenderPass render_pass, vk::PipelineLayout 
         .srcAlphaBlendFactor = multiply ? Factor::eZero : Factor::eOne,
         .dstAlphaBlendFactor = multiply ? Factor::eSrcAlpha : Factor::eOneMinusSrcAlpha,
         .alphaBlendOp = vk::BlendOp::eAdd,
-        .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
+        .colorWriteMask = WrittenBy(eye),
     };
     const vk::PipelineColorBlendStateCreateInfo blending = {
         .logicOpEnable = false,

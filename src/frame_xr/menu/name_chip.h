@@ -24,18 +24,24 @@ inline constexpr const char* kVerifiedChip = "Verified";
 /// the Verified chip (the owner, 1.2.0 RC2: the badge is what Recommended should be).
 inline constexpr const char* kRecommendedChip = "Recommended";
 inline constexpr float kRecommendedBadge = 20.0f, kRecommendedBadgeGap = 6.0f;
-inline constexpr float kNameChipH = 32.0f, kNameChipPad = 12.0f, kNameChipGap = 12.0f;
+inline constexpr const float& kNameChipH = Dim::kChipH;
+inline constexpr float kNameChipPad = 12.0f, kNameChipGap = 12.0f;
 /// A name keeps at least this much room; under it the chip is left out.
 inline constexpr float kNameChipMinName = 40.0f;
+inline float NameChipMinName() {
+    return Dim::kOneColumn ? 130.0f : kNameChipMinName; // narrow: rather the name than the chip
+}
 
 /// Download Packs has a newer version of the installed pack.
 inline constexpr const char* kUpdateChip = "Update Available";
 
 enum class NameChip { None, Verified, Recommended, Update };
 
-/// The chip an entry gets: Recommended over Verified.
-constexpr NameChip ChipFor(bool verified, bool recommended = false) {
-    return recommended ? NameChip::Recommended : verified ? NameChip::Verified : NameChip::None;
+/// The chip an entry gets: Recommended over Verified. A look may have one mark for both.
+inline NameChip ChipFor(bool verified, bool recommended = false) {
+    return recommended || (verified && Dim::kOneMark) ? NameChip::Recommended
+           : verified                                 ? NameChip::Verified
+                                                      : NameChip::None;
 }
 
 inline const char* ChipText(NameChip chip) {
@@ -54,7 +60,7 @@ inline float NameChipRoom(const Kit& kit, NameChip chip = NameChip::Verified) {
 
 /// Whether the chip goes after a name that must end by `right` (enough room for both).
 inline bool NameChipShown(const Kit& kit, float x, float right, NameChip chip) {
-    return chip != NameChip::None && right - x >= NameChipRoom(kit, chip) + kNameChipMinName;
+    return chip != NameChip::None && right - x >= NameChipRoom(kit, chip) + NameChipMinName();
 }
 inline bool NameChipShown(const Kit& kit, float x, float right, bool verified) {
     return NameChipShown(kit, x, right, ChipFor(verified));

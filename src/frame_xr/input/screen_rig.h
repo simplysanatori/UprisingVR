@@ -61,6 +61,16 @@ float ScaleWithStick(float scale, float stick_x, float dt, float threshold);
 /// 1 / scale, so the two eyes' pictures of a distant object stay as far apart in metres as at the
 /// normal size (common/frame_vr_depth.h).
 float DepthScale(float scale);
+/// AzaharVR: the same where it's known how far apart the far scenery's two pictures are
+/// (`far_apart`, of the picture's height, at the slider's full): the share that makes that the
+/// eyes' distance on a screen `height_m` high. The eyes are parallel then, as at infinity, from any
+/// distance; further apart they would have to turn outwards. 1 where the whole 3D fits.
+float ParallelDepth(float far_apart, float height_m, float ipd_m);
+/// AzaharVR: a film has all its 3D in its file. How far its two pictures go together for the same
+/// (metres, 0 where it fits): the whole of it comes nearer. None where the screen would look nearer
+/// than kNearestFilm then: a film that large is better flat.
+inline constexpr float kNearestFilm = 0.75f;
+std::optional<float> FilmNearer(float far_apart, float height_m, float distance_m, float ipd_m);
 
 /// Where the bottom screen goes for the top screen's pose and scale, in the top screen's frame:
 /// its top edge keeps its place just under the top screen's bottom edge, so a bigger top screen
@@ -254,6 +264,12 @@ bool Detach(Slots& s, uint32_t mode, const Posef& linked_second, float linked_sc
 /// Both) goes back to its default place, at its own scale. Scales clamped.
 Slots ForMode(Slots s, uint32_t mode);
 
+/// AzaharVR pcfloor: slots saved while LOCAL began on the floor (frame_xr/local_origin.h), now
+/// that their origin is `raise` higher, at the eyes: a main slot that was lifted from the floor to
+/// the eyes by hand (over half way up) goes down by `raise`, facing you, and a free second one with
+/// it, so they are where they were in the room. One that was never lifted stays as it is.
+Slots FromFloor(Slots s, float raise);
+
 /// A grip holding a free slot: it keeps its distance from the eyes and the angle between the
 /// beam's point and its middle as seen from them (as Vis::StatsGrab).
 class FreeGrab {
@@ -280,14 +296,17 @@ Posef NudgeFree(const Posef& slot, const Vec3f& eye, int right_steps);
 // Lines "<title id, 16 hex digits> main|second <x> <y> <z> <qx> <qy> <qz> <qw> <scale>" (LOCAL
 // space, metres); '#' starts a comment. "main" is the main slot, "second" the second slot when it
 // has a pose of its own. A game with no "main" line starts at the defaults. Broken lines are kept
-// out (and dropped when saving).
+// out (and dropped when saving). AzaharVR pcfloor: PC builds end them with "eyes", LOCAL's origin
+// was at the eyes for sure (builds before that read past it).
 class PlacementFile {
 public:
     void Parse(const std::string& text);
     std::string Format() const;
     std::optional<Slots> Get(uint64_t title_id) const;
+    /// AzaharVR pcfloor: it was saved with "eyes" (else FromFloor may be due).
+    bool FromEyes(uint64_t title_id) const;
     /// The second slot is written only when it is free.
-    void Set(uint64_t title_id, const Slots& slots);
+    void Set(uint64_t title_id, const Slots& slots, bool from_eyes = false);
     void Erase(uint64_t title_id);
     std::size_t Size() const {
         return entries_.size();
@@ -301,6 +320,7 @@ private:
     struct Entry {
         std::optional<Slot> main;
         std::optional<Slot> second;
+        bool from_eyes = false;
     };
     std::map<uint64_t, Entry> entries_;
 };

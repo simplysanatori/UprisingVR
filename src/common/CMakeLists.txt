@@ -10,6 +10,7 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     arch.h
     archives.h
     assert.h
+    async_handle.h
     atomic_ops.h
     detached_tasks.cpp
     detached_tasks.h
@@ -38,10 +39,16 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     file_util.h
     debug_stall.h # AzaharFrame
     frame_crash.cpp # AzaharFrame crashreport
+    frame_app.h # AzaharVR appnames
+    state_paths.cpp # AzaharVR
+    state_paths.h # AzaharVR
     frame_crash.h # AzaharFrame crashreport
     frame_flat.h # AzaharFrame
     frame_product.h # AzaharVR
+    guest_refresh.h
     hash.h
+    pokedaisy_companion.cpp # AzaharVR: the 3DS and DS games' one PokeDaisy Companion
+    pokedaisy_companion.h
     hacks/hack_list.h
     hacks/hack_list.cpp
     hacks/hack_manager.h

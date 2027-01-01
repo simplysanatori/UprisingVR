@@ -57,6 +57,8 @@ struct PathInputs {
     /// 3D Diorama active on a 2D console (GB/GBC, GBA, DS): draws multi-plane 3D geometry inside
     /// the existing projection layer pass (0 extra OpenXR layers).
     bool diorama = false;
+    /// Lossless Scaling Frame Generation (LSFG) active: routes top screen through projection pass.
+    bool frame_gen = false;
     int64_t now_ns = 0;
 };
 
@@ -68,6 +70,7 @@ enum class PathWhy : uint8_t {
     Panel,      ///< a Full mode, "Primary Screen as Panel": the quads
     NotFull,    ///< the normal or the wide view: the quads
     Diorama,    ///< 3D Diorama active: multi-plane 3D inside the projection layer (0 extra layers)
+    FrameGen,   ///< Lossless Scaling Frame Generation active inside the projection layer
     Held,       ///< no game on view: the last choice, for a while
     NoGame,     ///< no game on view for kNoGameHoldNs: the quads
 };
@@ -88,6 +91,8 @@ inline const char* PathWhyText(PathWhy w) {
         return "not a Full mode";
     case PathWhy::Diorama:
         return "3D Diorama active";
+    case PathWhy::FrameGen:
+        return "Frame Generation active";
     case PathWhy::Held:
         return "no game on view, kept";
     case PathWhy::NoGame:
@@ -109,6 +114,8 @@ public:
             off_since_ = -1;
             if (in.diorama) {
                 Set(true, PathWhy::Diorama);
+            } else if (in.frame_gen && !in.clarity) {
+                Set(true, PathWhy::FrameGen);
             } else if (!in.full_mode) {
                 Set(false, PathWhy::NotFull);
             } else if (in.clarity) {
@@ -139,6 +146,10 @@ public:
     PathWhy Why() const {
         return why_;
     }
+    /// AzaharVR: the reason the path was chosen for: Held keeps the one before it.
+    PathWhy ChosenFor() const {
+        return chosen_;
+    }
     /// True once after each change of path (for the log).
     bool TakeChanged() {
         const bool c = changed_;
@@ -153,12 +164,38 @@ private:
         }
         projection_ = projection;
         why_ = why;
+        chosen_ = why;
     }
 
     bool projection_ = false;
     PathWhy why_ = PathWhy::Start;
+    PathWhy chosen_ = PathWhy::Start;
     int64_t off_since_ = -1;
     bool changed_ = false;
 };
+
+/// AzaharVR: whether the models' pass draws the top screen on the projection path. `standalone`
+/// (Quest, XR Elite): the screens stay the compositor's quads there, but the 3D Diorama's layers are
+/// drawn only by the pass: without it a Diorama is a flat picture. `frame_gen`: the path was chosen
+/// for Frame Generation, which runs only in the pass; there only with its test switch
+/// (frame_gen_logic.h FrameGenOffered), so by default nothing changes on the standalone headsets.
+constexpr bool PassDrawsScreens(bool projection, bool diorama, bool standalone,
+                                bool frame_gen = false) {
+    return projection && (diorama || frame_gen || !standalone);
+}
+
+/// AzaharVR: Background: Chroma Key with the top screen in the projection layer. The key quad goes
+/// out first, but SteamVR draws every quad over the projection layer whatever the order
+/// (model_plane.h), so there it covered the screen: the pass gets the key colour behind the screen
+/// instead. Other runtimes keep the quad.
+constexpr bool PassCarriesKey(bool chroma_key, bool steamvr) {
+    return chroma_key && steamvr;
+}
+/// The key quad is sent unless the projection layer on view has the key colour in it
+/// (`layer_keyed`): until then (the pass made again, its first image not done) the screens are quads
+/// over the key quad.
+constexpr bool KeyQuadWanted(bool chroma_key, bool layer_keyed) {
+    return chroma_key && !layer_keyed;
+}
 
 } // namespace FrameXr::Vis

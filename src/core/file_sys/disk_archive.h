@@ -47,11 +47,21 @@ protected:
     DiskFile() = default;
 
 private:
+    /// AzaharVR: after a save state's load. The file is the same one in our folders
+    /// (common/state_paths.h), never one outside them.
+    void UseOurFile();
+    /// AzaharVR: a save state had the file open and it isn't here: every read and write is an
+    /// error, for the game to handle.
+    bool gone = false;
+
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
         ar& boost::serialization::base_object<FileBackend>(*this);
         ar & mode.hex;
         ar & file;
+        if (Archive::is_loading::value) { // AzaharVR
+            UseOurFile();
+        }
     }
     friend class boost::serialization::access;
 };

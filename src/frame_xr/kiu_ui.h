@@ -6,7 +6,7 @@
 // memory each VBlank (test switches only, KIU_HOOKS.md "Single screen"). The game draws the
 // battle's 2D through one 2D context, the top screen's in one pass and the bottom screen's in
 // another; the pass decides by the fields below what it draws, so they say which it is:
-// the HUD, a page instead of it (by its drawing the results; never seen set), the pause screen.
+// the HUD, a page instead of it (a battle's results), the pause screen.
 //
 // Where to look (the passes, the context, the sprite flush, the message and the pause screen) was
 // learnt from UprisingHack's notes, a PC port of the game (https://github.com/patricksmill/
@@ -28,7 +28,7 @@ namespace FrameXr::Kiu::Ui {
 using Input::KiuTurn::CodeWord;
 
 /// The code that says what the fields are; any other word and the UI is not read.
-inline constexpr std::array<CodeWord, 30> kCodeEur{{
+inline constexpr std::array<CodeWord, 33> kCodeEur{{
     {0xA33F48, 0xE5904140}, // ldr r4, [r0, #0x140] (the battle UI's 2D context)
     {0x60D53C, 0xE2805A03}, // add r5, r0, #0x3000 (the top pass)
     {0x60D548, 0xE59501B8}, // ldr r0, [r5, #0x1B8] (the pass's flags)
@@ -59,8 +59,11 @@ inline constexpr std::array<CodeWord, 30> kCodeEur{{
     {0x9E2D68, 0xE3100403}, // tst r0, #0x3000000 (their flags: not drawn)
     {0x9E2D70, 0xE5970008}, // ldr r0, [r7, #8] (their four places)
     {0x9E2D74, 0xE210100F}, // ands r1, r0, #0xF
+    {0x725820, 0xE5950270}, // ldr r0, [r5, #0x270] (the dialogs' top pass: their flags)
+    {0x725824, 0xE2001301}, // and r1, r0, #0x4000000 (Midstage Loading)
+    {0x72A2A8, 0xE3110002}, // tst r1, #2 (drawn at all)
 }};
-inline constexpr std::array<CodeWord, 30> kCodeUsaRev1{{
+inline constexpr std::array<CodeWord, 33> kCodeUsaRev1{{
     {0xA33CC4, 0xE5904140},
     {0x60D3F0, 0xE2805A03},
     {0x60D3FC, 0xE59501B8},
@@ -91,6 +94,9 @@ inline constexpr std::array<CodeWord, 30> kCodeUsaRev1{{
     {0x9E2BD0, 0xE3100403},
     {0x9E2BD8, 0xE5970008},
     {0x9E2BDC, 0xE210100F},
+    {0x725688, 0xE5950270},
+    {0x72568C, 0xE2001301},
+    {0x72A110, 0xE3110002},
 }};
 
 /// Data and bss are at the same place in both builds.
@@ -102,8 +108,14 @@ inline constexpr uint32_t kIndexOffset = 0x28;
 inline constexpr uint32_t kWide = 0x104, kHigh = 0x108; ///< of the pass's screen, in pixels
 inline constexpr uint32_t kPage = 0x218C, kPageShown = 1;
 inline constexpr uint32_t kPause = 0x243C, kPauseShown = 0x801;
+/// AzaharVR: its display is removed for the time being (the pause's own row), but for that row.
+inline constexpr uint32_t kPauseAway = 0x40000000;
 inline constexpr uint32_t kMessage = 0x3124;
 inline constexpr uint32_t kFlags = 0x31B8, kFlagShown = 1, kFlagPages = 0x10100;
+/// AzaharVR: Battle Results: set as the page begins (EUR 0x60D90C). Seen.
+inline constexpr uint32_t kFlagResults = 0x100;
+/// Which of the top screen's pieces it draws (+0x31BC): the health bar (out while a boss is shown).
+inline constexpr uint32_t kPartHealth = 1;
 /// The pass draws the bottom screen's other UI instead (its flags).
 inline constexpr uint32_t kFlagOtherBottom = 0x400;
 // The bottom screen's UI in the context: flags, the portraits' object, the illustration's share of
@@ -132,6 +144,7 @@ struct MenuClasses {
 inline constexpr MenuClasses kMenuEur{0xCFC660, 0xCFC3B4}, kMenuUsaRev1{0xCFC5C0, 0xCFC314};
 inline constexpr int kNoMenu = -1;
 inline constexpr int kMenuCount = 59; ///< the game's own count (its last name is MENUID_MAX)
+inline constexpr int kMenuTitle = 0; ///< its film behind it
 inline constexpr int kMenuHub = 3; ///< the goddess's room
 inline constexpr int kMenuCauldron = 5;
 template <class Reader>
@@ -181,11 +194,37 @@ bool Pictures(const Reader& m, uint32_t ctx, bool* illustration_up = nullptr) {
            m.Read32(portraits + kPlaces, places) && (places & kPlacesAny) != 0;
 }
 
+// AzaharFrame kiutip: the dialogs' 2D context (the pause's question, the battery, Midstage Loading):
+// there from the title on, in one object; its flags say what its passes draw.
+inline constexpr uint32_t kDialogs = 0xE703E4, kDialogsContext = 0x154, kDialogsFlags = 0x270;
+inline constexpr uint32_t kDialogsDrawn = 2, kDialogsLoading = 0x4000000;
+/// AzaharVR: a question's window (seen: 0x201404 more than without one, in the pause).
+inline constexpr uint32_t kDialogsAsk = 0x400;
+/// Midstage Loading is drawn: between a chapter's air, land and boss, by the game's own flag.
+template <class Reader>
+bool DialogsDraw(const Reader& m, uint32_t flag) {
+    uint32_t object = 0, wide = 0, high = 0, flags = 0;
+    if (!m.Read32(kDialogs, object) || object < 0x08000000u || object >= 0x40000000u ||
+        (object & 3u) != 0) {
+        return false;
+    }
+    const uint32_t ctx = object + kDialogsContext;
+    return m.Read32(ctx + kWide, wide) && m.Read32(ctx + kHigh, high) &&
+           (wide == 400 || wide == 320) && high == 240 && m.Read32(ctx + kDialogsFlags, flags) &&
+           (flags & kDialogsDrawn) != 0 && (flags & flag) != 0;
+}
+template <class Reader>
+bool MidstageLoading(const Reader& m) {
+    return DialogsDraw(m, kDialogsLoading);
+}
+
 struct State {
     bool known = false;    ///< a battle UI there, its fields make sense
     bool shown = false;    ///< it draws
     bool page = false;     ///< the top screen's 2D is a page, not the HUD
+    bool results = false;  ///< AzaharVR: that page is Battle Results
     bool paused = false;   ///< the pause screen is drawn
+    bool pause_away = false; ///< AzaharVR: with its display removed
     bool talk = false;     ///< a line of the talk is on view
     bool talk_below = false; ///< on the bottom screen
     bool pictures = false;   ///< the bottom screen's portraits or illustration are drawn
@@ -228,7 +267,9 @@ State Read(const Reader& m, const MenuClasses& menus = kMenuEur) {
     m.Read32(ctx + kFlags + 4, s.raw_parts);
     s.shown = (flags & kFlagShown) != 0;
     s.page = s.shown && ((page & kPageShown) != 0 || (flags & kFlagPages) != 0);
+    s.results = s.shown && (flags & kFlagResults) != 0;
     s.paused = s.shown && (pause & kPauseShown) != 0;
+    s.pause_away = s.paused && (pause & kPauseAway) != 0;
     s.talk = s.shown && (shown & 0xFF) != 0 && (shown & 0xFF00) != 0 && line != 0;
     s.talk_below = s.talk && (shown >> 24) == 1;
     s.pictures = s.shown && (flags & kFlagOtherBottom) == 0 && Pictures(m, ctx, &s.illustration);
@@ -276,9 +317,30 @@ public:
         }
         return menu_;
     }
+    int Now() const { // AzaharVR
+        return menu_;
+    }
 
 private:
     int menu_ = kNoMenu, next_ = kNoMenu, run_ = 0;
+};
+
+/// AzaharVR: a box of the dialogs' waits for an answer outside a battle. On for a second longer:
+/// before the title one comes after the other and the title 0.9 s after the last, with nothing to
+/// see in between (seen). A battle's own question is the pause's.
+class AsksOutside {
+public:
+    static constexpr int kStays = 60; ///< VBlanks
+    bool Update(bool asks, bool battle) {
+        left_ = battle ? 0 : asks ? kStays : left_ > 0 ? left_ - 1 : 0;
+        return On();
+    }
+    bool On() const {
+        return left_ != 0;
+    }
+
+private:
+    int left_ = 0;
 };
 
 } // namespace FrameXr::Kiu::Ui

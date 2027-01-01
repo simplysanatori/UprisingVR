@@ -12,6 +12,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 #include <QObject>
 
@@ -27,9 +28,24 @@ struct MenuRequest;
 
 class FrameCheats : public QObject {
 public:
+    /// AzaharVR: cheats a program brings itself (Uprising VR: src/uprising_vr/cheats), first in the
+    /// list, `Set` by their place in it. `List` may also say more about the game's own items
+    /// (a category, a tooltip). GUI thread.
+    struct App {
+        std::vector<FrameXr::Menu::CheatItem> (*list)(u64 title_id,
+                                                      std::vector<FrameXr::Menu::CheatItem>& games);
+        void (*set)(u64 title_id, int index, bool on);
+    };
+    /// Before the first menu; null (Azahar VR): none.
+    static void SetApp(const App* app);
+
     /// `menu_open`: whether the in-game menu is open (the list is read again every second
     /// then, for changes made in Azahar's window).
     FrameCheats(Core::System& system, std::function<bool()> menu_open, QObject* parent);
+    /// AzaharVR sm3dl: saves the running game's own settings file (a built-in fix's switch).
+    void SetSaveGameSettings(std::function<void()> save) {
+        save_game_settings = std::move(save);
+    }
     ~FrameCheats() override;
 
     /// The in-game menu opened on this game: read its cheats and publish them.
@@ -41,6 +57,7 @@ private:
     void Publish();
     void Download();
     void SetCheat(int index, bool on);
+    void RemoveCheat(int index); ///< AzaharVR
     // AzaharFrame ui2: Add Cheat: the name, then the code (the game's keyboard in VR, dialogs in
     // Flat), then the cheat is added, off, and the file saved.
     void AddCheat();
@@ -56,8 +73,15 @@ private:
     std::string game_path;
     FrameXr::Menu::DownloadState download = FrameXr::Menu::DownloadState::Idle;
     std::string status;
+    int lists_done = 0, lists_total = 0; ///< AzaharVR: while Downloading
+    FrameXr::Menu::CheatsFailure failure = FrameXr::Menu::CheatsFailure::Other; ///< while Failed
     FrameXr::Menu::CheatsModel model; ///< as last published
     bool published = false;
     std::function<bool()> menu_open;
     bool adding = false; ///< AzaharFrame ui2: Add Cheat's keyboard is open
+    /// AzaharVR sm3dl: the list's entries after the game's own: which built-in fix each is
+    /// (the list as last published), -1 for the game's cheats.
+    std::vector<int> builtin_at;
+    int app_count = 0; ///< AzaharVR: the program's own, before the game's
+    std::function<void()> save_game_settings;
 };

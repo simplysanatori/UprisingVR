@@ -1060,6 +1060,18 @@ bool StringReplace(std::string& haystack, const std::string& a, const std::strin
 }
 
 std::string SerializePath(const std::string& input, bool is_saving) {
+    // AzaharVR: a state from an app with its SD card or NAND in the user folder, loaded in one with
+    // them elsewhere: the running app's, not the unused folders in its user folder.
+    if (!is_saving) {
+        constexpr std::string_view sdmc = "%CITRA_USER_DIR%" SDMC_DIR DIR_SEP;
+        constexpr std::string_view nand = "%CITRA_USER_DIR%" NAND_DIR DIR_SEP;
+        if (input.starts_with(sdmc)) {
+            return GetUserPath(UserPath::SDMCDir) + input.substr(sdmc.size());
+        }
+        if (input.starts_with(nand)) {
+            return GetUserPath(UserPath::NANDDir) + input.substr(nand.size());
+        }
+    }
     auto result = input;
     StringReplace(result, "%CITRA_ROM_FILE%", g_currentRomPath, is_saving);
     StringReplace(result, "%CITRA_USER_DIR%", GetUserPath(UserPath::UserDir), is_saving);
@@ -1537,12 +1549,7 @@ std::size_t IOFile::WriteImpl(const void* data, std::size_t length, std::size_t 
 
     DEBUG_ASSERT(data != nullptr);
 
-    std::size_t written;
-#if defined(HAVE_LIBRETRO_VFS)
-    written = rfwrite(data, elem_size, length, m_file) / elem_size;
-#else
-    written = std::fwrite(data, elem_size, length, m_file);
-#endif
+    std::size_t written = FWRITE(data, elem_size, length, m_file);
     if (written != length) {
         m_good = FERROR(m_file) != 0;
     }

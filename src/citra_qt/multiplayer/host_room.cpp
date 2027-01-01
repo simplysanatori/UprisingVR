@@ -140,7 +140,9 @@ void HostRoomWindow::Host() {
 
         auto game_name = ui->game_list->currentData(GameListItemPath::FullPathRole).toString();
         auto game_id = ui->game_list->currentData(GameListItemPath::ProgramIdRole).toLongLong();
-        auto port = ui->port->isModified() ? ui->port->text().toInt() : Network::DefaultRoomPort;
+        // What the field shows, not only what was typed into it: it starts with the last room's.
+        auto port =
+            ui->port->text().isEmpty() ? Network::DefaultRoomPort : ui->port->text().toInt();
         auto password = ui->password->text().toStdString();
         const bool is_public = ui->host_type->currentIndex() == 0;
         Network::Room::BanList ban_list{};
@@ -210,9 +212,7 @@ void HostRoomWindow::Host() {
         UISettings::values.max_player = ui->max_player->value();
 
         UISettings::values.host_type = ui->host_type->currentIndex();
-        UISettings::values.room_port = (ui->port->isModified() && !ui->port->text().isEmpty())
-                                           ? ui->port->text()
-                                           : QString::number(Network::DefaultRoomPort);
+        UISettings::values.room_port = QString::number(port);
         UISettings::values.room_description = ui->room_description->toPlainText();
         ui->host->setEnabled(true);
         close();

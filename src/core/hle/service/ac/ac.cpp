@@ -5,6 +5,7 @@
 #include <vector>
 #include "common/archives.h"
 #include "common/common_types.h"
+#include "common/frame_way.h" // AzaharVR
 #include "common/logging/log.h"
 #include "common/settings.h"
 #include "core/core.h"
@@ -48,7 +49,7 @@ void Module::Interface::ConnectAsync(Kernel::HLERequestContext& ctx) {
     if (ac->connect_event) {
         ac->connect_event->SetName("AC:connect_event");
         ac->connect_event->Signal();
-        ac->ac_connected = true;
+        ac->ac_connected = !Common::FrameWay::RefuseInternet(); // AzaharVR
     }
 
     IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
@@ -62,7 +63,11 @@ void Module::Interface::GetConnectResult(Kernel::HLERequestContext& ctx) {
     rp.Skip(2, false); // ProcessId descriptor
 
     IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
-    rb.Push(ResultSuccess);
+    // AzaharVR: as below, not connected
+    rb.Push(!ac->ac_connected && Common::FrameWay::HasWays()
+                ? Result(static_cast<ErrorDescription>(302), ErrorModule::AC,
+                         ErrorSummary::InvalidState, ErrorLevel::Usage)
+                : ResultSuccess);
 
     LOG_WARNING(Service_AC, "(STUBBED) called");
 }

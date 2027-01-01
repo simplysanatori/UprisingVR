@@ -257,6 +257,15 @@ TEST_CASE("Compat: Install Mods lists other versions after, by downloads", "[mod
     CHECK(list[3].id == "usa-only");
     CHECK(list[3].compat.kind == Mismatch::Region);
     CHECK(list[3].compat.RegionChip() == "USA Only");
+    // An app of one game lists what fits, and what is here already.
+    auto own = list;
+    KeepFitting(own);
+    REQUIRE(own.size() == 3);
+    CHECK(own.back().id == "both-unknown");
+    own = list;
+    own[3].in_library = true;
+    KeepFitting(own);
+    CHECK(own.size() == 4);
     for (int i = 0; i < 3; i++) {
         CHECK(list[i].compat.Fits());
     }

@@ -92,6 +92,13 @@ public:
     void SwitchCache(u64 title_id, const std::atomic_bool& stop_loading = std::atomic_bool{false},
                      const VideoCore::DiskResourceLoadCallback& callback = {});
 
+    /// AzaharVR: instead of LoadCache, before a game runs (ShaderDiskCache::Prepare). A crash in it
+    /// doesn't mark the title's caches: what crashed isn't in them.
+    bool Prepare(u64 title_id, const ShaderList& list, const PrepareHow& how,
+                 PrepareProgress& progress);
+    /// AzaharVR: where a title's driver cache is
+    std::string GetDriverCacheFile(u64 title) const;
+
     /// Returns true when the emulator crashed the last time it loaded the caches of the title
     bool LoadCacheCrashed(u64 title_id) const;
 
@@ -115,7 +122,8 @@ public:
     void UseTrivialGeometryShader();
 
     /// Binds a fragment shader generated from PICA state
-    void UseFragmentShader(const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user);
+    void UseFragmentShader(const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user,
+                           const Pica::Shader::FragmentSavings& savings);
 
     /// Queries which channels need min/max blend emulation in the fragment shader
     void QueryBlendEmulation(const Pica::RegsInternal& regs, bool& rgb_emulation,
@@ -165,6 +173,11 @@ private:
     /// Loads the driver pipeline cache
     void LoadDriverPipelineDiskCache(const std::atomic_bool& stop_loading = std::atomic_bool{false},
                                      const VideoCore::DiskResourceLoadCallback& callback = {});
+
+    /// AzaharVR: where a title's pieces are (vk_cache_pieces.h), in a folder for each key
+    std::string GetPiecesDir(u64 title) const;
+    /// AzaharVR: what Prepare has built so far and isn't in the .bin, into driver_pipeline_cache
+    void LoadPieces(u64 title);
 
     /// Loads the shader disk cache
     void LoadDiskCache(const std::atomic_bool& stop_loading = std::atomic_bool{false},
@@ -223,6 +236,7 @@ private:
     std::size_t driver_cache_saved_size{0};
     std::chrono::steady_clock::time_point last_early_save{};
     static constexpr std::chrono::seconds kEarlySaveGap{30};
+    BuildTimes stored_builds; ///< AzaharVR: see g_built_at_start
     std::size_t num_worker_threads;
     Common::ThreadWorker pipeline_workers;
     Common::ThreadWorker shader_workers;

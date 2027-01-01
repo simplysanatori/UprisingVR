@@ -142,7 +142,7 @@ void ConfigureHotkeys::Configure(QModelIndex index) {
                "Continuing will remove the previous binding. Proceed?")
                 .arg(current_binding.name),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
-        if (response == QMessageBox::No) {
+        if (response != QMessageBox::Yes) {
             return;
         } else {
             if (current_binding.binding_type == ConfigureInput::InputBindingType::Hotkey) {

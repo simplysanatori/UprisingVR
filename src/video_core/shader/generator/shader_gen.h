@@ -33,6 +33,9 @@ enum Attributes {
     ATTRIBUTE_TEXCOORD0_W,
     ATTRIBUTE_NORMQUAT,
     ATTRIBUTE_VIEW,
+    // AzaharVR: with Profile::light_matrix the matrix' first column takes ATTRIBUTE_NORMQUAT's place
+    ATTRIBUTE_LIGHT_Y,
+    ATTRIBUTE_LIGHT_Z,
 };
 
 enum class AttribLoadFlags : u32 {
@@ -150,6 +153,13 @@ struct PicaVSConfig : Common::HashableStruct<PicaVSConfigState> {
     explicit PicaVSConfig(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup);
 };
 
+/// AzaharVR: the specialization constant of a vertex shader with outputs_by_use: what the fragment
+/// shader reads, a bit for each output (Attributes), of the colour only red, green and blue, and
+/// kAlphaRead. The rest isn't written then, and the driver leaves out what it was made from. All of
+/// it unless a pipeline says otherwise.
+constexpr u32 kOutputsReadId = 0;
+constexpr u32 kAlphaRead = 1u << (ATTRIBUTE_LIGHT_Z + 1);
+
 /**
  * This struct contains complementary user/driver information to generate a vertex shader.
  */
@@ -158,6 +168,8 @@ struct ExtraVSConfig {
     u8 use_geometry_shader;
     u8 sanitize_mul;
     u8 separable_shader;
+    u8 light_matrix; ///< AzaharVR: Profile::light_matrix
+    u8 outputs_by_use; ///< AzaharVR: see kOutputsReadId
 
     // Load operations to apply to the input vertex data
     std::array<AttribLoadFlags, 16> load_flags;

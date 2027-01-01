@@ -51,6 +51,12 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     frame_crash_send.cpp # AzaharFrame crashreport
     frame_covers.cpp # AzaharVR: the Games tab's covers
     frame_covers.h
+    frame_cover_logins.cpp
+    frame_cover_logins.h
+    frame_cover_sources.cpp
+    frame_cover_sources.h
+    frame_online_http.cpp
+    frame_online_http.h
     frame_crash_send.h # AzaharFrame crashreport
     frame_angels_report.cpp # AzaharFrame kiumenus
     frame_angels_report.h
@@ -60,6 +66,8 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     mods/catalog_default.cpp # AzaharFrame moddata
     mods/library.cpp # AzaharFrame moddata
     mods/library.h # AzaharFrame moddata
+    mods/layerpatches.cpp # AzaharVR layerpatches
+    mods/layerpatches.h # AzaharVR layerpatches
     mods/mega.cpp # AzaharFrame mega
     mods/mega.h # AzaharFrame mega
     mods/multipart.cpp # AzaharFrame catalog3
@@ -93,6 +101,8 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     ctgp7/cia_build.h # AzaharFrame ctgp7
     ctgp7/ctgp7.cpp # AzaharFrame ctgp7
     ctgp7/ctgp7.h # AzaharFrame ctgp7
+    homebrew/dqxi.cpp # AzaharVR dqxi
+    homebrew/dqxi.h # AzaharVR dqxi
     homebrew/emerald3ds.cpp # AzaharFrame emerald
     homebrew/emerald3ds.h # AzaharFrame emerald
     homebrew/handheld_catalogue.cpp # AzaharVR homebrew
@@ -109,6 +119,8 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     frame_weapon_models.h # AzaharFrame kiuguns
     steam_cef.cpp # AzaharFrame cpphelpers
     steam_cef.h # AzaharFrame cpphelpers
+    steam_pad_model.cpp # AzaharVR padmodel
+    steam_pad_model.h # AzaharVR padmodel
     homebrew/emerald3ds_build.cpp # AzaharFrame cpphelpers
     homebrew/emerald3ds_build.h # AzaharFrame cpphelpers
     homebrew/emerald3ds_detect.cpp # AzaharFrame emhb
@@ -129,6 +141,7 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     core.h
     core_timing.cpp
     core_timing.h
+    heuristics/clock_governor_policy.h # AzaharVR timing
     file_sys/archive_artic.cpp
     file_sys/archive_artic.h
     file_sys/archive_backend.cpp
@@ -171,6 +184,8 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     file_sys/layered_fs.cpp
     file_sys/layered_fs.h
     file_sys/kiu_60fps.h # AzaharFrame kiu60
+    file_sys/code_manifest.cpp # AzaharVR timing
+    file_sys/code_manifest.h # AzaharVR timing
     file_sys/mod_skip.h # AzaharFrame kiu132
     file_sys/ncch_container.cpp
     file_sys/ncch_container.h
@@ -336,6 +351,8 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     hle/service/apt/ns_s.h
     hle/service/apt/bcfnt/bcfnt.cpp
     hle/service/apt/bcfnt/bcfnt.h
+    hle/service/apt/bcfnt/stand_in.cpp # AzaharVR
+    hle/service/apt/bcfnt/stand_in.h
     hle/service/apt/errors.h
     hle/service/boss/boss.cpp
     hle/service/boss/boss.h
@@ -590,6 +607,8 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     save_backup.h # AzaharFrame savestate
     savestate.cpp
     savestate.h
+    state_mods.cpp # AzaharVR
+    state_mods.h # AzaharVR
     system_titles.cpp
     system_titles.h
     tracer/citrace.h
@@ -635,6 +654,7 @@ create_target_directory_groups(citra_core)
 
 target_link_libraries(citra_core PUBLIC citra_common PRIVATE audio_core network video_core input_common)
 target_link_libraries(citra_core PRIVATE Boost::boost Boost::serialization Boost::iostreams httplib json-headers)
+target_link_libraries(citra_core PUBLIC OnlineLibrary) # AzaharVR: covers from RomM and SteamGridDB
 # AzaharFrame crashreport: the DSN and release name for Send Report (frame_crash_send.cpp only)
 set(FRAME_CRASH_DSN "${AZAHARFRAME_SENTRY_DSN}")
 if (FRAME_CRASH_DSN STREQUAL "" AND DEFINED ENV{AZAHARFRAME_SENTRY_DSN})

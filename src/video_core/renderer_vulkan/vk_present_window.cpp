@@ -10,9 +10,11 @@
 #include "core/frontend/emu_window.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "video_core/renderer_vulkan/vk_present_overlay.h" // AzaharVR overlay
 #include "video_core/renderer_vulkan/vk_present_window.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
+#include "video_core/window_overlay.h" // AzaharVR overlay
 #include "vk_platform.h"
 #include "common/frame_crash.h" // AzaharFrame crashreport
 
@@ -101,18 +103,19 @@ bool CanBlitToSwapchain(const vk::PhysicalDevice& physical_device, vk::Format fo
 } // Anonymous namespace
 
 PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& instance_,
-                             Scheduler& scheduler_, bool low_refresh_rate_)
+                             Scheduler& scheduler_, bool low_refresh_rate_,
+                             VideoCore::WindowOverlay* overlay_)
     : emu_window{emu_window_}, instance{instance_}, scheduler{scheduler_},
       low_refresh_rate{low_refresh_rate_},
       surface{CreateSurface(instance.GetInstance(), emu_window)}, next_surface{surface},
-      swapchain{instance, emu_window.GetFramebufferLayout().width,
-                emu_window.GetFramebufferLayout().height, surface, low_refresh_rate_},
+      swapchain{instance, emu_window.GetFramebufferLayout().FrameWidth(),
+                emu_window.GetFramebufferLayout().FrameHeight(), surface, low_refresh_rate_},
       graphics_queue{instance.GetGraphicsQueue()}, present_renderpass{CreateRenderpass()},
       vsync_enabled{Settings::values.use_vsync.GetValue()},
       blit_supported{
           CanBlitToSwapchain(instance.GetPhysicalDevice(), swapchain.GetSurfaceFormat().format)},
       use_present_thread{Settings::values.async_presentation.GetValue()},
-      last_render_surface{emu_window.GetWindowInfo().render_surface} {
+      last_render_surface{emu_window.GetWindowInfo().render_surface}, overlay{overlay_} {
 
     const u32 num_images = std::max<u32>(swapchain.GetImageCount(), 1u);
     const vk::Device device = instance.GetDevice();
@@ -137,7 +140,7 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
         frame.cmdbuf = command_buffers[i];
         frame.render_ready = device.createSemaphore({});
         frame.present_done = device.createFence({.flags = vk::FenceCreateFlagBits::eSignaled});
-        free_queue.push(&frame);
+        free_queue.push_back(&frame);
     }
 
     if (instance.HasDebuggingToolAttached()) {
@@ -150,7 +153,18 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
         }
     }
 
+    if (overlay && surface) { // AzaharVR overlay
+        overlay_draw =
+            std::make_unique<PresentOverlay>(instance, swapchain.GetSurfaceFormat().format);
+    }
     if (use_present_thread) {
+        if (overlay_draw) {
+            overlay->SetWaker([this] {
+                std::scoped_lock lock{queue_mutex};
+                overlay_changed = true;
+                frame_cv.notify_all();
+            });
+        }
         present_thread = std::jthread([this](std::stop_token token) { PresentThread(token); });
     }
 }
@@ -158,6 +172,18 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
 PresentWindow::~PresentWindow() {
     scheduler.Finish();
     const vk::Device device = instance.GetDevice();
+    if (overlay_draw) { // AzaharVR overlay: its thread draws by itself, so it ends first
+        overlay->SetWaker({});
+        if (present_thread.joinable()) {
+            present_thread.request_stop();
+            present_thread.join();
+        }
+        {
+            std::scoped_lock submit_lock{scheduler.submit_mutex};
+            graphics_queue.waitIdle();
+        }
+        overlay_draw.reset();
+    }
     // If the window is destroyed before the next_surface is
     // consumed, make sure to destroy it here to prevent a
     // resource leak.
@@ -256,7 +282,7 @@ Frame* PresentWindow::GetRenderFrame() {
 
     // Take the frame from the queue
     Frame* frame = free_queue.front();
-    free_queue.pop();
+    free_queue.pop_front();
 
     vk::Device device = instance.GetDevice();
     vk::Result result{};
@@ -289,7 +315,7 @@ void PresentWindow::Present(Frame* frame) {
     if (!use_present_thread) {
         scheduler.WaitWorker();
         CopyToSwapchain(frame);
-        free_queue.push(frame);
+        free_queue.push_back(frame);
         return;
     }
 
@@ -323,28 +349,63 @@ void PresentWindow::PresentThread(std::stop_token token) {
         std::unique_lock lock{queue_mutex};
 
         // Wait for presentation frames
-        Common::CondvarWait(frame_cv, lock, token, [this] { return !present_queue.empty(); });
+        Common::CondvarWait(frame_cv, lock, token,
+                            [this] { return !present_queue.empty() || overlay_changed; });
         if (token.stop_requested()) {
             return;
         }
+        // AzaharVR overlay: the game's next frame brings it, unless the game makes none (paused)
+        if (present_queue.empty()) {
+            frame_cv.wait_until(lock, last_frame_time + std::chrono::milliseconds{50},
+                                [&] { return !present_queue.empty() || token.stop_requested(); });
+        }
+        overlay_changed = false;
 
         // Take the frame and notify anyone waiting
-        Frame* frame = present_queue.front();
-        present_queue.pop();
-        frame_cv.notify_one();
+        const bool again = present_queue.empty(); // AzaharVR overlay
+        Frame* frame = nullptr;
+        if (!again) {
+            frame = present_queue.front();
+            present_queue.pop();
+            frame_cv.notify_one();
+            last_frame_time = std::chrono::steady_clock::now();
+        }
 
         // By exchanging the lock ownership we take the swapchain lock
         // before the queue lock goes out of scope. This way the swapchain
         // lock in WaitPresent is guaranteed to occur after here.
         std::exchange(lock, std::unique_lock{swapchain_mutex});
 
-        CopyToSwapchain(frame);
+        if (again) { // AzaharVR overlay
+            frame = TakeShownFrame();
+            if (!frame) {
+                continue;
+            }
+        }
+        CopyToSwapchain(frame, again);
+        shown_frame = frame;
 
         // Free the frame for reuse
         std::scoped_lock fl{free_mutex};
-        free_queue.push(frame);
+        free_queue.push_back(frame);
         free_cv.notify_one();
     }
+}
+
+Frame* PresentWindow::TakeShownFrame() {
+    {
+        std::scoped_lock lock{free_mutex};
+        if (free_queue.empty() || !shown_frame || free_queue.back() != shown_frame) {
+            return nullptr; // the game is drawing into it: its next frame is on its way
+        }
+        free_queue.pop_back();
+    }
+    const vk::Device device = instance.GetDevice();
+    while (device.waitForFences(shown_frame->present_done, false,
+                                std::numeric_limits<u64>::max()) != vk::Result::eSuccess) {
+    }
+    device.resetFences(shown_frame->present_done);
+    return shown_frame;
 }
 
 void PresentWindow::NotifySurfaceChanged() {
@@ -373,7 +434,11 @@ void PresentWindow::NotifySurfaceChanged() {
 #endif
 }
 
-void PresentWindow::CopyToSwapchain(Frame* frame) {
+void PresentWindow::CopyToSwapchain(Frame* frame, bool again) {
+    // AzaharVR overlay: the frame drawn again follows the window, which may have another size now
+    const auto over = overlay_draw && overlay->Active() ? overlay->Get() : nullptr;
+    const u32 want_width = again && over ? over->width : frame->width;
+    const u32 want_height = again && over ? over->height : frame->height;
     if (!surface) {
         // Headless VR window (e.g., Quest Qt offscreen): consume render_ready and signal
         // present_done without touching a desktop swapchain.
@@ -398,13 +463,16 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
 #endif
         std::scoped_lock submit_lock{scheduler.submit_mutex};
         graphics_queue.waitIdle();
-        swapchain.Create(frame->width, frame->height, surface, low_refresh_rate);
+        if (overlay_draw) { // AzaharVR overlay
+            overlay_draw->ForgetSwapchain();
+        }
+        swapchain.Create(want_width, want_height, surface, low_refresh_rate);
     };
 
 #ifndef ANDROID
     const bool use_vsync = Settings::values.use_vsync.GetValue();
     const bool size_changed =
-        swapchain.GetWidth() != frame->width || swapchain.GetHeight() != frame->height;
+        swapchain.GetWidth() != want_width || swapchain.GetHeight() != want_height;
     const bool vsync_changed = vsync_enabled != use_vsync;
     if (vsync_changed || size_changed) [[unlikely]] {
         vsync_enabled = use_vsync;
@@ -492,9 +560,13 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
                          MakeImageCopy(frame->width, frame->height, extent.width, extent.height));
     }
 
-    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-                           vk::PipelineStageFlagBits::eAllCommands,
-                           vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
+    if (over) { // AzaharVR overlay
+        overlay_draw->Record(cmdbuf, *over, swapchain_image, extent);
+    } else {
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                               vk::PipelineStageFlagBits::eAllCommands,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
+    }
 
     cmdbuf.end();
 
@@ -508,7 +580,8 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
     const std::array wait_semaphores = {image_acquired, frame->render_ready};
 
     vk::SubmitInfo submit_info = {
-        .waitSemaphoreCount = static_cast<u32>(wait_semaphores.size()),
+        // AzaharVR overlay: nobody signals render_ready for a frame drawn again
+        .waitSemaphoreCount = again ? 1u : static_cast<u32>(wait_semaphores.size()),
         .pWaitSemaphores = wait_semaphores.data(),
         .pWaitDstStageMask = wait_stage_masks.data(),
         .commandBufferCount = 1u,
@@ -517,11 +590,18 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
         .pSignalSemaphores = &present_ready,
     };
 
+    if (overlay_draw && !over) { // AzaharVR overlay
+        overlay_draw->Rest(graphics_queue, scheduler.submit_mutex);
+    }
+
     std::scoped_lock submit_lock{scheduler.submit_mutex, recreate_surface_mutex};
     const auto locked = std::chrono::steady_clock::now(); // AzaharFrame
 
     try {
         graphics_queue.submit(submit_info, frame->present_done);
+        if (over) { // AzaharVR overlay
+            overlay_draw->Submitted(graphics_queue);
+        }
     } catch (vk::DeviceLostError& err) {
         // AzaharFrame crashreport: the next start says the graphics driver stopped responding
         Common::FrameCrash::NoteCause(Common::FrameCrash::Cause::DeviceLost, err.what());

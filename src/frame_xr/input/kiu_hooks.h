@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -90,11 +91,21 @@ inline constexpr uint32_t kSiteReticleBox = 0x6D1680;   ///< the aim box: ground
 inline constexpr uint32_t kReticleBoxWhole = 0x6D1704;  ///< its own whole-screen box (the air's)
 inline constexpr uint32_t kSiteShadow = 0x57B054;       ///< an actor's round shadow: its entry
 inline constexpr uint32_t kSiteNodeFov = 0x45E04C;      ///< a camera node's angle setter: its entry
+inline constexpr uint32_t kSiteClearScript = 0x48C610;  ///< a script runner's works cleared: its entry
+inline constexpr uint32_t kSiteFlick = 0x61003C;    ///< after the Circle Pad's flick is decided
+inline constexpr uint32_t kSiteDodge = 0x4E377C;    ///< a flight reads its dodge request
+inline constexpr uint32_t kSiteDodgeWay = 0x4E37E4; ///< the way of that dodge, about to be a unit
+inline constexpr uint32_t kSiteShotFlash = 0x539004; ///< a shot's muzzle flash: has it one?
 inline constexpr uint32_t kEyeStub = kImageBase + Stubs::kEyeStub;
 inline constexpr uint32_t kKeepStub = kImageBase + Stubs::kKeepStub;
 inline constexpr uint32_t kShotStub = kImageBase + Stubs::kShotStub;
 inline constexpr uint32_t kShadowStub = kImageBase + Stubs::kShadowStub;
 inline constexpr uint32_t kFovStub = kImageBase + Stubs::kFovStub;
+inline constexpr uint32_t kFadeStub = kImageBase + Stubs::kFadeStub;
+inline constexpr uint32_t kDashStub = kImageBase + Stubs::kDashStub;
+inline constexpr uint32_t kDodgeStub = kImageBase + Stubs::kDodgeStub;
+inline constexpr uint32_t kDodgeWayStub = kImageBase + Stubs::kDodgeWayStub;
+inline constexpr uint32_t kFlashStub = kImageBase + Stubs::kFlashStub;
 
 inline constexpr uint32_t kSceneEye = 0xE14B90;    ///< the scene camera's eye, 3 floats
 inline constexpr uint32_t kSceneLookAt = 0xE14B9C; ///< and its look-at point
@@ -138,6 +149,13 @@ static_assert(Stubs::kShadowContinue == kSiteShadow + 4);
 static_assert(Stubs::kImage[Stubs::kLitFovContinue / 4] == kSiteNodeFov + 4); // AzaharFrame kiuwide
 static_assert(Stubs::kImage[Stubs::kFovPass / 4] == 0xEDD00A0F,
               "the fov stub's pass path runs the instruction it replaces");
+static_assert(Stubs::kImage[Stubs::kLitFadeContinue / 4] == kSiteClearScript + 4);
+static_assert(Stubs::kImage[Stubs::kLitDashContinue / 4] == kSiteFlick + 4);
+static_assert(Stubs::kImage[Stubs::kLitDodgeContinue / 4] == kSiteDodge + 4);
+static_assert(Stubs::kImage[Stubs::kLitWayContinue / 4] == kSiteDodgeWay + 4);
+static_assert(Stubs::kImage[Stubs::kLitFlashContinue / 4] == kSiteShotFlash + 4);
+static_assert(Stubs::kImage[Stubs::kFadeStub / 4] == 0xE92D4070,
+              "the fade stub starts with the instruction it replaces");
 // The encoders give the game's own words back.
 static_assert(Bl(kSiteShotSpawn, 0x485638) == 0xEBFE0493);
 static_assert(Bl(kSiteBulletView, 0x4EC640) == 0xEB0331C7);
@@ -185,15 +203,27 @@ enum class Group : uint8_t {
     /// AzaharFrame kiu1s: AZAHARFRAME_KIU_TALK_TOP: the talk's words are drawn on the top screen
     /// too when the game puts them on the bottom one (its own drawing for Subtitles: Upper).
     TalkTop,
+    /// 60 FPS only, like the groups after it: a script torn down a moment before its fade in
+    /// starts it (a stub); at 60 its last update came too soon and the screen stayed black.
+    ScriptFade,
+    /// An item's four seconds (0x7C5FBC) lose a 60th of a second an update, not a 30th.
+    ItemTime,
+    /// A dash or a dodge on a button (kiu_dodge.h): three stubs, passing everything through until
+    /// the mailbox asks. At any rate, not only 60.
+    Dodge,
+    /// The player's shots make no muzzle flash while the mailbox says so (a stub): in the air the
+    /// first-person eye is at his weapon, which isn't drawn.
+    ShotFlash,
 };
-inline constexpr std::size_t kGroupCount = 13;
+inline constexpr std::size_t kGroupCount = 17;
 
 constexpr uint32_t Bit(Group g) {
     return 1u << static_cast<uint32_t>(g);
 }
 constexpr bool UsesStubs(Group g) {
     return g == Group::Eye || g == Group::Shot || g == Group::EnemyKeepTimed ||
-           g == Group::PlayerShadow || g == Group::WideCamera;
+           g == Group::PlayerShadow || g == Group::WideCamera || g == Group::ScriptFade ||
+           g == Group::Dodge || g == Group::ShotFlash;
 }
 inline const char* GroupName(Group g) {
     switch (g) {
@@ -223,6 +253,14 @@ inline const char* GroupName(Group g) {
         return "wide camera";
     case Group::TalkTop:
         return "talk on top";
+    case Group::ScriptFade:
+        return "script fade";
+    case Group::ItemTime:
+        return "item time";
+    case Group::Dodge:
+        return "dodge";
+    case Group::ShotFlash:
+        return "shot flash";
     }
     return "?";
 }
@@ -234,7 +272,7 @@ struct Patch {
     uint32_t original; ///< the game's word: anything else there and the group stays out
     uint32_t patched;
 };
-inline constexpr std::array<Patch, 15> kPatches{{
+inline constexpr std::array<Patch, 21> kPatches{{
     // and r0, r1, #0xFF (the top of the sphere-against-six-planes loop) -> b 0x77DC4C, the
     // function's own "wholly inside" exit (the same stack: sub sp, #0xC before, add after).
     {Group::NoCull, kSiteSceneCull, 0xE20100FF, B(kSiteSceneCull, kSceneCullInside)},
@@ -285,6 +323,20 @@ inline constexpr std::array<Patch, 15> kPatches{{
     // screen's, skip it) -> mov r0, r0: drawn with the game's own place for the top screen (what
     // Subtitles: Upper does). Only r0 to r3 are set after it, before they are read.
     {Group::TalkTop, 0x60D804, 0x1A00000A, kNop},
+    // push {r4, r5, r6, lr} (the first instruction of clearing a script runner's works; r0 =
+    // their map) -> b fade_stub, which looks at the script, runs the push and goes on.
+    {Group::ScriptFade, kSiteClearScript, 0xE92D4070, B(kSiteClearScript, kFadeStub)},
+    // 1/30 -> 1/60 (0x7C5FBC's literal, which nothing else reads): what an update takes off.
+    {Group::ItemTime, 0x7C5FD0, 0x3D088889, 0x3C888889},
+    // orr r5, r5, r0 -> b dash_stub: the held bits, right after the flick's decision.
+    {Group::Dodge, kSiteFlick, 0xE1855000, B(kSiteFlick, kDashStub)},
+    // ldrb r0, [r5, #0x28] -> b dodge_stub: the flight's request.
+    {Group::Dodge, kSiteDodge, 0xE5D50028, B(kSiteDodge, kDodgeStub)},
+    // vldr s3, [r4, #0x50] -> b dodge_way_stub: the last of the wanted velocity.
+    {Group::Dodge, kSiteDodgeWay, 0xEDD41A14, B(kSiteDodgeWay, kDodgeWayStub)},
+    // cmp r7, #0 (the flash's effect, after the bullet and the sound; 0 or less: none) ->
+    // b flash_stub, which makes the player's 0, then runs the cmp.
+    {Group::ShotFlash, kSiteShotFlash, 0xE3570000, B(kSiteShotFlash, kFlashStub)},
 }};
 
 /// Words a group relies on without changing them (where it jumps to, what the stub assumes of the
@@ -294,7 +346,7 @@ struct Context {
     uint32_t addr;
     uint32_t word;
 };
-inline constexpr std::array<Context, 91> kContext{{
+inline constexpr std::array<Context, 132> kContext{{
     {Group::NoCull, 0x77DB24, 0xE24DD00C},   // sub sp, sp, #0xC (the frame the exit undoes)
     {Group::NoCull, 0x77DC4C, 0xE1C401D8},   // ldrd r0, r1, [r4, #0x18]
     {Group::NoCull, 0x77DC50, 0xE28DD00C},   // add sp, sp, #0xC
@@ -407,6 +459,53 @@ inline constexpr std::array<Context, 91> kContext{{
     {Group::TalkTop, 0x9E9D2C, 0xE92D41F0}, // push {r4-r8, lr}
     {Group::TalkTop, 0x9E9D54, 0xE3A00014}, // mov r0, #20 (the line's texture)
     {Group::TalkTop, 0x9E9D8C, 0xEE318A81}, // vadd.f32 s16, s3, s2 (its place)
+    // The clearing after its push (r1-r3 written before they are read), its two callers, and the
+    // game's own start of a fade, which the stub does over: the colour, the change, the target.
+    {Group::ScriptFade, 0x48C614, 0xE1A05000}, // mov r5, r0
+    {Group::ScriptFade, 0x48C618, 0xE590400C}, // ldr r4, [r0, #0xC]
+    {Group::ScriptFade, 0x48CCE8, 0xEBFFFE48}, // bl 0x48C610
+    {Group::ScriptFade, 0x475E04, 0xEB005A01}, // bl 0x48C610
+    {Group::ScriptFade, 0x464288, 0xE0800181}, // add r0, r0, r1, lsl #3 (0x48 bytes a slot)
+    {Group::ScriptFade, 0x464290, 0xE580301C}, // str r3, [r0, #0x1C]
+    {Group::ScriptFade, 0x464294, 0xED800A13}, // vstr s0, [r0, #0x4C]
+    {Group::ScriptFade, 0x4642A0, 0xED800A0F}, // vstr s0, [r0, #0x3C]
+    {Group::ScriptFade, 0x4642A8, 0x00000000}, // 0.0 (a fade in's target)
+    // The whole function, and its one caller (once an update of the item).
+    {Group::ItemTime, 0x7C5FBC, 0xED900A1D}, // vldr s0, [r0, #0x74]
+    {Group::ItemTime, 0x7C5FC0, 0xEDDF0A02}, // vldr s1, [pc, #8] (the literal)
+    {Group::ItemTime, 0x7C5FC4, 0xEE300A60}, // vsub.f32 s0, s0, s1
+    {Group::ItemTime, 0x7C5FC8, 0xED800A1D}, // vstr s0, [r0, #0x74]
+    {Group::ItemTime, 0x6E185C, 0xEB0391D6}, // bl 0x7C5FBC
+    // The pad and its lean at the flick, the read's surroundings, the way made a unit, and the
+    // game's own request (which side is which, the block it looks at).
+    {Group::Dodge, 0x60FEF0, 0xE1A04000}, // mov r4, r0
+    {Group::Dodge, 0x610030, 0xE2841064}, // add r1, r4, #100
+    {Group::Dodge, 0x610034, 0xE1A00004}, // mov r0, r4
+    {Group::Dodge, 0x610038, 0xEBFFFE96}, // bl 0x60fa98
+    {Group::Dodge, 0x610040, 0xE320F000}, // nop
+    {Group::Dodge, 0x610050, 0xE3150802}, // tst r5, #131072
+    {Group::Dodge, 0x4E3780, 0xE3500000}, // cmp r0, #0
+    {Group::Dodge, 0x4E3788, 0xE5946030}, // ldr r6, [r4, #0x30]
+    {Group::Dodge, 0x4E37A0, 0xE5D51028}, // ldrb r1, [r5, #0x28]
+    {Group::Dodge, 0x4E37DC, 0xED941A12}, // vldr s2, [r4, #72]
+    {Group::Dodge, 0x4E37E0, 0xEDD40A13}, // vldr s1, [r4, #76]
+    {Group::Dodge, 0x4E37E8, 0xEE210A01}, // vmul.f32 s0, s2, s2
+    {Group::Dodge, 0x4E37EC, 0xE5941034}, // ldr r1, [r4, #0x34]
+    {Group::Dodge, 0x4E37F0, 0xE284003C}, // add r0, r4, #60
+    {Group::Dodge, 0x4E3C9C, 0xED950A20}, // vldr s0, [r5, #128]
+    {Group::Dodge, 0x4E3CE8, 0xC3A02002}, // movgt r2, #2
+    {Group::Dodge, 0x4E3CEC, 0xD3A02001}, // movle r2, #1
+    {Group::Dodge, 0x4E3CF0, 0xE5C42018}, // strb r2, [r4, #0x18]
+    // The rest of the flash's function that the stub relies on, and its two callers.
+    {Group::ShotFlash, 0x538F00, 0xE5946030}, // ldr r6, [r4, #0x30] (the shooter's actor)
+    {Group::ShotFlash, 0x538FE4, 0x0A000005}, // beq 0x539000
+    {Group::ShotFlash, 0x539000, 0xE5957048}, // ldr r7, [r5, #0x48] (the flash's id)
+    {Group::ShotFlash, 0x539008, 0xDA00003E}, // ble 0x539108 (none)
+    {Group::ShotFlash, 0x53900C, 0xE1A00006}, // mov r0, r6
+    {Group::ShotFlash, 0x539104, 0xEB00B0A9}, // bl 0x5653b0 (the effect, put at the weapon)
+    {Group::ShotFlash, 0x539108, 0xE28DD0DC}, // add sp, sp, #220
+    {Group::ShotFlash, 0x503C50, 0xEB00D4A2}, // bl 0x538ee0 (a pooled shot)
+    {Group::ShotFlash, 0x504434, 0xEB00D2A9}, // bl 0x538ee0 (any other shot)
 }};
 
 // ---- USA Rev 1 (AzaharFrame kiuusa; KIU_HOOKS.md, "The builds") ----
@@ -422,6 +521,8 @@ inline constexpr std::array<Context, 91> kContext{{
 /// (the stubs reach everything outside the image through these, so nothing else changes).
 struct StubTargets {
     uint32_t sink_continue, spawn, path_restart, path_vanish, shadow_continue, fov_continue;
+    uint32_t fade_continue, wait_vtable, fade_vtable;
+    uint32_t dash_continue, dodge_continue, way_continue, flash_continue;
 };
 constexpr std::array<uint32_t, Stubs::kImage.size()> ImageFor(const StubTargets& t) {
     std::array<uint32_t, Stubs::kImage.size()> image = Stubs::kImage;
@@ -431,20 +532,34 @@ constexpr std::array<uint32_t, Stubs::kImage.size()> ImageFor(const StubTargets&
     image[Stubs::kLitPathVanish / 4] = t.path_vanish;
     image[Stubs::kLitShadowContinue / 4] = t.shadow_continue;
     image[Stubs::kLitFovContinue / 4] = t.fov_continue;
+    image[Stubs::kLitFadeContinue / 4] = t.fade_continue;
+    image[Stubs::kLitWaitVtable / 4] = t.wait_vtable;
+    image[Stubs::kLitFadeVtable / 4] = t.fade_vtable;
+    image[Stubs::kLitDashContinue / 4] = t.dash_continue;
+    image[Stubs::kLitDodgeContinue / 4] = t.dodge_continue;
+    image[Stubs::kLitWayContinue / 4] = t.way_continue;
+    image[Stubs::kLitFlashContinue / 4] = t.flash_continue;
     return image;
 }
 inline constexpr StubTargets kStubTargetsEur{Stubs::kSinkContinue, Stubs::kSpawn,
                                               Stubs::kPathRestart,   Stubs::kPathVanish,
-                                              Stubs::kShadowContinue, Stubs::kFovContinue};
+                                              Stubs::kShadowContinue, Stubs::kFovContinue,
+                                              Stubs::kFadeContinue,  Stubs::kWaitVtable,
+                                              Stubs::kFadeVtable,
+                                              Stubs::kDashContinue,  Stubs::kDodgeContinue,
+                                              Stubs::kWayContinue,   Stubs::kFlashContinue};
 static_assert(ImageFor(kStubTargetsEur) == Stubs::kImage,
               "the European image is the generated one");
 inline constexpr StubTargets kStubTargetsUsaRev1{0x633F54, 0x4855A0, 0x3E8C44,
-                                                  0x3E8C68, 0x57AF88, 0x45DFB8};
+                                                  0x3E8C68, 0x57AF88, 0x45DFB8,
+                                                  0x48C57C, 0xD0C9D0, 0xD0C8E0,
+                                                  0x60FEF4, 0x4E36B0, 0x4E3718,
+                                                  0x538F38};
 inline constexpr std::array<uint32_t, Stubs::kImage.size()> kImageUsaRev1 =
     ImageFor(kStubTargetsUsaRev1);
 
 /// kPatches' rows, in order.
-inline constexpr std::array<Patch, 15> kPatchesUsaRev1{{
+inline constexpr std::array<Patch, 21> kPatchesUsaRev1{{
     {Group::NoCull, 0x77D9AC, 0xE20100FF, B(0x77D9AC, 0x77DAB4)},
     {Group::NoCull, 0x7730FC, 0xE1A01004, B(0x7730FC, 0x7730E8)},
     {Group::BulletKeep, 0x41FE84, 0xEB0331B9, kMovR0One}, // bl 0x4EC570
@@ -460,9 +575,15 @@ inline constexpr std::array<Patch, 15> kPatchesUsaRev1{{
     {Group::PlayerShadow, 0x57AF84, 0xE92D4030, B(0x57AF84, kShadowStub)},
     {Group::WideCamera, 0x45DFB4, 0xEDD00A0F, B(0x45DFB4, kFovStub)},
     {Group::TalkTop, 0x60D6B8, 0x1A00000A, kNop},
+    {Group::ScriptFade, 0x48C578, 0xE92D4070, B(0x48C578, kFadeStub)},
+    {Group::ItemTime, 0x7C5E38, 0x3D088889, 0x3C888889},
+    {Group::Dodge, 0x60FEF0, 0xE1855000, B(0x60FEF0, kDashStub)},
+    {Group::Dodge, 0x4E36AC, 0xE5D50028, B(0x4E36AC, kDodgeStub)},
+    {Group::Dodge, 0x4E3714, 0xEDD41A14, B(0x4E3714, kDodgeWayStub)},
+    {Group::ShotFlash, 0x538F34, 0xE3570000, B(0x538F34, kFlashStub)},
 }};
 /// kContext's rows, in order (the same instructions; see kContext for what each is).
-inline constexpr std::array<Context, 91> kContextUsaRev1{{
+inline constexpr std::array<Context, 132> kContextUsaRev1{{
     {Group::NoCull, 0x77D98C, 0xE24DD00C},
     {Group::NoCull, 0x77DAB4, 0xE1C401D8},
     {Group::NoCull, 0x77DAB8, 0xE28DD00C},
@@ -554,6 +675,47 @@ inline constexpr std::array<Context, 91> kContextUsaRev1{{
     {Group::TalkTop, 0x9E9B94, 0xE92D41F0},
     {Group::TalkTop, 0x9E9BBC, 0xE3A00014},
     {Group::TalkTop, 0x9E9BF4, 0xEE318A81},
+    {Group::ScriptFade, 0x48C57C, 0xE1A05000},
+    {Group::ScriptFade, 0x48C580, 0xE590400C},
+    {Group::ScriptFade, 0x48CC50, 0xEBFFFE48},
+    {Group::ScriptFade, 0x475D6C, 0xEB005A01},
+    {Group::ScriptFade, 0x4641F0, 0xE0800181},
+    {Group::ScriptFade, 0x4641F8, 0xE580301C},
+    {Group::ScriptFade, 0x4641FC, 0xED800A13},
+    {Group::ScriptFade, 0x464208, 0xED800A0F},
+    {Group::ScriptFade, 0x464210, 0x00000000},
+    {Group::ItemTime, 0x7C5E24, 0xED900A1D},
+    {Group::ItemTime, 0x7C5E28, 0xEDDF0A02},
+    {Group::ItemTime, 0x7C5E2C, 0xEE300A60},
+    {Group::ItemTime, 0x7C5E30, 0xED800A1D},
+    {Group::ItemTime, 0x6E1710, 0xEB0391C3},
+    {Group::Dodge, 0x60FDA4, 0xE1A04000},
+    {Group::Dodge, 0x60FEE4, 0xE2841064},
+    {Group::Dodge, 0x60FEE8, 0xE1A00004},
+    {Group::Dodge, 0x60FEEC, 0xEBFFFE96},
+    {Group::Dodge, 0x60FEF4, 0xE320F000},
+    {Group::Dodge, 0x60FF04, 0xE3150802},
+    {Group::Dodge, 0x4E36B0, 0xE3500000},
+    {Group::Dodge, 0x4E36B8, 0xE5946030},
+    {Group::Dodge, 0x4E36D0, 0xE5D51028},
+    {Group::Dodge, 0x4E370C, 0xED941A12},
+    {Group::Dodge, 0x4E3710, 0xEDD40A13},
+    {Group::Dodge, 0x4E3718, 0xEE210A01},
+    {Group::Dodge, 0x4E371C, 0xE5941034},
+    {Group::Dodge, 0x4E3720, 0xE284003C},
+    {Group::Dodge, 0x4E3BCC, 0xED950A20},
+    {Group::Dodge, 0x4E3C18, 0xC3A02002},
+    {Group::Dodge, 0x4E3C1C, 0xD3A02001},
+    {Group::Dodge, 0x4E3C20, 0xE5C42018},
+    {Group::ShotFlash, 0x538E30, 0xE5946030},
+    {Group::ShotFlash, 0x538F14, 0x0A000005},
+    {Group::ShotFlash, 0x538F30, 0xE5957048},
+    {Group::ShotFlash, 0x538F38, 0xDA00003E},
+    {Group::ShotFlash, 0x538F3C, 0xE1A00006},
+    {Group::ShotFlash, 0x539034, 0xEB00B0A9},
+    {Group::ShotFlash, 0x539038, 0xE28DD0DC},
+    {Group::ShotFlash, 0x503B80, 0xEB00D4A2},
+    {Group::ShotFlash, 0x504364, 0xEB00D2A9},
 }};
 // The game's own words, from the encoders (the USA Rev 1 places).
 static_assert(Bl(0x504314, kStubTargetsUsaRev1.spawn) == 0xEBFE04A1);
@@ -566,13 +728,18 @@ static_assert(Beq(0x3E8C04, kStubTargetsUsaRev1.path_restart) == 0x0A00000E);
 static_assert(B(0x57B004, 0x5B25D0) == 0xEA00DD71 && Bl(0x57B0C0, 0x50526C) == 0xEBFE2869);
 static_assert(kStubTargetsUsaRev1.sink_continue == 0x633F50 + 4 &&
               kStubTargetsUsaRev1.shadow_continue == 0x57AF84 + 4 &&
-              kStubTargetsUsaRev1.fov_continue == 0x45DFB4 + 4);
+              kStubTargetsUsaRev1.fov_continue == 0x45DFB4 + 4 &&
+              kStubTargetsUsaRev1.fade_continue == 0x48C578 + 4 &&
+              kStubTargetsUsaRev1.dash_continue == 0x60FEF0 + 4 &&
+              kStubTargetsUsaRev1.dodge_continue == 0x4E36AC + 4 &&
+              kStubTargetsUsaRev1.way_continue == 0x4E3714 + 4 &&
+              kStubTargetsUsaRev1.flash_continue == 0x538F34 + 4);
 
 /// One build's code tables (its addresses in the data segments: KiuTurn::Build).
 struct Code {
     const KiuTurn::Build* build;
-    const std::array<Patch, 15>* patches;
-    const std::array<Context, 91>* context;
+    const std::array<Patch, 21>* patches;
+    const std::array<Context, 132>* context;
     const std::array<uint32_t, Stubs::kImage.size()>* image;
 };
 inline constexpr Code kCodeEur{&KiuTurn::kBuildEur, &kPatches, &kContext, &Stubs::kImage};
@@ -672,6 +839,15 @@ struct Mailbox {
     float wide_fov_y = 0.0f; ///< radians, up and down
     float wide_aspect = 0.0f;
     float wide_game_aspect = 0.0f;
+    /// AzaharVR: the four above are a record alone, of a shape the app itself wrote (FillShape):
+    /// the cave is kept for it with no stub in.
+    bool wide_record = false;
+    /// A dash or a dodge asked for (KiuDodge::Request's flags), the local player's pad it is for,
+    /// and the way it goes in the air with no lean (right, up; a unit vector).
+    uint32_t dodge = 0;
+    uint32_t dodge_pad = 0;
+    float dodge_x = -1.0f, dodge_y = 0.0f;
+    bool no_flash = false; ///< the player's shots make no muzzle flash (HideShotFlash)
 
     /// The words as they lie in the game's memory from kMailbox.
     std::array<uint32_t, kMailboxWords> Words() const {
@@ -707,6 +883,11 @@ struct Mailbox {
         f(Stubs::kMbWideFov, wide_fov_y);
         f(Stubs::kMbWideAspect, wide_aspect);
         f(Stubs::kMbWideGameAspect, wide_game_aspect);
+        w[Stubs::kMbDodgeFlags / 4] = dodge;
+        w[Stubs::kMbDodgePad / 4] = dodge_pad;
+        f(Stubs::kMbDodgeX, dodge_x);
+        f(Stubs::kMbDodgeY, dodge_y);
+        w[Stubs::kMbNoFlash / 4] = no_flash ? 1u : 0u;
         return w;
     }
 };
@@ -757,6 +938,7 @@ struct Player {
     Quat world_q, local_q;
     Vec3 world_p, local_p;
     uint32_t local_scale_bits = 0;
+    float eye_land = 12.3f, ahead_air = 0.0f; ///< AzaharVR: his eyes (kStands)
     bool Ok() const {
         return guard == PlayerGuard::Ok;
     }
@@ -781,13 +963,75 @@ inline bool ReadQuat(const Reader& m, uint32_t addr, Quat& q) {
     return Finite(q);
 }
 
+/// The local player's pad as the game keeps it (0x60FEEC's r0, the second of the two of its input
+/// object at 0xEF9ED0, the same place in both builds), where it is in its last 15 updates, and
+/// whether fire is held. For the dodge.
+inline constexpr uint32_t kPad = 0xEF9ED0 + 0x3420;
+inline constexpr uint32_t kPadHeld = 0x18, kHeldFire = 0x2000, kPadHistory = 0x16C;
+struct Pad {
+    uint32_t addr = 0; ///< 0: not there
+    uint32_t history = 0xFFFFFFFF;
+    bool fire = false;
+};
+inline Pad FindPad(const Reader& m) {
+    uint32_t history = 0, held = 0;
+    if (!m.Read32(kPad + kPadHistory, history) || history >= 15 ||
+        !m.Read32(kPad + kPadHeld, held)) {
+        return {};
+    }
+    return {kPad, history, (held & kHeldFire) != 0};
+}
+
+/// AzaharVR: a chapter is played as somebody else than Pit: Dark Pit (22), the Three Sacred
+/// Treasures (9, 23), the girl, the dog, Magnus and the ring (18), the Lightning Chariot (20, no
+/// aim at all), and Chapter 25's. Their actors have other names. By the game's own number for who
+/// the player is, in a chapter, the player in the battle; 0: Pit, or nobody.
+inline constexpr uint32_t kBattleMode = 0xE3F854; ///< s8: 4 a chapter, -1 no battle
+inline constexpr uint32_t kFirstPlayer = 0xE4AB20, kPlayerHere = 0x10000000;
+inline constexpr uint32_t kCharacters = 0xD636B4; ///< pointer; first s16: who
+inline uint32_t OtherPlayer(const Reader& m) {
+    uint8_t mode = 0;
+    uint32_t here = 0, at = 0, who = 0;
+    if (!m.Read8(kBattleMode, mode) || mode != 4 || !m.Read32(kFirstPlayer, here) ||
+        here != kPlayerHere || !m.Read32(kCharacters, at) || at == 0 || (at & 3u) != 0 ||
+        !m.Read32(at, who)) {
+        return 0;
+    }
+    who &= 0xFFFFu;
+    return who == 2 || (who >= 800 && who <= 812 && who != 803) ? who : 0;
+}
+inline bool PlaysAnother(const Reader& m) {
+    return OtherPlayer(m) != 0;
+}
+
+/// Those of them first person stands in: by the game's number, his actor's name, how high his eyes
+/// are on land (Pit's 12.3 and the girl's are what the game's camera looks at; it looks over the
+/// dog's head), and how far ahead of his middle they are in the air: the Great Sacred Treasure's
+/// guns flash all around its middle, over all of the view. The others are seen by the game's own
+/// camera: the chariot has no actor.
+struct Stands {
+    uint32_t who;
+    const char* name;
+    float eye_land = 12.3f;
+    float ahead_air = 0.0f;
+};
+inline constexpr std::array<Stands, 5> kStands{{
+    {2, "CHID_BLACK_PIT"},
+    {801, "CHID_DOG", 8.0f},
+    {802, "CHID_GIRL", 9.3f},
+    {808, "CHID_THREE_A"},
+    {812, "CHID_TRUTH", 12.3f, 60.0f},
+}};
+
 /// The local player's actor, land and air, each pointer checked mapped before it is read:
 /// aim = [[0xE14504] + 8] - 0x10 (the land or air aim's class), owner = [aim + 0x8C] (its
 /// class), actor = [owner + 0x1C] (the actor's class, named "CHID_PIT"), the camera node
 /// [owner + 0x30], the actor's two transform blocks, and last the playing flag: with every
 /// other guard passed and the flag down (a pause, a cutscene) the actor is still named
 /// (`actor`), so the player can be shown again, but nothing acts on him.
-inline Player FindPlayer(const Reader& m, const KiuTurn::Build& build = KiuTurn::kBuildEur) {
+/// `others`: AzaharVR: also somebody else a chapter is played as, if he can be stood in (kStands).
+inline Player FindPlayer(const Reader& m, const KiuTurn::Build& build = KiuTurn::kBuildEur,
+                         bool others = false) {
     namespace KT = KiuTurn;
     Player p;
     uint8_t b = 0;
@@ -821,11 +1065,22 @@ inline Player FindPlayer(const Reader& m, const KiuTurn::Build& build = KiuTurn:
         return p;
     }
     static constexpr char kName[] = "CHID_PIT";
-    for (uint32_t i = 0; i < sizeof(kName); ++i) { // the NUL too: not "CHID_PIT:<a bullet>"
-        if (!m.Read8(name + i, b) || b != static_cast<uint8_t>(kName[i])) {
+    const uint32_t who = others ? OtherPlayer(m) : 0u;
+    const auto* const stands =
+        std::find_if(kStands.begin(), kStands.end(), [&](const Stands& s) { return s.who == who; });
+    const char* const is = stands != kStands.end() ? stands->name : kName;
+    for (uint32_t i = 0;; ++i) { // the NUL too: not "CHID_PIT:<a bullet>"
+        if (!m.Read8(name + i, b) || b != static_cast<uint8_t>(is[i])) {
             p.guard = PlayerGuard::NoActor;
             return p;
         }
+        if (is[i] == '\0') {
+            break;
+        }
+    }
+    if (is != kName) {
+        p.eye_land = stands->eye_land;
+        p.ahead_air = stands->ahead_air;
     }
     if (!ReadQuat(m, actor + kActorWorldQuat, p.world_q) ||
         !ReadVec3(m, actor + kActorWorldPos, p.world_p) ||
@@ -847,6 +1102,58 @@ inline Player FindPlayer(const Reader& m, const KiuTurn::Build& build = KiuTurn:
     p.guard = PlayerGuard::Ok;
     return p;
 }
+
+/// AzaharVR: one of a room's players (Together), in the practice arena after Move Out! or in the
+/// match: his actor isn't called CHID_PIT either. Seen in both: the character's number, the mode 1
+/// as the stage comes up, 2 while the match counts down, 4 from then on, more while he falls and
+/// comes back and at the end; 3 are the menus and their loading, which have the number too.
+inline constexpr uint32_t kRoomCharacter = 700, kDarkPit = 2;
+inline constexpr uint8_t kModeComes = 1, kModeCounts = 2, kModeMenus = 3, kModePlays = 4;
+struct InRoom {
+    bool loads = false; ///< the stage or the menus do: nobody plays, whoever is there
+    bool comes = false; ///< the stage does: he is on view once the match's own HUD is
+    bool there = false; ///< he is on view
+    bool plays = false; ///< and what is pressed is his
+};
+/// `was`: he was on view the last time. Who becomes his team's angel has Pit's number or Dark Pit's
+/// until the match ends, and only that tells it from a chapter.
+inline InRoom PlaysInRoom(const Reader& m, const Player& p, const KiuTurn::Build& build, bool was) {
+    uint8_t mode = 0;
+    uint32_t at = 0, who = 0, actor = 0, vtable = 0;
+    if (!m.Read8(kBattleMode, mode) || mode < kModeComes || mode >= 0x80 ||
+        !m.Read32(kCharacters, at) || at == 0 || (at & 3u) != 0 || !m.Read32(at, who)) {
+        return {};
+    }
+    who &= 0xFFFFu;
+    if (who != kRoomCharacter && !(was && who <= kDarkPit)) {
+        return {};
+    }
+    if (mode == kModeComes || mode == kModeMenus) {
+        return {true, mode == kModeComes, false, false};
+    }
+    // Under the winners' film an angel has no actor any more.
+    const bool there =
+        (p.owner != 0 && m.Read32(p.owner + kOwnerActor, actor) && actor != 0 &&
+         (actor & 3u) == 0 && m.Read32(actor, vtable) && vtable == build.actor_vtable) ||
+        (was && mode > kModePlays);
+    return {false, false, there, there && (mode == kModeCounts || mode == kModePlays)};
+}
+
+/// A room's battle from its stage's loading to the next menu. Between the two parts of the loading
+/// nobody is there for some VBlanks while the menu before it still counts as up (12 VBlanks,
+/// Kiu::Ui::SteadyMenu), so a menu has to be up longer than that.
+class RoomBattle {
+public:
+    bool Update(const InRoom& room, bool menu) {
+        menus_ = room.comes || room.there || !menu ? 0 : menus_ + 1;
+        on_ = room.comes || room.there || (on_ && menus_ < 20);
+        return on_;
+    }
+
+private:
+    bool on_ = false;
+    int menus_ = 0;
+};
 
 /// AzaharFrame kiu140: the object the game has while a cutscene it draws itself runs (the desktop,
 /// EUR: Chapter 2's opening from its first frame to its last; 0 in air play, pauses and menus),
@@ -1114,6 +1421,15 @@ inline bool HideByDrawInFirstPerson(bool first_person, bool eye_moved) {
     return first_person && !eye_moved;
 }
 
+/// Whether the player's shots make no muzzle flash (KIU_HOOKS.md, "Pit's muzzle flash in the
+/// air"). The game puts it at the weapon he holds, which first person doesn't draw. In the air
+/// that is about a metre in front of the eye, so each shot threw a ring of red sparks round the
+/// reticle, like a hit on the screen. On land it stays the game's (none of it was in the view).
+/// Not where his own weapon is to be seen (the eye moved: Third Person, the Game's Camera).
+inline bool HideShotFlash(bool first_person, bool land, bool eye_moved) {
+    return HideByDrawInFirstPerson(first_person, eye_moved) && !land;
+}
+
 /// AzaharFrame kiupit: the circle-shadow renderer's singleton (KIU_HOOKS.md, "The player's round
 /// shadow") and, in it, the number of round shadows in this frame's list; room for 64.
 inline constexpr uint32_t kRoundShadows = 0xD49490;
@@ -1202,6 +1518,7 @@ inline std::optional<uint32_t> WideRestore(uint32_t node_aspect_bits, const Wide
 /// the request is off or its values are not ones the stub may be given.
 inline void FillWide(Mailbox& mb, const WideRequest& wide, float game_aspect) {
     mb.wide_node = 0;
+    mb.wide_record = false;
     mb.wide_fov_y = mb.wide_aspect = mb.wide_game_aspect = 0.0f;
     if (!wide.on || !WideValuesOk(wide.fov_y, wide.aspect) || !GameAspectOk(game_aspect)) {
         return;
@@ -1210,6 +1527,30 @@ inline void FillWide(Mailbox& mb, const WideRequest& wide, float game_aspect) {
     mb.wide_fov_y = wide.fov_y;
     mb.wide_aspect = wide.aspect;
     mb.wide_game_aspect = game_aspect;
+}
+
+/// AzaharVR: only the shape, for a picture `factor` times as wide as the game's own (a window, a
+/// floating screen): the angle and the zooms stay the game's, so no stub goes in. The game writes
+/// the shape when it sets a camera up (EUR 0x45DF44, the whole node), not each frame, so the app
+/// writes it at a VBlank (WriteShape) and the mailbox keeps the record. 1 is the game's own: not
+/// asked for.
+inline bool ShapeFactorOk(float factor) {
+    return std::isfinite(factor) && factor >= 0.5f && factor <= 4.0f &&
+           std::abs(factor - 1.0f) > 1e-3f;
+}
+/// The mailbox's record of it (false, and none, for a value that isn't one). `game_aspect`:
+/// WideGameAspect of now, not one kept: a camera set up again can have another.
+inline bool FillShape(Mailbox& mb, float factor, float game_aspect) {
+    FillWide(mb, {}, 0.0f);
+    if (!ShapeFactorOk(factor) || !GameAspectOk(game_aspect) ||
+        !GameAspectOk(game_aspect * factor)) {
+        return false;
+    }
+    mb.wide_node = kSceneNode;
+    mb.wide_aspect = game_aspect * factor;
+    mb.wide_game_aspect = game_aspect;
+    mb.wide_record = true;
+    return true;
 }
 
 // ---- Switch values ----
@@ -1297,6 +1638,29 @@ inline EnemyKeepChoice ChooseEnemyKeep(float mode_seconds, const char* plain, co
     return c;
 }
 
+/// The game's pool of characters ("characterInstance", the same place in both games): everyone in
+/// the battle takes a share of its limit of 512 KB. At the limit the game gets a null pointer for
+/// the next one, doesn't look and stands still.
+inline constexpr uint32_t kCharacterPool = 0xEFD9F0;
+inline constexpr uint32_t kPoolName = 0x10;  ///< the name's text
+inline constexpr uint32_t kPoolLimit = 0x54; ///< bytes
+inline constexpr uint32_t kPoolUsed = 0x58;  ///< bytes
+/// The most of it the game's own flights use with nobody kept, and some more
+/// (input/KIU_HOOKS.md, "The pool of characters").
+inline constexpr uint32_t kCharactersByThemselves = 0x50000;
+
+/// Whether a flier may fly its path again: with everybody who is here now and the most the game
+/// brings by itself the pool still doesn't reach its limit. Not the pool: false, as the game.
+template <class Reader>
+bool RoomForKeep(const Reader& m) {
+    uint32_t c0 = 0, c1 = 0, limit = 0, used = 0;
+    return m.Read32(kCharacterPool + kPoolName, c0) && c0 == 0x72616863u && // "char"
+           m.Read32(kCharacterPool + kPoolName + 4, c1) && c1 == 0x65746361u && // "acte"
+           m.Read32(kCharacterPool + kPoolLimit, limit) &&
+           m.Read32(kCharacterPool + kPoolUsed, used) && limit > kCharactersByThemselves &&
+           used <= limit - kCharactersByThemselves;
+}
+
 // ---- Putting the patches in and taking them out ----
 
 /// The game's memory with writes (the emulation thread's; a fake one in the tests).
@@ -1358,6 +1722,17 @@ struct SyncResult {
     }
 };
 
+/// A shape into the scene camera, its projection and cull planes built again from it.
+inline bool WriteShape(GameMemory& m, uint32_t aspect_bits) {
+    uint32_t flags = 0;
+    return m.Read32(kSceneNode + kNodeFlags, flags) && m.WriteData(kSceneAspect, aspect_bits) &&
+           m.WriteData(kSceneNode + kNodeFlags, flags & ~kNodeDirty);
+}
+
+/// AzaharVR: words another part of the program keeps in the cave, from, to: not foreign ones.
+/// None in Azahar VR.
+inline std::atomic<uint32_t> g_app_from{0}, g_app_to{0};
+
 inline Cave LookAtCave(const Reader& m, const Code& code = kCodeEur) {
     const auto& image = *code.image;
     bool ours = true;
@@ -1382,7 +1757,12 @@ inline Cave LookAtCave(const Reader& m, const Code& code = kCodeEur) {
         return Cave::Older;
     }
     // Nothing of ours: the whole cave must be untouched (the game leaves it zero).
+    const uint32_t app_from = g_app_from.load(std::memory_order_relaxed);
+    const uint32_t app_to = g_app_to.load(std::memory_order_relaxed);
     for (uint32_t addr = (kCaveStart + 3u) & ~3u; addr < kCaveEnd; addr += 4) {
+        if (addr >= app_from && addr < app_to) {
+            continue;
+        }
         uint32_t v = 0;
         if (!m.Read32(addr, v)) {
             return Cave::Unreadable;
@@ -1478,8 +1858,8 @@ inline SyncResult Sync(GameMemory& m, uint32_t wanted, const Mailbox& mailbox,
             different(c.addr, v);
         }
     }
-    // The cave, when a stub group is to go in.
-    bool stubs_wanted = false;
+    // The cave, when a stub group is to go in, or for the record alone (Mailbox::wide_record).
+    bool stubs_wanted = mailbox.wide_record;
     for (std::size_t g = 0; g < kGroupCount; ++g) {
         const auto group = static_cast<Group>(g);
         stubs_wanted = stubs_wanted || (UsesStubs(group) && (wanted & Bit(group)) != 0 && usable[g]);

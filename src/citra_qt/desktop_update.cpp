@@ -32,6 +32,7 @@
 #include "citra_qt/desktop_update.h"
 #include "citra_qt/update_checker.h"
 #include "citra_qt/update_version.h"
+#include "common/frame_app.h"
 #include "common/logging/log.h"
 #include "core/mods/transfer.h"
 
@@ -380,7 +381,8 @@ bool SpawnApplyScript(const QString& stage_dir, const QString& extracted_root,
 } // namespace
 
 bool CanAutoUpdate() {
-    if (UpdateChecker::PlatformAssetName("v1.0.0").empty()) {
+    if (!Common::FrameApp::Get().self_update ||
+        UpdateChecker::PlatformAssetName("v1.0.0").empty()) {
         return false;
     }
     const QString app_dir = QCoreApplication::applicationDirPath();

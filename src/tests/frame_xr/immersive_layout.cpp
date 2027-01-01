@@ -16,6 +16,7 @@
 #include "frame_xr/immersive_layout.h"
 #include "frame_xr/immersive_names.h" // AzaharFrame aa6dof2
 #include "video_core/vr_immersive.h" // AzaharFrame depth: MeasureDraw
+#include "video_core/kiu_view_tap.h"
 #include "video_core/vr_view_matrix.h"
 
 // AzaharFrame: the immersive screen's placement (frame_xr/immersive_layout.h).
@@ -1041,6 +1042,29 @@ TEST_CASE("FrameXr immersive: the projection gives the game camera's angle and s
 }
 
 // AzaharVR: the battle camera of a view taller than wide (Quest 2: 100 degrees high, 0.8995).
+// AzaharVR: a picture the app made wider than the game's, and a film's own camera in it.
+TEST_CASE("FrameXr immersive: a wider picture's camera is told from the game's", "[frame_xr]") {
+    using namespace VideoCore::Immersive;
+    const float sy = 1.0f / std::tan(22.5f * 3.14159265f / 180.0f);
+    const float wide[4][4] = {
+        {-sy / (32.0f / 9.0f), 0, 0, 0}, {0, sy, 0, 0}, {0, 0, 1, 1}, {0, 0, -1, 0}};
+    Projection p;
+    REQUIRE_FALSE(ProjectionFromRows(wide, p));
+    REQUIRE(ProjectionFromRows(wide, p, DrawnShape::kWidest));
+    DrawnShape shape;
+    shape.want = 32.0f / 9.0f;
+    shape.Count(p.aspect);
+    shape.Count(5.0f / 3.0f);
+    shape.Count(5.0f / 3.0f);
+    REQUIRE(shape.match == 1);
+    REQUIRE(shape.other == 2);
+    REQUIRE_FALSE(shape.Enough());
+    for (int i = 0; i < 61; ++i) {
+        shape.Count(5.0f / 3.0f);
+    }
+    REQUIRE(shape.Enough());
+}
+
 TEST_CASE("FrameXr immersive: first person's own camera counts when it is narrow", "[frame_xr]") {
     using namespace VideoCore::Immersive;
     const auto rows = [](float shape, float (&m)[4][4]) {

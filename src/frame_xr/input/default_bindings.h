@@ -60,6 +60,7 @@ inline constexpr std::array<AnalogBinding, 2> kDefaultAnalogBindings{{
 struct ThreeDsPadState {
     std::array<bool, Settings::NativeButton::NumButtons> buttons{};
     std::array<Vec2f, Settings::NativeAnalog::NumAnalogs> analogs{};
+    bool stick_click = false; ///< L3 itself, whatever it is on the 3DS (GamepadHub::DesktopPads)
 };
 
 // AzaharVR: the controller schemes (docs/PCVR_PLAN.md section 3.3), one row per interaction

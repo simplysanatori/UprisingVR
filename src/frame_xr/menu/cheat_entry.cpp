@@ -95,6 +95,25 @@ bool LinePairs(const std::string& line, std::vector<std::string>& out) {
     return true;
 }
 
+/// AzaharVR: why the pairs can't run, "" when they can: a line type the emulator doesn't have, a
+/// patch (E) without all its bytes. `lines`: the typed line each pair is from.
+std::string CheckPairs(const std::vector<std::string>& pairs, const std::vector<int>& lines) {
+    for (std::size_t i = 0; i < pairs.size(); i++) {
+        const std::string& p = pairs[i];
+        if (p[0] == 'F' || (p[0] == 'D' && (p[1] == 'E' || p[1] == 'F'))) {
+            return "Line " + std::to_string(lines[i]) + ": Unknown Code Type";
+        }
+        if (p[0] == 'E') {
+            const std::size_t data = (std::stoull(p.substr(9), nullptr, 16) + 7) / 8;
+            if (data > pairs.size() - i - 1) {
+                return "Line " + std::to_string(lines[i]) + ": Lines Missing After It";
+            }
+            i += data;
+        }
+    }
+    return {};
+}
+
 std::string Lower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -132,6 +151,7 @@ std::string CheckCheatName(const std::string& name) {
 
 std::string NormalizeCheatCode(const std::string& text, std::string& code) {
     std::vector<std::string> pairs;
+    std::vector<int> from;
     int n = 0;
     for (const std::string& raw : Lines(text)) {
         n++;
@@ -142,9 +162,13 @@ std::string NormalizeCheatCode(const std::string& text, std::string& code) {
         if (!LinePairs(line, pairs)) {
             return "Line " + std::to_string(n) + ": Not a Code";
         }
+        from.resize(pairs.size(), n);
     }
     if (pairs.empty()) {
         return "Enter a Code";
+    }
+    if (const std::string why = CheckPairs(pairs, from); !why.empty()) {
+        return why;
     }
     std::string out;
     for (const std::string& p : pairs) {
@@ -165,6 +189,8 @@ CheatFileText ParseCheatFile(const std::string& text, const std::string& fallbac
         if (!started) {
             return;
         }
+        // AzaharVR: the same check as a typed one
+        bad = bad || !CheckPairs(pairs, std::vector<int>(pairs.size())).empty();
         if (!bad && !pairs.empty()) {
             std::string code;
             for (const std::string& p : pairs) {
@@ -177,7 +203,8 @@ CheatFileText ParseCheatFile(const std::string& text, const std::string& fallbac
             }
             out.cheats.push_back(cur);
         } else if (bad || !cur.name.empty()) {
-            out.skipped++; // a line that is not a code, or a name with no code
+            out.skipped++; // a wrong code, or a name with no code
+            out.wrong += bad && (!cur.name.empty() || !pairs.empty()) ? 1 : 0; // not a readme
         }
         cur = {};
         pairs.clear();
@@ -241,11 +268,14 @@ bool IsTitleIdName(const std::string& stem) {
     return stem.size() == 16 && std::all_of(stem.begin(), stem.end(), IsHex);
 }
 
-std::string CheatsAddedText(int added) {
-    if (added <= 0) {
-        return "No New Cheats";
+std::string CheatsAddedText(int added, int wrong) {
+    std::string text = added <= 0   ? "No New Cheats"
+                       : added == 1 ? "1 Cheat Added"
+                                    : std::to_string(added) + " Cheats Added";
+    if (wrong > 0) { // draft
+        text += wrong == 1 ? ", 1 Wrong Code" : ", " + std::to_string(wrong) + " Wrong Codes";
     }
-    return added == 1 ? "1 Cheat Added" : std::to_string(added) + " Cheats Added";
+    return text;
 }
 
 } // namespace FrameXr::Menu

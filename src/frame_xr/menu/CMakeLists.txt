@@ -17,6 +17,8 @@ add_library(frame_xr_menu STATIC
     pokedaisy_companion.cpp
     ctgp7_tab.h
     angels_aim_tab.h # AzaharFrame kiufix
+    app_menu.cpp
+    app_menu.h
     pokedaisy_tab.h
     pokedaisy_companion.h
     badge_seal.h # AzaharVR: the Games tab
@@ -26,11 +28,17 @@ add_library(frame_xr_menu STATIC
     games_snapshot.h
     games_tab.cpp
     games_tab.h
+    bands.cpp
+    bands.h
+    focus.cpp
+    focus.h
     grid_focus.h
     homebrew_tab.cpp # AzaharFrame emerald
     homebrew_tab.h
     list_scroll.cpp # AzaharFrame scroll
     list_scroll.h
+    look.cpp
+    look.h
     md3.cpp
     md3.h
     md3_fonts.h

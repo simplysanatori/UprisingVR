@@ -455,7 +455,8 @@ void QtSoftwareKeyboardDialog::UpdateKeyLabels() {
     }
 
     shift_button->setEnabled(!symbols);
-    symbols_button->setText(symbols ? (symbol_page == 0 ? tr("More") : tr("ABC")) : tr("Symbols"));
+    symbols_button->setText(symbols ? (symbol_page == 0 ? tr("More") : QStringLiteral("ABC"))
+                                    : tr("Symbols"));
 }
 
 bool QtSoftwareKeyboardDialog::IsNumberPad() const {
@@ -463,8 +464,9 @@ bool QtSoftwareKeyboardDialog::IsNumberPad() const {
 }
 
 void QtSoftwareKeyboardDialog::UpdateLengthLabel() {
-    length_label->setText(
-        tr("%1 / %2").arg(line_edit->text().size()).arg(keyboard->config.max_text_length));
+    length_label->setText(QStringLiteral("%1 / %2")
+                              .arg(line_edit->text().size())
+                              .arg(keyboard->config.max_text_length));
 }
 
 void QtSoftwareKeyboardDialog::Submit() {
@@ -609,7 +611,7 @@ void QtKeyboard::Execute(const Frontend::KeyboardConfig& config) {
 
 void QtKeyboard::ShowError(const std::string& error) {
 #ifdef ENABLE_FRAME_XR // AzaharFrame kbd: in VR the message shows under the next keyboard's field
-    if (FrameXr::VrShowing()) {
+    if (FrameXr::GameKeyboardShows()) {
         vr_error = error;
         vr_error_time_ms = QDateTime::currentMSecsSinceEpoch();
         LOG_INFO(Frontend, "SWKBD: the game refused the text (shown on the VR keyboard)");
@@ -653,7 +655,7 @@ void QtKeyboard::ShowErrorDialog(QString message) {
 
 #ifdef ENABLE_FRAME_XR // AzaharFrame kbd
 bool QtKeyboard::ExecuteInVr() {
-    while (FrameXr::VrShowing()) {
+    while (FrameXr::GameKeyboardShows()) {
         FrameXr::Swkbd::Spec spec = FrameXr::MakeSwkbdSpec(*this, config);
         // The game's message from its own check comes just before it asks again.
         if (!vr_error.empty() && QDateTime::currentMSecsSinceEpoch() - vr_error_time_ms < 2000) {
@@ -671,7 +673,7 @@ bool QtKeyboard::ExecuteInVr() {
         // The emulation thread waits here, as for the dialog. VR may end meanwhile (the switch
         // to flat): the dialog then.
         while (got.wait_for(std::chrono::milliseconds(200)) != std::future_status::ready) {
-            if (!FrameXr::VrShowing()) {
+            if (!FrameXr::GameKeyboardShows()) {
                 FrameXr::CancelGameKeyboard(true);
             }
         }

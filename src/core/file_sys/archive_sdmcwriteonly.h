@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "common/state_paths.h"
 #include "core/file_sys/archive_sdmc.h"
 
 namespace FileSys {
@@ -66,6 +67,9 @@ private:
     void serialize(Archive& ar, const unsigned int) {
         ar& boost::serialization::base_object<ArchiveFactory>(*this);
         ar & sdmc_directory;
+        if (Archive::is_loading::value) { // AzaharVR: ours (common/state_paths.h)
+            sdmc_directory = Common::StatePaths::OurRoots().sdmc;
+        }
     }
     friend class boost::serialization::access;
 };

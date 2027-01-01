@@ -24,6 +24,14 @@ struct XrContentPose {
     /// The bottom screen's picture is one for each eye (kXrPackedGap), and what they are cut for.
     bool bottom_stereo = false;
     float bottom_shift = 0.0f;
+    /// AzaharVR: the top screen has one picture for both eyes, in the left eye's place
+    /// (common/frame_way.h one_eye); the right eye's has nothing in it.
+    bool top_one_eye = false;
+    /// AzaharVR: something is in the Hud's image (kiu_hud_apart.h), and the part of the top screen
+    /// it is of: left, right, down, up, -1 to 1.
+    bool hud = false;
+    float hud_rect[4]{-1.0f, 1.0f, -1.0f, 1.0f};
+    float hud_used[4]{}; ///< and what of that has something in it
 };
 
 /// The two eye images of the top screen in one swapchain (AZAHARFRAME_XR_PACKED), and of the bottom

@@ -87,11 +87,15 @@ struct HttpResult {
     int status = 0;    // 0: no reply
     std::string body;
     std::string error; // set when status is 0 or the reply was refused (rate limit, too large)
+    bool no_connection = false; // AzaharVR: the server wasn't reached, or the line dropped
 };
 using HttpGet = std::function<HttpResult(const std::string& host, const std::string& path)>;
 
 /// HTTPS GET with certificate checks against the system's store (static LibreSSL, httplib).
 HttpResult HttpsGet(const std::string& host, const std::string& path);
+
+/// The system's certificate store (nullptr: none found).
+const char* CaBundle();
 
 struct RawReply {
     int status = 0;       // 0: no reply
@@ -118,9 +122,13 @@ struct RawRequest {
 RawReply HttpsRequestRaw(const std::string& host, const std::string& path, const RawRequest& request,
                          std::size_t max_body, Mods::Transfer::Stopper* stopper = nullptr);
 
+/// AzaharVR: why nothing could be fetched, for a program that says it in its own words.
+enum class Failure { Other, NoConnection, TooMany };
+
 struct DownloadResult {
     int developer_added = 0;
     int sharkive_added = 0;
+    int updated = 0;           // catalogue cheats replaced in place because their code changed
     int mismatched = 0;        // of the added ones: for another version / revision
     bool by_revision = false;  // the ROM gave a cartridge revision, not a version
     bool found_any = false;    // at least one source had a file for the title
@@ -128,6 +136,7 @@ struct DownloadResult {
     std::string update_version; // "v1.1" when an update title is installed and its version is known
     bool has_update = false;    // AzaharFrame versions: an update title is installed (version known or not)
     std::string error;         // non-empty: nothing could be fetched (network, rate limit)
+    Failure failure = Failure::Other; // AzaharVR: with `error`: what kind it is
     std::string warning;       // one source failed, the other worked
     bool stale = false;        // AzaharFrame integ: another game runs now; nothing was added
 };
@@ -149,12 +158,17 @@ struct Fetch {
 
 /// Fetches both sources for the title (Developer first). Touches no CheatEngine.
 /// `game_path` is the game's file, for its cartridge revision when no TMD is installed.
-Fetch FetchCheats(u64 title_id, const std::string& game_path);
+/// AzaharVR: `progress` (optional) is told how many of the lists are finished, on the calling
+/// thread.
+using FetchProgress = std::function<void(int done, int total)>;
+Fetch FetchCheats(u64 title_id, const std::string& game_path, const FetchProgress& progress = {});
 /// The same with a fetch function of your own (tests).
-Fetch FetchCheatsWith(const HttpGet& get, u64 title_id, const std::string& game_path);
+Fetch FetchCheatsWith(const HttpGet& get, u64 title_id, const std::string& game_path,
+                      const FetchProgress& progress = {});
 
 /// Merges a fetch by name into the engine's list (user cheats and enabled states untouched, new
-/// ones disabled) and saves the cheat file. Nothing is touched, and the result says `stale`, when
+/// ones disabled; a cheat the catalogue sent before is replaced in its place, still on or off, when
+/// its code changed) and saves the cheat file. Nothing is touched, and the result says `stale`, when
 /// `running_title_id` (the game running now) or the title the engine holds is not the fetch's.
 DownloadResult ApplyFetch(CheatEngine& engine, const Fetch& fetch, u64 running_title_id);
 
@@ -185,6 +199,10 @@ std::vector<CheatInfo> ListCheats(CheatEngine& engine, u64 title_id);
 /// Turns cheat `index` on or off, live (the engine runs it from its next tick), and saves the
 /// file. False when the index is out of range.
 bool SetCheatEnabled(CheatEngine& engine, u64 title_id, std::size_t index, bool enabled);
+
+/// AzaharVR: takes cheat `index` out of the list and the file. False when the index is out of
+/// range.
+bool RemoveCheat(CheatEngine& engine, u64 title_id, std::size_t index);
 
 // ---------------------------------------------------------------------------------------------
 // Fixes (the Developer source's code.ips)

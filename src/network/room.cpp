@@ -253,6 +253,10 @@ void Room::RoomImpl::ServerLoop() {
         if (enet_host_service(server, &event, 16) > 0) {
             switch (event.type) {
             case ENET_EVENT_TYPE_RECEIVE:
+                if (event.packet->dataLength == 0) {
+                    enet_packet_destroy(event.packet);
+                    break;
+                }
                 switch (event.packet->data[0]) {
                 case IdJoinRequest:
                     HandleJoinRequest(&event);
@@ -286,7 +290,13 @@ void Room::RoomImpl::ServerLoop() {
                 HandleClientDisconnection(event.peer);
                 break;
             case ENET_EVENT_TYPE_NONE:
+                break;
             case ENET_EVENT_TYPE_CONNECT:
+                // ENet sends less when the way there takes longer than usual, in the end one packet
+                // for each time there and back. All of ours have to arrive, so on a long way they
+                // only pile up, by seconds, until the player is lost. This is for both ends.
+                enet_peer_throttle_configure(event.peer, ENET_PEER_PACKET_THROTTLE_INTERVAL,
+                                             ENET_PEER_PACKET_THROTTLE_ACCELERATION, 0);
                 break;
             }
         }
@@ -302,6 +312,10 @@ void Room::RoomImpl::StartLoop() {
 void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
     {
         std::lock_guard lock(member_mutex);
+        if (std::ranges::any_of(
+                members, [event](const Member& member) { return member.peer == event->peer; })) {
+            return; // he's in already
+        }
         if (members.size() >= room_information.member_slots) {
             SendRoomIsFull(event->peer);
             return;
@@ -327,6 +341,11 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
 
     std::string token;
     packet >> token;
+
+    if (!packet) {
+        LOG_ERROR(Network, "A join request that breaks off");
+        return;
+    }
 
     if (pass != password) {
         SendWrongPassword(event->peer);
@@ -856,8 +875,20 @@ void Room::RoomImpl::HandleWifiPacket(const ENetEvent* event) {
     in_packet.IgnoreBytes(sizeof(u8));         // WifiPacket Type
     in_packet.IgnoreBytes(sizeof(u8));         // WifiPacket Channel
     in_packet.IgnoreBytes(sizeof(MacAddress)); // WifiPacket Transmitter Address
-    MacAddress destination_address;
+    MacAddress destination_address{};
     in_packet >> destination_address;
+    if (!in_packet) {
+        return;
+    }
+    {
+        // Only for those in the room: who hasn't asked to join, was refused or thrown out, is still
+        // connected for a while.
+        std::lock_guard lock(member_mutex);
+        if (std::ranges::none_of(
+                members, [event](const Member& member) { return member.peer == event->peer; })) {
+            return;
+        }
+    }
 
     Packet out_packet;
     out_packet.Append(event->packet->data, event->packet->dataLength);

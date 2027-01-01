@@ -188,7 +188,10 @@ void Module::StartReceiving(int port_id) {
     // launches a capture task asynchronously
     CameraConfig& camera = cameras[port.camera_id];
     port.capture_result = std::async(std::launch::async, [&camera, &port, this] {
-        if (is_camera_reload_pending.exchange(false)) {
+        // AzaharVR: or this one, after ReloadEachCamera
+        const u8 bit = static_cast<u8>(1u << port.camera_id);
+        const bool own = (cameras_to_reload.fetch_and(static_cast<u8>(~bit)) & bit) != 0;
+        if (is_camera_reload_pending.exchange(false) || own) {
             // reinitialize the camera according to new settings
             camera.impl->StopCapture();
             LoadCameraImplementation(camera, port.camera_id);
@@ -1165,6 +1168,10 @@ Module::~Module() {
 
 void Module::ReloadCameraDevices() {
     is_camera_reload_pending.store(true);
+}
+
+void Module::ReloadEachCamera() { // AzaharVR
+    cameras_to_reload = (1u << NumCameras) - 1;
 }
 
 void Module::LoadCameraImplementation(CameraConfig& camera, int camera_id) {

@@ -662,6 +662,80 @@ Material* CustomTexManager::GetMaterial(u64 data_hash) {
     return it->second.get();
 }
 
+CustomTexManager::PackPicture CustomTexManager::CopyPicture(u64 data_hash, u32& width, u32& height,
+                                                            std::vector<u8>& rgba) {
+    const auto it = material_map.find(data_hash);
+    if (it == material_map.end() || it->second->IsFailed()) {
+        return PackPicture::None;
+    }
+    const CustomTexture* texture = it->second->Map(MapType::Color);
+    if (!texture) {
+        return PackPicture::None;
+    }
+    // What isn't in memory, or is still being read for the pack, is read here for itself: the
+    // pack's own state stays as it is.
+    CustomTexture read{image_interface};
+    if (!it->second->IsDecoded() || !texture->IsLoaded()) {
+        read.path = texture->path;
+        read.file_format = texture->file_format;
+        read.LoadFromDisk(flip_png_files);
+        texture = &read;
+    }
+    if (!texture->IsLoaded()) {
+        return PackPicture::None;
+    }
+    width = texture->width;
+    height = texture->height;
+    return texture->CopyPixels(rgba) ? PackPicture::Copied : PackPicture::Closed;
+}
+
+std::optional<CustomTexManager::PackFile> CustomTexManager::FileOf(u64 data_hash) const {
+    const auto it = material_map.find(data_hash);
+    if (it == material_map.end() || it->second->IsFailed()) {
+        return std::nullopt;
+    }
+    const CustomTexture* const texture = it->second->Map(MapType::Color);
+    if (!texture) {
+        return std::nullopt;
+    }
+    return PackFile{texture->path, texture->file_format};
+}
+
+CustomTexManager::PackPicture CustomTexManager::ReadPicture(const PackFile& file, u32& width,
+                                                            u32& height,
+                                                            std::vector<u8>& rgba) const {
+    CustomTexture read{image_interface};
+    read.path = file.path;
+    read.file_format = file.format;
+    read.LoadFromDisk(flip_png_files);
+    if (!read.IsLoaded()) {
+        return PackPicture::None;
+    }
+    width = read.width;
+    height = read.height;
+    return read.CopyPixels(rgba) ? PackPicture::Copied : PackPicture::Closed;
+}
+
+void CustomTexManager::QueueWork(Common::UniqueFunction<void>&& work) {
+    if (!workers) {
+        CreateWorkers();
+    }
+    workers->QueueWork(std::move(work));
+}
+
+std::unique_ptr<CustomTexture> CustomTexManager::MakeTexture(u32 width, u32 height,
+                                                             std::vector<u8>&& rgba) {
+    auto texture = std::make_unique<CustomTexture>(image_interface);
+    texture->width = width;
+    texture->height = height;
+    texture->format = CustomPixelFormat::RGBA8;
+    texture->file_format = CustomFileFormat::PNG;
+    texture->type = MapType::Color;
+    texture->data = std::move(rgba);
+    texture->levels = {{0, texture->data.size(), width, height}};
+    return texture;
+}
+
 bool CustomTexManager::Decode(Material* material, std::function<bool()>&& upload) {
     // AzaharFrame: a material whose files were released after an earlier upload reads them again
     const bool released = material->IsDecoded() && !material->IsResident();

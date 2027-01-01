@@ -5,11 +5,18 @@
 #pragma once
 
 #include <atomic>
+#include <chrono> // AzaharVR overlay
 #include <condition_variable>
+#include <deque> // AzaharVR overlay
+#include <memory>
 #include <mutex>
 #include <queue>
 #include "common/polyfill_thread.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
+
+namespace VideoCore {
+class WindowOverlay; // AzaharVR overlay
+}
 
 VK_DEFINE_HANDLE(VmaAllocation)
 
@@ -23,6 +30,7 @@ class Instance;
 class Swapchain;
 class Scheduler;
 class RenderManager;
+class PresentOverlay; // AzaharVR overlay
 
 /// The display is slower than the 3DS's screens (or such a limit applies): no FIFO then.
 bool IsLowRefreshRate();
@@ -42,7 +50,8 @@ struct Frame {
 class PresentWindow final {
 public:
     explicit PresentWindow(Frontend::EmuWindow& emu_window, const Instance& instance,
-                           Scheduler& scheduler, bool low_refresh_rate);
+                           Scheduler& scheduler, bool low_refresh_rate,
+                           VideoCore::WindowOverlay* overlay = nullptr); // AzaharVR overlay
     ~PresentWindow();
 
     /// Waits for all queued frames to finish presenting.
@@ -75,7 +84,10 @@ public:
 private:
     void PresentThread(std::stop_token token);
 
-    void CopyToSwapchain(Frame* frame);
+    /// AzaharVR overlay: `again`: the frame that shows, drawn once more for the overlay's sake.
+    void CopyToSwapchain(Frame* frame, bool again = false);
+    /// AzaharVR overlay: the frame that shows, back from the free ones; null when it's in use.
+    Frame* TakeShownFrame();
 
     vk::RenderPass CreateRenderpass();
 
@@ -91,7 +103,7 @@ private:
     vk::Queue graphics_queue;
     vk::RenderPass present_renderpass;
     std::vector<Frame> swap_chain;
-    std::queue<Frame*> free_queue;
+    std::deque<Frame*> free_queue;
     std::queue<Frame*> present_queue;
     std::condition_variable free_cv;
     std::condition_variable recreate_surface_cv;
@@ -105,6 +117,12 @@ private:
     bool blit_supported;
     bool use_present_thread{true};
     void* last_render_surface{};
+    // AzaharVR overlay: null in Azahar VR (video_core/window_overlay.h)
+    VideoCore::WindowOverlay* overlay{};
+    std::unique_ptr<PresentOverlay> overlay_draw;
+    Frame* shown_frame{};       ///< present thread
+    bool overlay_changed{};     ///< queue_mutex
+    std::chrono::steady_clock::time_point last_frame_time{};
 };
 
 } // namespace Vulkan

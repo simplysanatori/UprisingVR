@@ -4,10 +4,14 @@
 
 // Each console group's own Internal Resolution, Texture Filter, Layer Depth and Invert Depth
 // (settings.h Graphics): one group's value never moves another's, saved and read back by the real
-// QtConfig, Global and Per-Game; the 3DS's keys are as they were.
+// QtConfig, Global and Per-Game; the 3DS's keys are as they were. And a game's file read while the
+// game runs: the in-game menu's settings stay as they are the whole time (per_game_keys.h).
 
 #include <array>
 #include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
 #include <QFile>
 #include <QSettings>
 #include <QString>
@@ -17,6 +21,8 @@
 #include "common/alt_core_types.h"
 #include "common/file_util.h"
 #include "common/settings.h"
+#include "frame_xr/controls_presets.h"
+#include "frame_xr/per_game_keys.h"
 
 namespace {
 
@@ -335,4 +341,106 @@ TEST_CASE("Console settings: the 3DS's keys and values are as they were",
         CHECK(s[1].layout == 0);
         CHECK(s[2].layout == 0);
     }
+}
+
+namespace {
+
+using MenuValues = std::vector<std::pair<std::string, std::string>>;
+
+/// Every setting the in-game menu writes to a game's file: its own value, or that it has none.
+MenuValues TakeMenu() {
+    MenuValues all;
+    FrameXr::PerGame::ForEachMenuKey([&all](auto& s) {
+        const auto& v = s.GetValue(false);
+        std::string text;
+        if constexpr (std::is_same_v<std::remove_cvref_t<decltype(v)>, std::string>) {
+            text = v;
+        } else {
+            text = std::to_string(static_cast<double>(v));
+        }
+        all.emplace_back(s.GetLabel(), s.UsingGlobal() ? "global" : text);
+    });
+    return all;
+}
+
+/// The running game's own values, none of them in its file: as in a first start, where a preset
+/// has set them. Gyro Aim follows the global value, its mirror says the game had its own.
+void SetRunning() {
+    FrameXr::PerGame::ForEachMenuKey([](auto& s) {
+        using T = std::remove_cvref_t<decltype(s.GetValue())>;
+        s.SetGlobal(false);
+        if constexpr (std::is_same_v<T, std::string>) {
+            s.SetValue("1,2");
+        } else if constexpr (std::is_same_v<T, bool>) {
+            s.SetValue(!s.GetValue(true));
+        } else if constexpr (std::is_enum_v<T>) {
+            s.SetValue(static_cast<T>(1));
+        } else {
+            s.SetValue(static_cast<T>(s.GetValue(true) + 1));
+        }
+    });
+    auto& v = Settings::values;
+    v.vr_immersive_mode.SetValue(4);
+    v.vr_gyro_aim.SetValue(1);
+    FrameXr::MirrorGyroAim();
+    v.vr_gyro_aim.SetGlobal(true);
+}
+
+MenuValues g_running;
+int g_settings = 0, g_other = 0;
+
+} // namespace
+
+TEST_CASE("Per-Game: a running game's file is read around the menu's settings, through QtConfig",
+          "[frame_xr][consolesettings]") {
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    FileUtil::SetUserPath(dir.path().toStdString() + "/");
+    const std::string game = "0004000000099998";
+    const std::string file =
+        FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) + "/custom/" + game + ".ini";
+    const auto read = [&](QtConfig::Reads reads) {
+        // The file has none of them, one that isn't the menu's, and keys of older builds.
+        REQUIRE(FileUtil::CreateFullPath(file));
+        FileUtil::WriteStringToFile(
+            true, file,
+            "[Renderer]\nframe_limit\\use_global=false\nframe_limit=70\n\n[VR]\n"
+            "vr_immersive_mode\\use_global=true\n"
+            "vr_immersive_squeeze\\use_global=false\nvr_immersive_squeeze=2\n"
+            "vr_wrist_screen_along\\use_global=false\nvr_wrist_screen_along=-10\n");
+        SetRunning();
+        g_running = TakeMenu();
+        g_settings = g_other = 0;
+        QtConfig::s_at_setting = [](const std::string&) {
+            g_settings++;
+            g_other += TakeMenu() != g_running;
+        };
+        { QtConfig config(game, QtConfig::ConfigType::PerGameConfig, reads); }
+        QtConfig::s_at_setting = nullptr;
+    };
+    read(QtConfig::Reads::WhileRunning);
+    CHECK(g_settings > 200);
+    CHECK(g_other == 0);
+    // The save then notes the aim's values in vr_controls_preset_done (MirrorGyroAim), only there.
+    const MenuValues saved = TakeMenu();
+    REQUIRE(saved.size() == g_running.size());
+    for (std::size_t i = 0; i < saved.size(); i++) {
+        INFO(saved[i].first << ": " << g_running[i].second << " became " << saved[i].second);
+        CHECK((saved[i] == g_running[i] || saved[i].first == "vr_controls_preset_done"));
+    }
+    CHECK(Settings::values.frame_limit.GetValue() == 70); // the rest as always
+    // and the file has them now
+    FrameXr::PerGame::ForEachMenuKey([](auto& s) { s.SetGlobal(true); });
+    { QtConfig config(game, QtConfig::ConfigType::PerGameConfig); }
+    CHECK(Settings::values.vr_immersive_mode.GetValue() == 4);
+    CHECK_FALSE(Settings::values.vr_immersive_scale_x.UsingGlobal());
+
+    // At a start the file decides, whatever the last game had.
+    read(QtConfig::Reads::Everything);
+    CHECK(g_other > 0);
+    CHECK(Settings::values.vr_immersive_mode.UsingGlobal());
+    CHECK(Settings::values.vr_immersive_scale_x.GetValue() == -20);
+
+    Settings::values.frame_limit.SetGlobal(true);
+    FrameXr::PerGame::ForEachMenuKey([](auto& s) { s.SetGlobal(true); });
 }

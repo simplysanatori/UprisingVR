@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 #include "frame_xr/input/gamepads.h"
@@ -77,6 +78,12 @@ namespace FrameXr::Input::Devices {
 std::vector<DeviceInfo> List();
 uint32_t Revision();
 
+/// AzaharVR: a program's own default for a device as it is played now (keys for a way to play),
+/// nullopt: Azahar VR's. A mapping nobody changed then is this one in the functions below, and is
+/// still saved as unchanged. Any thread.
+using OwnDefault = std::optional<GamepadMapping> (*)(const std::string& id);
+void SetOwnDefault(OwnDefault own);
+
 GamepadMapping GetMapping(const std::string& id);
 GamepadMapping GetDefaultMapping(const std::string& id);
 bool SetMapping(const std::string& id, const GamepadMapping& mapping);
@@ -90,7 +97,7 @@ void CancelListen();
 
 void SetTouchpadDevice(const std::string& id);
 std::string TouchpadDevice();
-PadSample GetTouchpad(const std::string& id);
+TouchpadPick GetTouchpad(const std::string& id);
 
 /// The process-wide hub (InputBridge, the tests of the program glue).
 GamepadHub& Hub();

@@ -65,7 +65,6 @@ constexpr int kDiagramFrontW = 200;
 constexpr float kDiagramTop = 104.0f;    ///< under the title row
 constexpr float kDiagramBottom = 830.0f; ///< over the footer
 constexpr float kDiagramLabelSize = 20.0f;
-constexpr float kDiagramLabelLine = 27.0f;
 constexpr float kDiagramSubIndent = 18.0f;
 constexpr float kDiagramHeadingGap = 5.0f;
 

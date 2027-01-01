@@ -55,7 +55,39 @@ public class AzaharVrActivity extends Activity {
                                          String filesDir, String externalDir);
     private static native void nativeRequestQuit();
 
-    private static synchronized void loadNativeLibraries() {
+    // What another app of these libraries has of its own (android/uprising).
+
+    /** The program, as System.loadLibrary takes it. */
+    protected String nativeLibrary() {
+        return "azahar_quest";
+    }
+
+    /** The user folder on the shared storage. */
+    protected String sharedFolder() {
+        return "AzaharVR";
+    }
+
+    /** False: the start doesn't wait for the file access. */
+    protected boolean waitsForFileAccess() {
+        return !noPagesInVr();
+    }
+
+    /** False: the app's own folder is used, and the program is told so. */
+    protected boolean usesSharedFolder() {
+        return !noPagesInVr() || hasFileAccess();
+    }
+
+    /** The program itself, on its thread. */
+    protected void runNative(String nativeLibDir, String filesDir, String externalDir) {
+        nativeRun(this, nativeLibDir, filesDir, externalDir);
+    }
+
+    /** From onDestroy: the program is to end. */
+    protected void quitNative() {
+        nativeRequestQuit();
+    }
+
+    private static synchronized void loadNativeLibraries(String program) {
         if (sLibsLoaded) {
             return;
         }
@@ -69,7 +101,7 @@ public class AzaharVrActivity extends Activity {
             "Qt6Concurrent_arm64-v8a",
             "Qt6Multimedia_arm64-v8a",
             "openxr_loader",
-            "azahar_quest"
+            program
         };
         for (String lib : libs) {
             try {
@@ -168,7 +200,7 @@ public class AzaharVrActivity extends Activity {
         // the answer, so that it does not begin in another folder.
         // The XR Elite draws a 2D page over a VR app flat on the view, with no working controls: it
         // starts without the access instead, and the player allows it in the headset's settings.
-        if (noPagesInVr()) {
+        if (!waitsForFileAccess()) {
             startNative();
             return;
         }
@@ -236,7 +268,7 @@ public class AzaharVrActivity extends Activity {
     }
 
     // Set in the XR Elite's manifest (build-apk.sh).
-    private boolean noPagesInVr() {
+    protected final boolean noPagesInVr() {
         try {
             final Bundle data = getPackageManager().getApplicationInfo(getPackageName(),
                     PackageManager.GET_META_DATA).metaData;
@@ -247,7 +279,7 @@ public class AzaharVrActivity extends Activity {
     }
 
     // Whether the shared AzaharVR folder can be written to.
-    private boolean hasFileAccess() {
+    protected final boolean hasFileAccess() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             return Environment.isExternalStorageManager();
         }
@@ -255,7 +287,7 @@ public class AzaharVrActivity extends Activity {
                 == PackageManager.PERMISSION_GRANTED;
     }
 
-    private void startNative() {
+    protected void startNative() {
         if (mStarted) {
             return;
         }
@@ -271,14 +303,14 @@ public class AzaharVrActivity extends Activity {
         }
         extractBundledAssets(filesDir);
 
-        File externalBase = new File(Environment.getExternalStorageDirectory(), "AzaharVR");
+        File externalBase = new File(Environment.getExternalStorageDirectory(), sharedFolder());
         // Without the access, a folder that is there already cannot be written to.
-        if ((noPagesInVr() && !hasFileAccess())
+        if (!usesSharedFolder()
                 || (!externalBase.exists() && !externalBase.mkdirs())) {
             File appExt = getExternalFilesDir(null);
             externalBase = (appExt != null) ? appExt : filesDir;
             Log.w(TAG, "Falling back to app external storage: " + externalBase.getAbsolutePath());
-            if (noPagesInVr()) { // nothing asked for the access: the app says so (citra_qt.cpp)
+            if (noPagesInVr() || !usesSharedFolder()) { // nothing asked for the access: the app says so (citra_qt.cpp)
                 try {
                     Os.setenv("AZAHARVR_NO_FILE_ACCESS", "1", true);
                 } catch (ErrnoException e) {
@@ -289,7 +321,7 @@ public class AzaharVrActivity extends Activity {
         new File(externalBase, "roms").mkdirs();
         extractStarterShaders(externalBase);
 
-        loadNativeLibraries();
+        loadNativeLibraries(nativeLibrary());
 
         final String nativeLibDir = getApplicationInfo().nativeLibraryDir;
         final String filesPath = filesDir.getAbsolutePath();
@@ -300,7 +332,7 @@ public class AzaharVrActivity extends Activity {
             mNativeThread = new Thread(() -> {
                 Log.i(TAG, "Starting Azahar VR native thread (external=" + externalPath + ")");
                 try {
-                    nativeRun(AzaharVrActivity.this, nativeLibDir, filesPath, externalPath);
+                    runNative(nativeLibDir, filesPath, externalPath);
                 } catch (Throwable t) {
                     Log.e(TAG, "Uncaught exception in native thread", t);
                 }
@@ -322,7 +354,7 @@ public class AzaharVrActivity extends Activity {
     protected void onDestroy() {
         Log.i(TAG, "onDestroy: requesting native shutdown");
         if (mStarted) {
-            nativeRequestQuit();
+            quitNative();
             if (mNativeThread != null) {
                 try {
                     mNativeThread.join(5000);

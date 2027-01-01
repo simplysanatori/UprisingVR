@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include "common/console_group.h"
+#include "common/frame_way.h"
 
 namespace Common::AltCore {
 
@@ -104,6 +105,8 @@ struct Capabilities {
     uint32_t driver_options = 0;    ///< DriverOptionBit of those it has for this game now
     uint32_t driver_options_on = 0; ///< of those, the ones that are on
     ScreenMetrics screens{};
+    /// How it is played, in a program with more than one way (frame_way.h); the menu fills it in.
+    Common::FrameWay::Way way = Common::FrameWay::Way::None;
     bool operator==(const Capabilities&) const = default;
 
     static constexpr Capabilities ForN3DS() {

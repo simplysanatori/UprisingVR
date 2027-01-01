@@ -21,11 +21,13 @@
 // DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+#include <cstring>
 #include <boost/serialization/weak_ptr.hpp>
 #include <fmt/format.h>
 #include "common/archives.h"
 #include "common/logging/log.h"
 #include "common/settings.h"
+#include "common/state_paths.h"
 #include "core/core.h"
 #include "core/file_sys/plugin_3gx.h"
 #include "core/hle/ipc_helpers.h"
@@ -40,7 +42,7 @@ SERVICE_CONSTRUCT_IMPL(Service::PLGLDR::PLG_LDR)
 
 namespace Service::PLGLDR {
 
-static const Kernel::CoreVersion plgldr_version = Kernel::CoreVersion(1, 0, 2);
+static const Kernel::CoreVersion plgldr_version = Kernel::CoreVersion(1, 0, 3);
 
 PLG_LDR::PLG_LDR(Core::System& system_) : ServiceFramework{"plg:ldr", 1}, system(system_) {
     static const FunctionInfo functions[] = {
@@ -84,6 +86,13 @@ void PLG_LDR::PluginLoaderContext::serialize(Archive& ar, const unsigned int) {
     ar & exe_load_checksum;
     ar & load_exe_func;
     ar & load_exe_args;
+    if (Archive::is_loading::value) { // AzaharVR: on our SD card (common/state_paths.h)
+        const char* const path = user_load_parameters.path;
+        const std::string_view asked{
+            path, use_user_load_parameters ? strnlen(path, sizeof(user_load_parameters.path)) : 0};
+        plugin_path =
+            Common::StatePaths::PluginHere(plugin_path, asked, Common::StatePaths::OurRoots());
+    }
 }
 SERIALIZE_IMPL(PLG_LDR::PluginLoaderContext)
 
@@ -277,11 +286,7 @@ void PLG_LDR::GetArbiter(Kernel::HLERequestContext& ctx) {
     rb.Push(Kernel::ResultNotImplemented);
 }
 
-void PLG_LDR::GetPluginPath(Kernel::HLERequestContext& ctx) {
-    IPC::RequestParser rp(ctx);
-    auto path = rp.PopMappedBuffer();
-
-    // Same behaviour as strncpy
+std::string PLG_LDR::GetPluginSDMCPath() const {
     std::string root_sd = FileUtil::GetUserPath(FileUtil::UserPath::SDMCDir);
     std::string plugin_path = plgldr_context.plugin_path;
     auto it = plugin_path.find(root_sd);
@@ -291,7 +296,14 @@ void PLG_LDR::GetPluginPath(Kernel::HLERequestContext& ctx) {
     std::replace(plugin_path.begin(), plugin_path.end(), '\\', '/');
     if (plugin_path.empty() || plugin_path[0] != '/')
         plugin_path = "/" + plugin_path;
+    return plugin_path;
+}
 
+void PLG_LDR::GetPluginPath(Kernel::HLERequestContext& ctx) {
+    IPC::RequestParser rp(ctx);
+    auto path = rp.PopMappedBuffer();
+
+    const std::string plugin_path = GetPluginSDMCPath();
     path.Write(plugin_path.c_str(), 0, std::min(path.GetSize(), plugin_path.length() + 1));
 
     IPC::RequestBuilder rb = rp.MakeBuilder(1, 2);

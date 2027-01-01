@@ -106,6 +106,21 @@ float DepthScale(float scale) {
     return 1.0f / std::max(1.0f, ClampScale(scale));
 }
 
+float ParallelDepth(float far_apart, float height_m, float ipd_m) {
+    const float apart_m = far_apart * height_m;
+    return apart_m > ipd_m ? std::max(ipd_m, 0.0f) / apart_m : 1.0f;
+}
+
+std::optional<float> FilmNearer(float far_apart, float height_m, float distance_m, float ipd_m) {
+    const float nearer_m = std::max(far_apart * height_m - ipd_m, 0.0f);
+    // Where the eyes' lines through two points that far crossed on the screen meet.
+    const float looks_m = distance_m * ipd_m / (ipd_m + nearer_m);
+    if (!(ipd_m > 0.0f) || (nearer_m > 0.0f && looks_m < kNearestFilm)) {
+        return std::nullopt;
+    }
+    return nearer_m;
+}
+
 Vec3f BottomOffset(float scale, float main_height, float second_height) {
     const float s = ClampScale(scale);
     // At scale 1: 0.75 m below the centre, 0.25 m below the top screen's bottom edge; down its
@@ -441,6 +456,18 @@ Slots ForMode(Slots s, uint32_t mode) {
     return s;
 }
 
+Slots FromFloor(Slots s, float raise) {
+    if (raise <= 0.0f || !(s.main.position.y > 0.5f * raise)) {
+        return s;
+    }
+    s.main.position.y -= raise;
+    s.main.orientation = FaceViewer(s.main.position, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
+    if (s.second_free) {
+        s.second.position.y -= raise;
+    }
+    return s;
+}
+
 void FreeGrab::Begin(const Vec3f& eye, const Posef& slot, const Ray& ray) {
     const Vec3f to_centre = slot.position - eye;
     const Vec3f to_hit = SpherePoint(eye, ray, Length(to_centre)) - eye;
@@ -508,6 +535,9 @@ void PlacementFile::Parse(const std::string& text) {
         slot.scale = (kind == "second") ? ClampSecondScale(slot.scale) : ClampScale(slot.scale);
         Entry& e = entries_[std::strtoull(id.c_str(), nullptr, 16)];
         (kind == "main" ? e.main : e.second) = slot;
+        if (std::string from; kind == "main" && words >> from) {
+            e.from_eyes = from == "eyes"; // AzaharVR pcfloor
+        }
     }
 }
 
@@ -515,21 +545,22 @@ std::string PlacementFile::Format() const {
     std::string out = "# Azahar for Frame: screen placement per game\n"
                       "# title id, main or second slot, position x y z in metres, orientation "
                       "x y z w, size\n";
-    const auto line = [&out](uint64_t title, const char* kind, const Slot& s) {
+    const auto line = [&out](uint64_t title, const char* kind, const Slot& s, bool from_eyes) {
         char buf[200];
-        std::snprintf(buf, sizeof(buf), "%016llx %s %.3f %.3f %.3f %.4f %.4f %.4f %.4f %.3f\n",
+        std::snprintf(buf, sizeof(buf), "%016llx %s %.3f %.3f %.3f %.4f %.4f %.4f %.4f %.3f%s\n",
                       static_cast<unsigned long long>(title), kind, s.pose.position.x,
                       s.pose.position.y, s.pose.position.z, s.pose.orientation.x,
-                      s.pose.orientation.y, s.pose.orientation.z, s.pose.orientation.w, s.scale);
+                      s.pose.orientation.y, s.pose.orientation.z, s.pose.orientation.w, s.scale,
+                      from_eyes ? " eyes" : "");
         out += buf;
     };
     for (const auto& [title, e] : entries_) {
         if (!e.main) {
             continue; // a second slot alone is of no use
         }
-        line(title, "main", *e.main);
+        line(title, "main", *e.main, e.from_eyes);
         if (e.second) {
-            line(title, "second", *e.second);
+            line(title, "second", *e.second, e.from_eyes);
         }
     }
     return out;
@@ -551,8 +582,14 @@ std::optional<Slots> PlacementFile::Get(uint64_t title_id) const {
     return s;
 }
 
-void PlacementFile::Set(uint64_t title_id, const Slots& slots) {
+bool PlacementFile::FromEyes(uint64_t title_id) const {
+    const auto it = entries_.find(title_id);
+    return it != entries_.end() && it->second.from_eyes;
+}
+
+void PlacementFile::Set(uint64_t title_id, const Slots& slots, bool from_eyes) {
     Entry e;
+    e.from_eyes = from_eyes;
     e.main = Slot{slots.main, ClampScale(slots.main_scale)};
     if (slots.second_free) {
         e.second = Slot{slots.second, ClampSecondScale(slots.second_scale)};

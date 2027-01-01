@@ -492,12 +492,27 @@ void LayeredFS::RebuildMetadata() {
                 header.file_metadata_table.length);
 }
 
+bool LayeredFS::HasMods() const {
+    const auto changed = [](const Directory& directory, const auto& self) -> bool {
+        return std::ranges::any_of(directory.files,
+                                   [](const auto& file) { return file->relocation.type != 0; }) ||
+               std::ranges::any_of(directory.directories,
+                                   [&](const auto& child) { return self(*child, self); });
+    };
+    return changed(root, changed);
+}
+
 std::size_t LayeredFS::GetSize() const {
     return metadata.size() + current_data_offset;
 }
 
 std::size_t LayeredFS::ReadFile(std::size_t offset, std::size_t length, u8* buffer) {
-    ASSERT_MSG(offset + length <= GetSize(), "Out of bound");
+    // AzaharVR: a state made with a mod that isn't here has the game read where the modded RomFS had
+    // more. Nothing is read there, as DirectRomFSReader does, and the app goes on.
+    if (offset >= GetSize()) {
+        return 0;
+    }
+    length = std::min(length, GetSize() - offset);
 
     std::size_t read_size = 0;
     if (offset < metadata.size()) {

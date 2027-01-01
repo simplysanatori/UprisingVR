@@ -6,6 +6,7 @@
 #include "frame_xr/xr_loader.h"
 #include <cmath>
 #include <cstdlib>
+#include "video_core/kiu_menu.h" // AzaharVR
 #include "video_core/renderer_vulkan/vk_foveation.h"
 #include "video_core/vr_gaze.h"
 #include <algorithm>
@@ -24,6 +25,7 @@
 #include "common/logging/log.h"
 #include "common/settings.h" // AzaharFrame curve
 #include "frame_xr/controls.h"
+#include "frame_xr/window_menu.h" // AzaharVR windowmenu
 #include "frame_xr/vis/controller_models.h" // AzaharVR
 #include "frame_xr/kiu_first_person.h" // AzaharFrame kiuvr
 #include "frame_xr/kiu_powers_live.h" // AzaharFrame kiupowers
@@ -32,6 +34,7 @@
 #include "frame_xr/kiu_weapon.h"    // AzaharFrame kiuguns: the weapon in hand, the shots
 #include "core/frame_weapon_models.h" // AzaharFrame kiuguns
 #include "common/frame_test_switches.h" // AzaharFrame kiuguns
+#include "common/frame_way.h" // AzaharVR
 #include "frame_xr/test_switches.h" // AzaharFrame kiugyro: AZAHARFRAME_CSTICK_EDGE
 #include "frame_xr/vis/see_through.h" // AzaharFrame kiuopacity
 #include "frame_xr/immersive.h"
@@ -49,6 +52,7 @@
 #include "input_common/frame_xr.h" // AzaharFrame padsui
 #include "common/frame_crash.h" // AzaharFrame crashreport
 #include "common/frame_product.h" // AzaharVR
+#include "video_core/vr_see_through.h" // AzaharVR pcpt: kBackgroundChromaKey
 
 namespace FrameXr {
 
@@ -168,6 +172,13 @@ constexpr const char* kHintImmersiveDepth =
     "D-Pad \xE2\x86\x95 3D Depth   \xE2\x86\x94 Offset\nStick: Size, Distance";
 constexpr int64_t kHintQuietNs = 10'000'000'000;
 constexpr uint8_t kDimAlpha = 150;
+// AzaharVR pcpt: no dim round the menu over Chroma Key's colour on PC: Virtual Desktop and ALVR
+// key that colour on the headset, and a dimmed key (alpha kDimAlpha black over it) no longer
+// matched, so the room gave way to a dark rectangle whenever the menu was open.
+bool DimOverBackground() {
+    return !(Common::FrameProduct::kPc && Settings::values.vr_background.GetValue() ==
+                                              VideoCore::SeeThrough::kBackgroundChromaKey);
+}
 constexpr XrTime kMenuHoldNs = 1'000'000'000;
 constexpr XrTime kStopHoldNs = 1'500'000'000;
 constexpr float kStickPage = 0.6f;
@@ -189,6 +200,7 @@ XrPosef BottomFromTop(const XrPosef& top, float scale) {
 // AzaharFrame move: Detach Screens. The placement's slots (input/screen_rig.h Slots), and the
 // per-game file in the user directory.
 constexpr const char* kScreenPlacementFile = "screen-placement.txt";
+constexpr const char* kSidePanelFile = "side-panel.txt"; // AzaharVR sidepanel
 
 Rig::Slots SlotsOf(const ScreenPlacement& p) {
     Rig::Slots s;
@@ -713,7 +725,7 @@ void VrUi::FlatFrame(int64_t now_ns) {
                    in.y,
                    in.menu,
                    in.view,
-                   {in.hand[0].trigger > 0.40f, in.hand[1].trigger > 0.40f},
+                   {in.hand[0].AnyTrigger() > 0.40f, in.hand[1].AnyTrigger() > 0.40f},
                    {in.hand[0].grip > 0.40f, in.hand[1].grip > 0.40f},
                    {in.hand[0].bumper, in.hand[1].bumper}};
         LOG_INFO(Frontend, "xr: flat: Flat menu closed, the game gets the buttons again");
@@ -1008,7 +1020,7 @@ void VrUi::LeaveMenu(const Input::InputFrame& in) {
                in.y,
                in.menu,
                in.view,
-               {in.hand[0].trigger > 0.40f, in.hand[1].trigger > 0.40f},
+               {in.hand[0].AnyTrigger() > 0.40f, in.hand[1].AnyTrigger() > 0.40f},
                {in.hand[0].grip > 0.40f, in.hand[1].grip > 0.40f},
                {in.hand[0].bumper, in.hand[1].bumper}};
     LOG_INFO(Frontend, "xr: in-game menu hidden");
@@ -1071,7 +1083,7 @@ void VrUi::LeaveSwkbd(const Input::InputFrame& in) {
                in.y,
                in.menu,
                in.view,
-               {in.hand[0].trigger > 0.40f, in.hand[1].trigger > 0.40f},
+               {in.hand[0].AnyTrigger() > 0.40f, in.hand[1].AnyTrigger() > 0.40f},
                {in.hand[0].grip > 0.40f, in.hand[1].grip > 0.40f},
                {in.hand[0].bumper, in.hand[1].bumper}};
     LOG_INFO(Frontend, "xr: game keyboard hidden");
@@ -1107,7 +1119,8 @@ void VrUi::SwkbdFrame(Runtime& rt, const FrameInfo& info, const Input::InputFram
     }
     Immersive::SetMenuOpen(true);
     mirror.Hide();
-    if (info.should_render && dim_chain.has_image && !rt.HtcPassthroughActive()) {
+    if (info.should_render && dim_chain.has_image && !rt.HtcPassthroughActive() &&
+        DimOverBackground()) {
         Quad dim;
         dim.swapchain = dim_chain.handle;
         dim.image_rect = {{0, 0}, {static_cast<int32_t>(kDimSize), static_cast<int32_t>(kDimSize)}};
@@ -1151,7 +1164,14 @@ void VrUi::FilterAfterMenu(Input::InputFrame& in) {
                 value = 0.0f;
             }
         };
-        axis(swallow.trigger[h], in.hand[h].trigger);
+        // AzaharVR scframe: the Frame's trigger and a Steam Controller's as one.
+        if (swallow.trigger[h] && in.hand[h].AnyTrigger() <= 0.40f) {
+            swallow.trigger[h] = false;
+        }
+        if (swallow.trigger[h]) {
+            in.hand[h].trigger = 0.0f;
+            in.hand[h].pad_trigger = 0.0f;
+        }
         axis(swallow.grip[h], in.hand[h].grip);
         button(swallow.bumper[h], in.hand[h].bumper);
     }
@@ -1186,7 +1206,8 @@ void VrUi::MenuFrame(Runtime& rt, const FrameInfo& info, const Input::InputFrame
     const bool window = menu_window; // AzaharFrame tabmenu: Azahar's window, else the menu
     // AzaharVR: Menu Pauses Game off: the game plays on in full view
     if (info.should_render && dim_chain.has_image &&
-        Settings::values.vr_menu_pauses_game.GetValue() && !rt.HtcPassthroughActive()) {
+        MenuPauses() && !rt.HtcPassthroughActive() &&
+        DimOverBackground()) {
         Quad dim;
         dim.swapchain = dim_chain.handle;
         dim.image_rect = {{0, 0}, {static_cast<int32_t>(kDimSize), static_cast<int32_t>(kDimSize)}};
@@ -1291,6 +1312,7 @@ void VrUi::TabMenuFrame(Runtime& rt, const FrameInfo& info, const Input::InputFr
         GameTitleId() != 0 &&
         Input::GyroAimModeFrom(Settings::values.vr_gyro_aim.GetValue()) ==
             Input::GyroAimMode::LightGun &&
+        !Kiu::FirstPerson::Aim6DofOn() && // AzaharVR: the map is not used there (kiu_probe.cpp)
         Kiu::LastReading().valid;
     host.calibrate_aim = [this] {
         const Input::ReticleReading r = Kiu::LastReading();
@@ -1323,7 +1345,7 @@ void VrUi::TabMenuFrame(Runtime& rt, const FrameInfo& info, const Input::InputFr
     if (!tab_menu.IsOpen()) {
         tab_menu.Resume(); // back from Azahar's window
     }
-    if (have_input && !bridge.pc().active()) { // AzaharVR menugrab: the Frame's grips
+    if (have_input) { // AzaharVR menugrab: grips move the menu (or a screen behind it) on all headsets
         MoveMenuByGrip(in);
     }
     std::optional<XrPosef> cursor;
@@ -1470,7 +1492,88 @@ void VrUi::ResetPlacement(Runtime& rt) {
         }
     }
     ErasePlacement();
-    static_cast<void>(rt);
+    // AzaharVR sidepanel: the Side Panel beside the Primary Screen again, at its default size.
+    side_hand = -1;
+    if (side_place) {
+        side_place.reset();
+        SaveSidePanel();
+        LOG_INFO(Frontend, "xr: the PokeDaisy Side Panel is beside the Primary Screen again");
+    }
+    rt.pokedaisy_layer.SetSidePanelPlace(side_place);
+}
+
+void VrUi::SaveSidePanel() {
+    if (placement_title == 0 || !placement_live) {
+        return;
+    }
+    if (side_place) {
+        side_file.Set(placement_title, *side_place);
+    } else if (!side_file.Erase(placement_title)) {
+        return;
+    }
+    if (!Common::WriteFileAtomic(FileUtil::GetUserPath(FileUtil::UserPath::UserDir) +
+                                     kSidePanelFile,
+                                 side_file.Format())) {
+        LOG_WARNING(Frontend, "xr: could not save the Side Panel's place");
+    }
+}
+
+void VrUi::HoldSidePanel(Runtime& rt, const FrameInfo& info, Input::InputFrame& in) {
+    const Input::PanelQuad panel = rt.pokedaisy_layer.SidePanelQuad();
+    const ViewPose view = LatestViewPose();
+    const auto give_up = [&] {
+        LOG_INFO(Frontend, "xr: the PokeDaisy Side Panel let go (moved {}, size {:.0f}%)",
+                 side_grab.Moved(), side_grab.Percent());
+        side_hand = -1;
+        if (side_grab.Changed()) {
+            SaveSidePanel();
+        }
+    };
+    for (int h = 0; h < 2; h++) {
+        const std::size_t i = static_cast<std::size_t>(h);
+        const Input::HandInput& hand = in.hand[i];
+        const bool was = side_grip_down[i];
+        side_grip_down[i] = hand.active && hand.grip > (was ? Immersive::Layout::kGripRelease
+                                                            : Immersive::Layout::kGripPress);
+        if (!side_grip_down[i]) {
+            side_grip_taken[i] = false;
+        }
+        // The Reticle's grip re-zeroes it, a Steam Controller's back button has no aim (scframe),
+        // and a grip that holds something else closed before its beam came here.
+        if (side_hand < 0 && side_grip_down[i] && !was && panel.visible && view.valid &&
+            !hand.reticle && !hand.grip_from_pad) {
+            const Input::Ray ray = Input::RayFromPose(hand.aim);
+            if (Input::IntersectQuad(ray, panel).in_bounds) {
+                side_grab.Begin(panel.pose, side_place ? side_place->percent : 100.0f,
+                                ToInput(view.head).position, ray);
+                side_hand = h;
+                side_grip_taken[i] = true;
+                LOG_INFO(Frontend, "xr: the PokeDaisy Side Panel held by the {} grip",
+                         h == 0 ? "left" : "right");
+            }
+        }
+    }
+    if (side_hand >= 0) {
+        const std::size_t i = static_cast<std::size_t>(side_hand);
+        if (!side_grip_down[i] || !panel.visible || !view.valid) {
+            give_up();
+        } else {
+            const float dt =
+                last_time ? static_cast<float>(info.display_time - last_time) * 1e-9f : 0.0f;
+            const Input::Posef pose =
+                side_grab.Update(Input::RayFromPose(in.hand[i].aim), in.hand[i].stick, dt);
+            if (side_grab.Changed()) {
+                side_place = rt.pokedaisy_layer.SidePanelPlaceAt(pose, side_grab.Percent());
+            }
+        }
+    }
+    for (std::size_t i = 0; i < side_grip_taken.size(); i++) {
+        if (side_grip_taken[i]) {
+            in.hand[i].grip = 0.0f;
+            in.hand[i].stick = {};
+        }
+    }
+    rt.pokedaisy_layer.SetSidePanelPlace(side_place);
 }
 
 void VrUi::WatchPlacement(bool game_on) {
@@ -1497,6 +1600,8 @@ void VrUi::WatchPlacement(bool game_on) {
         seen_layout = layout;
         seen_free_pos = free_pos;
         free_held = false;
+        side_hand = -1; // AzaharVR sidepanel: this game's own place, or beside the Primary Screen
+        side_place.reset();
         if (placement_title == 0) {
             PutSlots(place, for_mode_keeping_free(SlotsOf(place))); // no title id: nothing saved
             SetScreenPlacement(place);
@@ -1510,8 +1615,20 @@ void VrUi::WatchPlacement(bool game_on) {
             if (FileUtil::ReadFileToString(true, path, text) > 0) {
                 placement_file.Parse(text);
             }
+            if (text.clear(); FileUtil::ReadFileToString(
+                                  true,
+                                  FileUtil::GetUserPath(FileUtil::UserPath::UserDir) +
+                                      kSidePanelFile,
+                                  text) > 0) {
+                side_file.Parse(text); // AzaharVR sidepanel
+            }
         }
-        const auto saved = placement_file.Get(placement_title);
+        side_place = side_file.Get(placement_title);
+        auto saved = placement_file.Get(placement_title);
+        if (const auto* rt = GetRuntime(); rt && saved && !rt->local_origin.Measuring() &&
+                                           !placement_file.FromEyes(placement_title)) {
+            saved = Rig::FromFloor(*saved, rt->local_origin.Raise()); // AzaharVR pcfloor
+        }
         const Rig::Slots slots = for_mode_keeping_free(saved.value_or(Rig::Slots{}));
         PutSlots(place, slots);
         SetScreenPlacement(place);
@@ -1550,7 +1667,10 @@ void VrUi::SavePlacement(const char* why) {
         return;
     }
     const Rig::Slots slots = SlotsOf(GetScreenPlacement());
-    placement_file.Set(placement_title, slots);
+    // AzaharVR pcfloor: "eyes" once this session's origin is measured.
+    const auto* rt = GetRuntime();
+    placement_file.Set(placement_title, slots,
+                       Common::FrameProduct::kPc && rt && !rt->local_origin.Measuring());
     WritePlacementFile();
     LogSlots(why, slots);
 }
@@ -1793,19 +1913,24 @@ static void SampleFoveationGaze(Runtime& rt, const FrameInfo& info, Input::Actio
     static std::chrono::steady_clock::time_point last_log{};
     static uint32_t logged_samples = 0, logged_valid = 0;
     const bool available = g_available.load(std::memory_order_relaxed);
-    const bool full_mode = Settings::values.vr_immersive_mode.GetValue() >= 2;
-    const int level = full_mode ? VideoCore::Foveation::EffectiveLevel(
-                                      Settings::values.vr_foveated_rendering.GetValue(), available)
-                                : 0;
-    const bool wanted = level > 0 && available;
+    const int level = VideoCore::Foveation::EffectiveLevel(
+        Settings::values.vr_foveated_rendering.GetValue(), available);
+    const bool foveation_wanted = level > 0 && available;
+    const bool other_gaze_wanted =
+        available &&
+        (Settings::values.vr_eye_tracked_convergence.GetValue() ||
+         Settings::values.vr_gaze_dim_secondary.GetValue() ||
+         Settings::values.vr_bottom_screen_reticle.GetValue() == 4u);
+    const bool wanted = foveation_wanted || other_gaze_wanted;
+    g_wanted.store(foveation_wanted, std::memory_order_relaxed);
     if (last_wanted < 0 ? wanted : (wanted != (last_wanted != 0))) {
         last_wanted = wanted ? 1 : 0;
-        g_wanted.store(wanted, std::memory_order_relaxed);
         if (!wanted) {
             g_valid.store(false, std::memory_order_relaxed);
+            g_top_valid.store(false, std::memory_order_relaxed);
         }
-        LOG_INFO(Frontend, "xr: foveation gaze {}: eye gaze interaction {}, eye tracked foveation {}",
-                 wanted ? "on" : "off",
+        LOG_INFO(Frontend, "xr: eye gaze {}: foveation {}, eye gaze interaction {}, eye tracked foveation {}",
+                 wanted ? "on" : "off", foveation_wanted ? "on" : "off",
                  rt.HasExtension("XR_EXT_eye_gaze_interaction") ? "enabled" : "not enabled",
                  rt.HasExtension("XR_META_foveation_eye_tracked") ? "enabled" : "not enabled");
     }
@@ -1871,6 +1996,17 @@ void VrUi::Frame(Runtime& rt, const FrameInfo& info, std::vector<Quad>& layers) 
         Immersive::SetBottomFocused(false);
     }
     WatchPlacement(info.game_on); // AzaharFrame move
+    rt.pokedaisy_layer.SetSidePanelPlace(side_place); // AzaharVR sidepanel: the menu open too
+    if (const auto plan = Optimize::TakePlan()) { // AzaharVR: Optimize's result, applied here
+        MenuPanel::Host apply_host;
+        apply_host.request = [this](const MenuRequest& r) {
+            std::scoped_lock lock{hooks_mutex};
+            if (hooks.menu_request) {
+                hooks.menu_request(r);
+            }
+        };
+        tab_menu.ApplyOptimize(*plan, apply_host);
+    }
     if (camera_switch.Due(info.display_time)) { // AzaharFrame kiucam
         SwitchCamera(camera_switch.View());
     }
@@ -1937,6 +2073,12 @@ void VrUi::Frame(Runtime& rt, const FrameInfo& info, std::vector<Quad>& layers) 
     }
     bridge.pc().SetScheme(controller_scheme);
     tab_menu.scheme = controller_scheme; // AzaharVR: Edit Controls listens as the game reads
+    // AzaharVR scframe: a Steam Controller (2026) presses the Frame controls themselves, so
+    // every gesture, the controls profile and Share Buttons work on it (gamepads.h
+    // AddFramePads). Before anything reads `in`: the latch and the menus' filters see it too.
+    if (have_input && controller_scheme == Input::ControllerScheme::Frame) {
+        Input::Devices::Hub().AddFramePads(in);
+    }
     if (have_input) {
         bridge.pc().Normalize(in); // AzaharVR: nothing with the Frame's scheme
         mode_latch.Filter(in); // the chord that made this session stays away until let go
@@ -2044,7 +2186,7 @@ void VrUi::Frame(Runtime& rt, const FrameInfo& info, std::vector<Quad>& layers) 
             window.shown = false; // AzaharFrame tabmenu: the menu, no help or buttons beside it
         } else if (mirror.Enabled()) {
             const std::size_t dim = where == Vis::Where::Menu && dim_chain.has_image &&
-                                            info.should_render
+                                            info.should_render && DimOverBackground()
                                         ? 1
                                         : 0;
             window.shown = layers.size() > layers_before + dim;
@@ -2056,6 +2198,16 @@ void VrUi::Frame(Runtime& rt, const FrameInfo& info, std::vector<Quad>& layers) 
             window.pose = picker_pose;
             window.width = kPickerWidth;
             window.height = kPickerHeight;
+        }
+    }
+    // AzaharVR statsmenu: the menu's panel (Azahar's window when that is the menu): the stats In
+    // Front show beside it. Not the game's keyboard or Move Screens.
+    if (where == Vis::Where::Menu && menu_shown && !move_screens_mode &&
+        !(swkbd_shown && swkbd_first)) {
+        if (!menu_window && tab_menu.IsOpen()) {
+            window.menu = {true, tab_menu.Pose(), tab_menu.Width(), tab_menu.Height()};
+        } else if (menu_window && window.shown) {
+            window.menu = {true, window.pose, window.width, window.height};
         }
     }
     Input::InputFrame vis_in = in; // AzaharFrame polish: the reticle's controller has no beam
@@ -2203,12 +2355,13 @@ void VrUi::PlaceWristScreen(const FrameInfo& info, const Input::InputFrame& in) 
         wrist_hand_seen = info.display_time;
     }
     constexpr int64_t kNoHandNs = 2'000'000'000;
+    const bool hand_there = wrist_hand_seen != 0 && info.display_time - wrist_hand_seen < kNoHandNs;
     const bool is_wrist_setting =
-        Settings::RunningGraphics().screen_layout.GetValue() == Rig::kLayoutWrist;
+        Settings::RunningGraphics().screen_layout.GetValue() == Rig::kLayoutWrist ||
+        Common::FrameWay::BottomOnWrist();
     const bool layout_wrist =
         !Kiu::FirstPerson::AngelsAim() &&
-        (is_wrist_setting || (!screen_view.bottom_focus() && Immersive::Engaged())) &&
-        wrist_hand_seen != 0 && info.display_time - wrist_hand_seen < kNoHandNs;
+        (is_wrist_setting || (!screen_view.bottom_focus() && Immersive::Engaged())) && hand_there;
     Immersive::SetWristLayout(layout_wrist);
     const bool wanted =
         head_view.valid &&
@@ -2230,9 +2383,10 @@ void VrUi::PlaceWristScreen(const FrameInfo& info, const Input::InputFrame& in) 
     const bool beside_stats = hand == Input::Hand::Left && visuals.StatsOnWrist();
     // AzaharFrame kiu140: past Pit's Arm, where it was drawn on that hand last frame.
     Vis::WristAt at =
-        Vis::WristAtFor(start.angle_deg, layout_wrist
-                                             ? Settings::values.vr_wrist_screen_along.GetValue()
-                                             : Settings::values.vr_kiu_wrist_along.GetValue());
+        Vis::WristAtFor(start.angle_deg,
+                        layout_wrist
+                            ? Vis::WristAlongFromArm(Settings::values.vr_wrist_screen_arm.GetValue())
+                            : Settings::values.vr_kiu_wrist_along.GetValue());
     if (float radius = 0.0f;
         pit_arm_hand == Input::HandIndex(hand) &&
         visuals.PitForearm(Input::HandIndex(hand), &at.wrist, &at.elbow, &radius)) {
@@ -2251,7 +2405,8 @@ void VrUi::PlaceWristScreen(const FrameInfo& info, const Input::InputFrame& in) 
         Kiu::Powers::SetHands({off.active, off.aim, aiming.active, aiming.aim});
     }
     wrist_wanted = wanted; // AzaharFrame kiupanel
-    Immersive::SetWristScreen(w.shown, ToXr(w.pose), {wrist_w, wrist_h}, info.display_time);
+    Immersive::SetWristScreen(w.shown, ToXr(w.pose), {wrist_w, wrist_h}, info.display_time,
+                              hand_there);
     if (w.changed && wrist_logs < 200) {
         wrist_logs++;
         const Input::Vec3f to = Input::Normalized(ToInput(head_view.head).position - w.pose.position);
@@ -2273,7 +2428,7 @@ void VrUi::PlaceWristScreen(const FrameInfo& info, const Input::InputFrame& in) 
     }
 }
 
-void VrUi::GameFrame(Runtime& rt, const FrameInfo& info, const Input::InputFrame& in,
+void VrUi::GameFrame(Runtime& rt, const FrameInfo& info, const Input::InputFrame& input,
                      bool have_input, std::vector<Quad>& layers) {
     if (!have_input || !info.screens_live) {
         Immersive::SetWristLayout(false); // AzaharVR: Screen Layout: Wrist: Stacked's place
@@ -2289,6 +2444,9 @@ void VrUi::GameFrame(Runtime& rt, const FrameInfo& info, const Input::InputFrame
         Kiu::SetWanted(false, false);
         return;
     }
+    // AzaharVR sidepanel: without the grip and the stick that hold the Side Panel, for all below.
+    Input::InputFrame in = input;
+    HoldSidePanel(rt, info, in);
     PlaceWristScreen(info, in); // AzaharFrame kiuwrist, before the screens are asked for
     ScreenPlacement place = GetScreenPlacement();
     // The screens where they are drawn this frame (immersive.cpp) are the two slots (main,
@@ -2313,9 +2471,26 @@ void VrUi::GameFrame(Runtime& rt, const FrameInfo& info, const Input::InputFrame
     panels.bottom_toggle_enabled = managed;
     // AzaharFrame kiuwrist: the wrist screen is touched, never grabbed (it goes with the hand).
     // AzaharVR ds-follow3d: when swapped, the top screen occupies the Secondary (wrist) slot.
-    panels.bottom_fixed = shown.bottom_on_wrist && !screen_view.bottom_focus();
+    // AzaharVR: nor is the pause panel, and a pull that ends the pause is no shot while it's held.
+    panels.bottom_fixed =
+        (shown.bottom_on_wrist || shown.pause_panel) && !screen_view.bottom_focus();
     panels.top_fixed = shown.bottom_on_wrist && screen_view.bottom_focus();
     panels.no_drag = shown.screens_fixed; // AzaharFrame kiu1s
+    // AzaharVR: a page of the game's in Angel's Aim: the beam and its dot on the top screen too.
+    const bool page = Common::FrameWay::PageOnOneScreen(); // as on the big screen
+    panels.top_dot = Common::FrameWay::HasWays() && !Common::FrameWay::OnScreen() && !page &&
+                     Immersive::GameMenu() && !Kiu::FirstPerson::LessonFilm() &&
+                     !Kiu::FirstPerson::Cutscene();
+    if ((Common::FrameWay::BottomOnWrist() || page) && !screen_view.bottom_focus()) { // AzaharVR
+        const Common::FrameWay::Picture picture = Common::FrameWay::OnView();
+        panels.top_touch = picture.parts
+                               ? Common::FrameWay::g_hooks.point.load(std::memory_order_acquire)
+                               : nullptr;
+        panels.pulls_only_touch = picture.page != Common::FrameWay::kNoPage;
+    }
+    if (shown.pause_panel && VideoCore::KiuMenu::g_live.Panel()) { // AzaharVR
+        panels.bottom_touch = Common::FrameWay::g_hooks.point.load(std::memory_order_acquire);
+    }
     // AzaharFrame statspos: the beam stops at the stats in front of the screens; the stats are
     // never placed behind the screens as drawn, the immersive one too.
     panels.occluder = visuals.StatsOccluder();
@@ -2465,6 +2640,7 @@ void VrUi::GameFrame(Runtime& rt, const FrameInfo& info, const Input::InputFrame
     Input::GyroAimFrame gyro_aim_frame;
     int gyro_aim_hand = -1; // its controller (not the headset), while on
     Input::LightGunTarget aim_hit; // AzaharFrame kiuaim2: Direct Aim's ray on the top screen
+    const bool points = Common::FrameWay::PointsOnScreen(); // AzaharVR: no aim to hold there either
     {
         gyro_aim_frame.mode = GetCoreCapabilities().has_gyro
                                   ? Input::GyroAimModeFrom(Settings::values.vr_gyro_aim.GetValue())
@@ -2545,7 +2721,7 @@ void VrUi::GameFrame(Runtime& rt, const FrameInfo& info, const Input::InputFrame
                 const bool lock =
                     Settings::values.vr_light_gun_lock.GetValue() && !gyro_aim_frame.clutch &&
                     !Immersive::GameMenu() && // AzaharFrame kiu1s: no aim to hold, it points
-                    !shown.pause_panel;
+                    !shown.pause_panel && !points;
                 if (hand.active) {
                     // AzaharFrame kiuinteg: along the weapon's own axis as held (the owner's
                     // option A), or the controller's line with AZAHARFRAME_ANGELS_AIM_RAY=hand.
@@ -2556,6 +2732,9 @@ void VrUi::GameFrame(Runtime& rt, const FrameInfo& info, const Input::InputFrame
                             Common::FrameTestSwitches::Value(Input::kAimRaySwitch)));
                     aim_hit = lock ? Input::LockedTargetFor(ray, panels.top)
                                    : Input::LightGunTargetFor(ray, panels.top, &panels.bottom);
+                }
+                if (Common::FrameWay::g_now.no_beam.load(std::memory_order_relaxed)) { // AzaharVR
+                    aim_hit = {};
                 }
                 Input::LockAim(game_in, gyro_aim_hand, lock && panels.top.visible);
                 const bool resting = aim_hit.valid && aim_hit.resting;
@@ -2629,6 +2808,10 @@ void VrUi::GameFrame(Runtime& rt, const FrameInfo& info, const Input::InputFrame
             check_flow.Stop();
             LOG_INFO(Frontend, "xr: Check Aim: stopped (Direct Aim is off)");
         }
+        if (check_flow.active() && Kiu::FirstPerson::Aim6DofOn()) { // AzaharVR
+            check_flow.Stop();
+            LOG_INFO(Frontend, "xr: Check Aim: stopped (Angel's Aim is on)");
+        }
         if (check_flow.active()) {
             gyro_aim_frame.checking = true;
             float trigger = 0.0f;
@@ -2684,8 +2867,11 @@ void VrUi::GameFrame(Runtime& rt, const FrameInfo& info, const Input::InputFrame
                                      Vis::AimTargetSize(panels.top.width_m));
             }
         }
-        gyro_aim_frame.target =
-            gyro_aim_frame.checking ? aim_hit : Input::ApplyAimMap(aim_map, aim_hit);
+        // AzaharVR: an app with ways has no Check Aim, so a file that got there is not used either
+        // (nobody could reset it).
+        gyro_aim_frame.target = gyro_aim_frame.checking || Common::FrameWay::HasWays()
+                                    ? aim_hit
+                                    : Input::ApplyAimMap(aim_map, aim_hit);
     }
     {
         Input::ReticleHand source =
@@ -2696,14 +2882,16 @@ void VrUi::GameFrame(Runtime& rt, const FrameInfo& info, const Input::InputFrame
         const int rs = static_cast<int>(source);
         if (rs != reticle_hand_logged) {
             reticle_hand_logged = rs;
-            static constexpr const char* kNames[] = {"off", "left", "right", "headset"};
-            LOG_INFO(Frontend, "xr: Bottom Screen Reticle: {}", kNames[rs & 3]);
+            static constexpr const char* kNames[] = {"off", "left", "right", "headset", "eye_gaze"};
+            LOG_INFO(Frontend, "xr: Bottom Screen Reticle: {}",
+                     kNames[std::clamp(rs, 0, 4)]);
             if (source != Input::ReticleHand::Off &&
                 !Settings::values.vr_hint_reticle_shown.GetValue()) {
                 // Once per install: what the controller does now.
                 Settings::values.vr_hint_reticle_shown.SetValue(true);
-                ShowToastText(source == Input::ReticleHand::Headset ? Input::kReticleHeadHint
-                                                                    : Input::kReticleHint,
+                ShowToastText(source == Input::ReticleHand::EyeGaze   ? Input::kReticleEyeGazeHint
+                              : source == Input::ReticleHand::Headset ? Input::kReticleHeadHint
+                                                                      : Input::kReticleHint,
                               ToastTime::Long); // AzaharFrame ui3
                 SaveVrSettingSoon();
             }
@@ -2712,7 +2900,52 @@ void VrUi::GameFrame(Runtime& rt, const FrameInfo& info, const Input::InputFrame
             reticle.Rezero();
         }
         const int rh = Input::ReticleHandIndex(source);
-        if (source != Input::ReticleHand::Off) {
+        if (source == Input::ReticleHand::EyeGaze) {
+            reticle.Reset();
+            const ViewPose head_view = LatestViewPose();
+            float tx = 0.0f, ty = 0.0f;
+            bool on_bottom = false;
+            if (head_view.valid && panels.bottom.visible &&
+                VideoCore::Gaze::Tangents(tx, ty)) {
+                const Input::Posef hp = ToInput(head_view.head);
+                const Input::Ray gaze_ray{
+                    hp.position,
+                    Input::Rotate(hp.orientation, Input::Normalized(Input::Vec3f{tx, ty, -1.0f}))};
+                const Input::QuadHit hit = Input::IntersectQuad(gaze_ray, panels.bottom);
+                if (hit.on_plane && hit.u >= -0.05f && hit.u <= 1.05f && hit.v >= -0.05f &&
+                    hit.v <= 1.05f) {
+                    eye_reticle_pt = {std::clamp(hit.u, 0.0f, 1.0f),
+                                      std::clamp(hit.v, 0.0f, 1.0f)};
+                    eye_reticle_seen_ns = in.time_ns;
+                    on_bottom = true;
+                }
+            }
+            // Brief 150 ms blink hold while actively touching so a blink mid-click never drops.
+            constexpr int64_t kBlinkHoldNs = 150'000'000;
+            const bool recent =
+                eye_reticle_seen_ns > 0 && (in.time_ns - eye_reticle_seen_ns) <= kBlinkHoldNs;
+            const bool active = on_bottom || (eye_reticle_down && recent);
+            if (active) {
+                const float press = std::max({game_in.hand[0].trigger, game_in.hand[1].trigger,
+                                              game_in.hand[0].trackpad_force,
+                                              game_in.hand[1].trackpad_force});
+                if (!eye_reticle_down && press >= Input::BottomScreenReticle::kTriggerPress) {
+                    eye_reticle_down = true;
+                } else if (eye_reticle_down &&
+                           press <= Input::BottomScreenReticle::kTriggerRelease) {
+                    eye_reticle_down = false;
+                }
+                reticle_sample = {true, eye_reticle_pt, eye_reticle_down};
+                // Swallow triggers only while actually gazing at the bottom screen so in-game
+                // triggers remain free when looking at the top screen.
+                for (Input::HandInput& hand : game_in.hand) {
+                    hand.trigger = 0.0f;
+                }
+            } else {
+                eye_reticle_down = false;
+            }
+        } else if (source != Input::ReticleHand::Off) {
+            eye_reticle_down = false;
             const ViewPose head_view = LatestViewPose();
             const Input::Quatf head = ToInput(head_view.head).orientation;
             Input::ReticleAim aim =
@@ -2863,6 +3096,7 @@ void VrUi::GameFrame(Runtime& rt, const FrameInfo& info, const Input::InputFrame
         .first_person = Kiu::FirstPerson::On(),
         .battle = Kiu::FirstPerson::Battle(),
         .cutscene = Kiu::FirstPerson::Cutscene(),
+        .only_seen = Kiu::FirstPerson::OnlySeen(), // AzaharVR
         .paused = Kiu::CameraTap::g_ui.paused.load(std::memory_order_relaxed),
         .game_menu = Kiu::CameraTap::g_ui.menu.load(std::memory_order_relaxed),
         .swapped = screen_view.bottom_focus(),
@@ -2870,6 +3104,8 @@ void VrUi::GameFrame(Runtime& rt, const FrameInfo& info, const Input::InputFrame
     if (bridge.pc().active()) {
         bridge.pc().SetAngelsAim(tap_now.first_person, Kiu::CameraTap::IsR3(tap_now));
     }
+    gyro_aim_frame.kiu_dodge = tap_now.first_person && tap_now.battle && !tap_now.cutscene &&
+                               !tap_now.only_seen && !tap_now.paused && !tap_now.game_menu;
     // AzaharFrame pads: the other gamepads play too (the raw `in` tells Steam's echo of the Frame).
     Input::Devices::Hub().SetFlatDriver(-1); // AzaharFrame qtfit: no Flat driver in VR
     const Input::MapperOutput& out =
@@ -3055,8 +3291,8 @@ void VrUi::GameFrame(Runtime& rt, const FrameInfo& info, const Input::InputFrame
                               weapon_shown, aim_hit);
         if (gyro_aim_frame.checking) {
             beam = {Input::LaserSight(gyro_aim_frame.mode, true, aim_hit), true};
-        } else if ((gyro_aim_frame.clutch || Immersive::GameMenu() ||
-                    shown.pause_panel) && // AzaharFrame kiu1s
+        } else if ((gyro_aim_frame.clutch || Immersive::GameMenu() || shown.pause_panel ||
+                    points) && // AzaharFrame kiu1s
                    gyro_aim_frame.mode == Input::GyroAimMode::LightGun) {
             beam = {}; // AzaharFrame kiuaim3: aim freed: the usual beam, to point anywhere
         }

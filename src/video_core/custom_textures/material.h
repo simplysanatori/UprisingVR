@@ -71,6 +71,9 @@ public:
         return static_cast<u32>(levels.size());
     }
 
+    /// AzaharVR: level 0 as RGBA8, rows as they are uploaded. False: a format without a decoder.
+    [[nodiscard]] bool CopyPixels(std::vector<u8>& rgba) const;
+
     /// AzaharFrame: the pixel data of one stored mip level
     [[nodiscard]] std::span<const u8> LevelData(u32 level) const noexcept {
         const CustomLevel& info = levels[level];

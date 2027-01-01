@@ -1,0 +1,11 @@
+// tests/menus.cpp kSeen: what a part of one_screen/menus/layouts_results.cpp was seen to fill on
+// the game's screen: {page, part, {x0, y0, x1, y1}},
+{"rewards", "picture", {79, 59, 324, 185}}, {"rewards", "name", {27, 191, 372, 224}},
+    {"rewards", "seal", {-1, 85, 128, 215}}, {"rewards", "card", {8, -1, 311, 120}},
+    {"rewards", "convert", {17, 167, 146, 235}}, {"rewards", "take", {173, 203, 302, 235}},
+    {"bossover", "title", {72, 54, 327, 86}}, {"bossover", "strip", {154, 118, 400, 207}},
+    {"bossover", "words", {17, 148, 315, 226}}, {"bossclear", "banner", {0, 88, 319, 213}},
+    {"bossclear2", "banner", {0, 88, 319, 213}}, {"bossclear3", "banner", {0, 88, 319, 213}},
+    {"delete", "window", {-2, 7, 322, 232}},
+{"midstage", "head", {8, 15, 152, 32}},
+{"midstage", "lines", {60, 108, 250, 215}},

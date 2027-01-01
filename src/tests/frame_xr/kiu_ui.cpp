@@ -603,6 +603,31 @@ TEST_CASE("Kid Icarus UI: the panels' layer is kept while the view is on", "[fra
     CHECK_FALSE(PausePanelShown(true, true));
 }
 
+TEST_CASE("Kid Icarus UI: the panel of the buttons the bottom screen alone has",
+          "[frame_xr][kiu1s]") {
+    using namespace FirstPerson;
+    using enum ButtonsPanel;
+    CHECK(ButtonsPanelFor(false, false, Ui::kMenuHub, false, false) == Hub);
+    for (const int menu : {Ui::kNoMenu, 0, 2, 4, Ui::kMenuCauldron, 13, 51}) { // both screens
+        CHECK(ButtonsPanelFor(false, false, menu, false, false) == None);
+    }
+    CHECK(ButtonsPanelFor(false, true, Ui::kNoMenu, false, false) == None); // the battle goes on
+    CHECK(ButtonsPanelFor(false, true, Ui::kNoMenu, true, false) == Pause);
+    CHECK(ButtonsPanelFor(false, true, Ui::kNoMenu, true, true) == Away);
+    CHECK(ButtonsPanelFor(false, true, Ui::kNoMenu, false, true) == None);
+    // A battle that isn't a chapter's: never without its bottom screen.
+    CHECK(ButtonsPanelFor(false, true, Ui::kNoMenu, false, false, true) == Below);
+    CHECK(ButtonsPanelFor(false, true, Ui::kNoMenu, true, false, true) == Pause);
+    CHECK(ButtonsPanelFor(true, true, Ui::kNoMenu, false, false, true) == None);
+    CHECK(ButtonsPanelFor(true, false, Ui::kMenuHub, false, false) == None); // on the wrist already
+    CHECK(ButtonsPanelFor(true, true, Ui::kNoMenu, true, false) == None);
+
+    CHECK(PanelDownDeg(Pause) == kPauseDownDeg);
+    for (const ButtonsPanel low : {Hub, Away}) { // under the hub's words, out of the middle
+        CHECK(PanelDownDeg(low) - 0.5f * PanelHighDeg(kPauseWidthDeg, 320.0f / 240.0f) > 11.0f);
+    }
+}
+
 TEST_CASE("Kid Icarus UI: no weapon in the hand in the game's menus", "[frame_xr][kiu1s]") {
     using namespace FirstPerson;
     CHECK(WeaponHiddenFor(3, false));             // the goddess's room
@@ -660,4 +685,53 @@ TEST_CASE("Kid Icarus UI: the portraits' setting, its switch, and the words that
     CHECK(LayerFor(PortraitsFor(false, true, true, false), false) == PortraitState::Off);
     CHECK(BottomAlphaFor(50) == 0.5f);
     CHECK(BottomAlphaFor(5) == 0.2f);
+}
+
+TEST_CASE("Kid Icarus UI: Midstage Loading by the game's own flag", "[frame_xr][kiutip]") {
+    constexpr uint32_t kObject = 0x14A132B8, kDialog = kObject + Ui::kDialogsContext;
+    Memory m;
+    CHECK_FALSE(Ui::MidstageLoading(m));
+    m.words = {{Ui::kDialogs, kObject},
+               {kDialog + Ui::kWide, 400},
+               {kDialog + Ui::kHigh, 240},
+               {kDialog + Ui::kDialogsFlags, 3}}; // eleven states, title to results: 1 or 3
+    CHECK_FALSE(Ui::MidstageLoading(m));
+    m.words[kDialog + Ui::kDialogsFlags] = Ui::kDialogsLoading | 3;
+    CHECK(Ui::MidstageLoading(m));
+    m.words[kDialog + Ui::kWide] = 320; // the bottom screen's pass
+    CHECK(Ui::MidstageLoading(m));
+    m.words[kDialog + Ui::kDialogsFlags] = Ui::kDialogsLoading; // not drawn
+    CHECK_FALSE(Ui::MidstageLoading(m));
+    m.words[kDialog + Ui::kDialogsFlags] = 0xFFFFFFFF;
+    m.words[kDialog + Ui::kWide] = 0; // no context there
+    CHECK_FALSE(Ui::MidstageLoading(m));
+    m.words[Ui::kDialogs] = 0x00CEEA1C;
+    CHECK_FALSE(Ui::MidstageLoading(m));
+}
+
+TEST_CASE("Kid Icarus UI: a box to answer outside a battle", "[frame_xr][kiu1s]") {
+    constexpr uint32_t kObject = 0x14A132B8, kDialog = kObject + Ui::kDialogsContext;
+    Memory m;
+    m.words = {{Ui::kDialogs, kObject}, {kDialog + Ui::kWide, 320}, {kDialog + Ui::kHigh, 240}};
+    const auto asks = [&](uint32_t flags) {
+        m.words[kDialog + Ui::kDialogsFlags] = flags;
+        return Ui::DialogsDraw(m, Ui::kDialogsAsk);
+    };
+    CHECK(asks(0x2101407)); // before the title, without a save
+    CHECK_FALSE(asks(0x2000003));
+    CHECK_FALSE(asks(1)); // the title
+
+    Ui::AsksOutside s;
+    CHECK_FALSE(s.Update(false, false));
+    CHECK(s.Update(true, false));
+    for (int i = 1; i < Ui::AsksOutside::kStays; ++i) {
+        CHECK(s.Update(false, false)); // to the next one, or the title
+        CHECK(s.On());
+    }
+    CHECK_FALSE(s.Update(false, false));
+    CHECK_FALSE(s.On());
+    CHECK(s.Update(true, false));
+    CHECK_FALSE(s.Update(false, true)); // a battle begins
+    CHECK_FALSE(s.Update(true, true));  // the pause's question
+    CHECK_FALSE(s.Update(false, false));
 }

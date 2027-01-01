@@ -1,0 +1,83 @@
+# A v* tag builds every platform and puts the Steam Frame, Linux and Windows files with a SHA256SUMS in
+# a DRAFT release, which I write the notes for and publish by hand. The unsigned APKs stay artifacts of
+# the run: I sign them here and add them, and their lines in SHA256SUMS, to the draft.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - id: tag
+        run: |
+          echo "$GITHUB_REF_NAME" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error ::$GITHUB_REF_NAME is not vX.Y.Z"; exit 1; }
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+  frame:
+    needs: version
+    uses: ./.github/workflows/uprising-frame.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  linux:
+    needs: version
+    uses: ./.github/workflows/uprising-linux.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  windows:
+    needs: version
+    uses: ./.github/workflows/uprising-windows.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  # The draft doesn't wait for these: they are no release files.
+  quest:
+    needs: version
+    uses: ./.github/workflows/uprising-quest.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  draft:
+    needs: [version, frame, linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: uprising-vr-linux-arm64
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: uprising-vr-linux-x86_64
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: uprising-vr-windows-x86_64
+          path: windows
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          V: ${{ needs.version.outputs.version }}
+        run: |
+          cp "windows/uprising-vr-$V-windows-x86_64.zip" dist/
+          cd dist
+          FILES=("uprising-vr-$V-linux-arm64.tar.gz" "uprising-vr-$V-framedrop-linux-arm64.zip" uprising-vr.framedrop.json
+                 "uprising-vr-$V-linux-x86_64.tar.gz" "uprising-vr-$V-windows-x86_64.zip")
+          for f in "${FILES[@]}"; do [ -s "$f" ] || { echo "::error ::$f is missing"; exit 1; }; done
+          [ "$(find . -type f | wc -l)" = "${#FILES[@]}" ] || { echo "::error ::more files than a release has"; ls -R; exit 1; }
+          sha256sum "${FILES[@]}" > SHA256SUMS
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "::error ::$GITHUB_REF_NAME has a release already"; exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Uprising VR $V" --notes "" "${FILES[@]}" SHA256SUMS

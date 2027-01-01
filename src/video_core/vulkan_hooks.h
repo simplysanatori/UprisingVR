@@ -47,8 +47,9 @@ public:
     virtual bool OwnsDevice(VkDevice device) const = 0;
 };
 
-/// The three game screens as the XR output sees them.
-enum class XrScreen : uint32_t { TopLeft = 0, TopRight = 1, Bottom = 2, Count = 3 };
+/// The three game screens as the XR output sees them. AzaharVR: and a battle's 2D by itself
+/// (kiu_hud_apart.h), where a program asks for it.
+enum class XrScreen : uint32_t { TopLeft = 0, TopRight = 1, Bottom = 2, Hud = 3, Count = 4 };
 
 class XrScreenSink {
 public:

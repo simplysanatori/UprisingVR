@@ -8,6 +8,7 @@
 
 #ifdef AZAHARVR_PC
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -34,7 +35,8 @@ std::string WriteAstcKtx(const std::string& name, u32 size, const u8 rgba[4]) {
     REQUIRE(!file.empty());
     const auto path = std::filesystem::temp_directory_path() / name;
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+    out.write(reinterpret_cast<const char*>(file.data()),
+              static_cast<std::streamsize>(file.size()));
     return path.string();
 }
 
@@ -84,6 +86,19 @@ TEST_CASE("Custom textures: an ASTC pack is decoded to RGBA8 for a GPU that cann
     REQUIRE(kept.IsLoaded());
     CHECK(kept.format == VideoCore::CustomPixelFormat::ASTC4);
     CHECK(kept.LevelData(0).size() == (16 / 4) * (16 / 4) * 16);
+
+    // What is painted on is decoded whatever the GPU samples
+    std::vector<u8> pixels;
+    REQUIRE(kept.CopyPixels(pixels));
+    REQUIRE(pixels.size() == 16 * 16 * 4);
+    CHECK(kept.format == VideoCore::CustomPixelFormat::ASTC4);
+    for (std::size_t i = 0; i < pixels.size(); i++) {
+        CHECK(std::abs(static_cast<int>(pixels[i]) - colour[i % 4]) <= 2);
+    }
+    REQUIRE(decoded.CopyPixels(pixels));
+    CHECK(std::ranges::equal(pixels, decoded.LevelData(0)));
+    kept.format = VideoCore::CustomPixelFormat::BC7; // no decoder for it
+    CHECK_FALSE(kept.CopyPixels(pixels));
 
     std::error_code ec;
     std::filesystem::remove(path, ec);

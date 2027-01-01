@@ -3,6 +3,7 @@
 // Refer to the LICENSE.txt file included.
 
 #include <chrono>
+#include <filesystem>
 #include <mutex>
 
 #include <boost/container/static_vector.hpp>
@@ -17,15 +18,18 @@
 #include "core/loader/loader.h"
 #include "video_core/pica/shader_setup.h"
 #include "video_core/renderer_vulkan/pica_to_vk.h"
+#include "video_core/renderer_vulkan/vk_cache_pieces.h"
 #include "video_core/renderer_vulkan/vk_descriptor_update_queue.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "video_core/renderer_vulkan/vk_prepare.h"
 #include "video_core/renderer_vulkan/vk_render_manager.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
 #include "video_core/shader/generator/spv_fs_shader_gen.h"
+#include "video_core/shader/generator/used_program.h"
 #include "video_core/vr_cache_save.h" // AzaharFrame flash3
 
 using namespace Pica::Shader::Generator;
@@ -99,7 +103,10 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
           DescriptorHeap{instance, scheduler.GetMasterSemaphore(), UTILITY_BINDINGS, 32}},
       trivial_vertex_shader{
           instance, vk::ShaderStageFlagBits::eVertex,
-          GLSL::GenerateTrivialVertexShader(instance.IsShaderClipDistanceSupported(), true)} {
+          GLSL::GenerateTrivialVertexShader(
+              instance.IsShaderClipDistanceSupported(), true,
+              instance.LightingRotation() == Instance::LightRotation::Matrix,
+              g_names_by_use && instance.LightingRotation() == Instance::LightRotation::Matrix)} {
     scheduler.RegisterOnDispatch([this] { update_queue.Flush(); });
     profile = Pica::Shader::Profile{
         .enable_accurate_mul = false,
@@ -109,12 +116,15 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .has_custom_border_color = instance.IsCustomBorderColorSupported(),
         .has_fragment_shader_interlock = instance.IsFragmentShaderInterlockSupported(),
         .has_fragment_shader_barycentric = instance.IsFragmentShaderBarycentricSupported(),
+        .has_float16 = instance.IsShaderFloat16Supported() &&
+                       Settings::values.shaders_fast_precision.GetValue(),
         .has_blend_minmax_factor = false,
         .has_minus_one_to_one_range = false,
         .has_logic_op = !instance.NeedsLogicOpEmulation(),
         .vk_disable_spirv_optimizer = Settings::values.disable_spirv_optimizer.GetValue(),
         .vk_use_spirv_generator = Settings::values.spirv_shader_gen.GetValue(),
         .is_vulkan = true,
+        .light_matrix = instance.LightingRotation() == Instance::LightRotation::Matrix,
     };
 
     const auto& traits = instance.GetAllTraits();
@@ -157,6 +167,9 @@ PipelineCache::~PipelineCache() {
     VideoCore::PipelineCacheSave::Register(this, nullptr); // AzaharFrame flash3: no more queued
     pipeline_workers.WaitForRequests();
     shader_workers.WaitForRequests();
+    if (const std::string times = stored_builds.Text(); !times.empty()) { // AzaharVR
+        LOG_INFO(Render_Vulkan, "Stored pipelines built when they were drawn: {}", times);
+    }
     SaveDriverPipelineDiskCache();
 }
 
@@ -164,10 +177,100 @@ void PipelineCache::LoadCache(const std::atomic_bool& stop_loading,
                               const VideoCore::DiskResourceLoadCallback& callback) {
     const bool flag_set = SetCacheLoadFlag(GetProgramID());
     LoadDriverPipelineDiskCache(stop_loading, callback);
+    if (g_built_at_start != UINT32_MAX) { // AzaharVR
+        LoadPieces(GetProgramID());
+    }
     LoadDiskCache(stop_loading, callback);
     if (flag_set) {
         QueueClearCacheLoadFlag(GetProgramID());
     }
+}
+
+bool PipelineCache::Prepare(u64 title_id, const ShaderList& list, const PrepareHow& how,
+                            PrepareProgress& progress) {
+    if (!Settings::values.use_disk_shader_cache || !EnsureDirectories()) {
+        return false;
+    }
+    SetProgramID(title_id);
+    const std::string all = GetPiecesDir(title_id);
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(all, ec)) {
+        if (entry.path().filename() != how.key) {
+            std::filesystem::remove_all(entry.path(), ec);
+        }
+    }
+    disk_caches.clear();
+    curr_disk_cache = disk_caches.emplace_back(std::make_shared<ShaderDiskCache>(*this, title_id));
+    if (!curr_disk_cache->Prepare(list, how, all + how.key, progress)) {
+        return false;
+    }
+
+    // Once, with everything there: the pieces become the title's .bin. What was in it isn't kept:
+    // the store's pipelines are in the pieces too, and an older build's may never be asked for.
+    const auto start = std::chrono::steady_clock::now();
+    const vk::Device device = instance.GetDevice();
+    driver_pipeline_cache = device.createPipelineCacheUnique({});
+    LoadPieces(title_id);
+    // Out of there: nothing else is to save it.
+    const vk::UniquePipelineCache merged = std::move(driver_pipeline_cache);
+    const auto data = device.getPipelineCacheData(*merged);
+    if (!CachePieces::WriteSlowly(GetDriverCacheFile(title_id), data, progress.stop)) {
+        LOG_ERROR(Render_Vulkan, "Unable to write the prepared pipeline cache");
+        return false;
+    }
+    std::filesystem::remove_all(all, ec);
+    if (instance.IsPipelineLibraryUsed()) { // the one from before: nothing reads it any more
+        std::filesystem::remove(fmt::format("{}{:016X}-{:X}{:X}.bin", GetPipelineCacheDir(),
+                                            title_id, instance.GetVendorID(),
+                                            instance.GetDeviceID()),
+                                ec);
+    }
+    LOG_INFO(Render_Vulkan,
+             "Prepared pipeline cache for title_id={:016X} written: {} KB in {:.1f} s", title_id,
+             data.size() / 1024,
+             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    return true;
+}
+
+std::string PipelineCache::GetPiecesDir(u64 title) const {
+    return fmt::format("{}prepared-{:016X}-{:X}{:X}/", GetPipelineCacheDir(), title,
+                       instance.GetVendorID(), instance.GetDeviceID());
+}
+
+void PipelineCache::LoadPieces(u64 title) {
+    const vk::Device device = instance.GetDevice();
+    std::scoped_lock lock{save_mutex};
+    if (!Settings::values.use_disk_shader_cache || !driver_pipeline_cache) {
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    std::size_t count = 0;
+    std::error_code ec;
+    for (const auto& folder : std::filesystem::directory_iterator(GetPiecesDir(title), ec)) {
+        for (const std::string& path : CachePieces::List(folder.path().generic_string())) {
+            const auto piece = CachePieces::Read(path);
+            if (!piece || !IsCacheValid(piece->cache)) {
+                continue;
+            }
+            try {
+                const auto cache = device.createPipelineCacheUnique(
+                    {.initialDataSize = piece->cache.size(), .pInitialData = piece->cache.data()});
+                device.mergePipelineCaches(*driver_pipeline_cache, *cache);
+                ++count;
+            } catch (const vk::SystemError& err) {
+                LOG_ERROR(Render_Vulkan, "Can't use {}: {}", path, err.what());
+            }
+        }
+    }
+    if (count == 0) {
+        return;
+    }
+    static_cast<void>(
+        device.getPipelineCacheData(*driver_pipeline_cache, &driver_cache_saved_size, nullptr));
+    LOG_INFO(
+        Render_Vulkan, "{} prepared pieces loaded in {:.0f} ms, {} KB with them", count,
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
+        driver_cache_saved_size / 1024);
 }
 
 void PipelineCache::SwitchCache(u64 title_id, const std::atomic_bool& stop_loading,
@@ -281,6 +384,12 @@ void PipelineCache::SaveDriverPipelineDiskCacheIfGrown(const char* why, u64 titl
                   size / 1024);
         return;
     }
+    // AzaharVR: with a game's prepared shaders it has far too much to be copied and written while
+    // it's played. The rest is in the store, and is saved at the end.
+    constexpr std::size_t kMostInPlay = 32 * 1024 * 1024;
+    if (g_built_at_start != UINT32_MAX && size > kMostInPlay) {
+        return;
+    }
     const auto start = std::chrono::steady_clock::now();
     const auto cache_data = device.getPipelineCacheData(*driver_pipeline_cache);
     if (!WriteDriverPipelineDiskCache(cache_data, driver_cache_title)) {
@@ -296,11 +405,17 @@ void PipelineCache::SaveDriverPipelineDiskCacheIfGrown(const char* why, u64 titl
     driver_cache_saved_size = cache_data.size();
 }
 
+std::string PipelineCache::GetDriverCacheFile(u64 title) const {
+    // AzaharVR: the driver finds nothing that was built the other way, and it can be 250 MB.
+    return fmt::format("{}{:016X}-{:X}{:X}{}.bin", GetPipelineCacheDir(), title,
+                       instance.GetVendorID(), instance.GetDeviceID(),
+                       instance.IsPipelineLibraryUsed() ? "-apart" : "");
+}
+
 bool PipelineCache::WriteDriverPipelineDiskCache(const std::vector<u8>& data, u64 title) {
     // AzaharFrame flash3: a temporary file and a rename: a crash or a kill in the middle leaves
     // the old .bin whole (it was opened with "wb", emptied first, and could be cut short).
-    const auto cache_file_path = fmt::format("{}{:016X}-{:X}{:X}.bin", GetPipelineCacheDir(),
-                                             title, instance.GetVendorID(), instance.GetDeviceID());
+    const auto cache_file_path = GetDriverCacheFile(title);
     const auto temp_path = cache_file_path + ".tmp";
     {
         FileUtil::IOFile cache_file{temp_path, "wb"};
@@ -373,12 +488,8 @@ void PipelineCache::LoadDriverPipelineDiskCache(
     }
 
     // Try to load existing pipeline cache for this game/device combination
-    const auto cache_dir = GetPipelineCacheDir();
-    const u32 vendor_id = instance.GetVendorID();
-    const u32 device_id = instance.GetDeviceID();
     const u64 program_id = GetProgramID();
-    const auto cache_file_path =
-        fmt::format("{}{:016X}-{:X}{:X}.bin", cache_dir, program_id, vendor_id, device_id);
+    const auto cache_file_path = GetDriverCacheFile(program_id);
 
     std::vector<u8> cache_data;
     FileUtil::IOFile cache_file{cache_file_path, "rb"};
@@ -429,6 +540,13 @@ void PipelineCache::SaveDriverPipelineDiskCache() {
     // file and a rename (WriteDriverPipelineDiskCache).
     const u64 program_id = driver_cache_titled ? driver_cache_title : GetProgramID();
     const vk::Device device = instance.GetDevice();
+    if (std::size_t size = 0;
+        g_built_at_start != UINT32_MAX && // AzaharVR: not all of it again for nothing
+        device.getPipelineCacheData(*driver_pipeline_cache, &size, nullptr) ==
+            vk::Result::eSuccess &&
+        size <= driver_cache_saved_size) {
+        return;
+    }
     const auto cache_data = device.getPipelineCacheData(*driver_pipeline_cache);
     if (!WriteDriverPipelineDiskCache(cache_data, program_id)) {
         return;
@@ -487,6 +605,13 @@ void PipelineCache::SwitchDiskCache(u64 title_id, const std::atomic_bool& stop_l
     bool new_applet = is_applet(disk_caches[new_pos]->GetProgramID());
     curr_disk_cache = disk_caches[new_pos];
 
+    // AzaharVR: a queued build points into its cache
+    const auto erase = [this](auto it) {
+        pipeline_workers.WaitForRequests();
+        shader_workers.WaitForRequests();
+        return disk_caches.erase(it);
+    };
+
     if (prev_applet) {
         // If we came from an applet, clean up all other applets
         for (auto it = disk_caches.begin(); it != disk_caches.end();) {
@@ -495,7 +620,7 @@ void PipelineCache::SwitchDiskCache(u64 title_id, const std::atomic_bool& stop_l
                 it++;
                 continue;
             }
-            it = disk_caches.erase(it);
+            it = erase(it);
         }
     }
     if (!new_applet) {
@@ -505,7 +630,7 @@ void PipelineCache::SwitchDiskCache(u64 title_id, const std::atomic_bool& stop_l
                 it++;
                 continue;
             }
-            it = disk_caches.erase(it);
+            it = erase(it);
         }
     }
 }
@@ -518,11 +643,12 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
     }
 
     GraphicsPipeline* const pipeline = curr_disk_cache->GetPipeline(info);
-    if (!pipeline->IsDone() && !pipeline->TryBuild(wait_built)) {
+    if (!pipeline->IsDone() && !pipeline->TryBuild(wait_built) && !pipeline->DoneSoon()) {
+        pipeline->DrawLeftOut(); // AzaharVR
         return false;
     }
-    if (wait_built && !pipeline->IsDone()) {
-        pipeline->WaitDone();
+    if (wait_built) {
+        pipeline->FinishNow(); // AzaharVR: here, if no pipeline worker has begun it
     }
     if (pipeline->IsDone() && pipeline->Failed()) {
         return false;
@@ -559,14 +685,16 @@ void PipelineCache::RecordBind(GraphicsPipeline* pipeline, const PipelineInfo& i
                       current_depth_stencil = current_info.state.depth_stencil,
                       rasterization = info.state.rasterization,
                       depth_stencil = info.state.depth_stencil](vk::CommandBuffer cmdbuf) {
-        if (dynamic.viewport != current_dynamic.viewport || is_dirty) {
+        if (dynamic.viewport != current_dynamic.viewport ||
+            dynamic.depth_min != current_dynamic.depth_min ||
+            dynamic.depth_max != current_dynamic.depth_max || is_dirty) {
             const vk::Viewport vk_viewport = {
                 .x = static_cast<f32>(dynamic.viewport.left),
                 .y = static_cast<f32>(dynamic.viewport.top),
                 .width = static_cast<f32>(dynamic.viewport.GetWidth()),
                 .height = static_cast<f32>(dynamic.viewport.GetHeight()),
-                .minDepth = 0.f,
-                .maxDepth = 1.f,
+                .minDepth = dynamic.depth_min,
+                .maxDepth = dynamic.depth_max,
             };
             cmdbuf.setViewport(0, vk_viewport);
         }
@@ -685,6 +813,9 @@ ExtraVSConfig PipelineCache::CalcExtraConfig(const PicaVSConfig& config) {
     res.use_geometry_shader = use_geometry_shader;
     res.sanitize_mul = profile.enable_accurate_mul;
     res.separable_shader = true;
+    res.light_matrix = profile.light_matrix && !config.state.lighting_disable;
+    // AzaharVR: for GraphicsPipeline::CreateFromParts, but always, so that a stored one fits both.
+    res.outputs_by_use = g_names_by_use && !use_geometry_shader;
     res.load_flags.fill(AttribLoadFlags::Float);
 
     for (u32 i = 0; i < config.state.used_input_vertex_attributes; i++) {
@@ -745,9 +876,10 @@ void PipelineCache::UseTrivialGeometryShader() {
 }
 
 void PipelineCache::UseFragmentShader(const Pica::RegsInternal& regs,
-                                      const Pica::Shader::UserConfig& user) {
+                                      const Pica::Shader::UserConfig& user,
+                                      const Pica::Shader::FragmentSavings& savings) {
 
-    auto res = curr_disk_cache->UseFragmentShader(regs, user);
+    auto res = curr_disk_cache->UseFragmentShader(regs, user, savings);
 
     if (res.has_value()) {
         current_shaders[ProgramType::FS] = (*res).second;

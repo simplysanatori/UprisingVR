@@ -31,6 +31,8 @@ public:
     bool Ok() const;
     /// Whether the font has a glyph for `cp` (else it draws its missing-glyph box). AzaharFrame emerald
     bool HasGlyph(char32_t cp) const;
+    /// AzaharVR: draws the letters this face lacks (else FoldedText stands in). It outlives this one.
+    void SetFallback(TtfFont* other);
 
     /// Width of UTF-8 `s` at `px` pixels per em, with kerning.
     float Width(float px, const std::string& s) const;

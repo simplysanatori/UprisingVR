@@ -2,14 +2,18 @@
 // Licensed under GPLv3 or any later version
 // Refer to the license.txt file included.
 
+#include <chrono>
 #include <cmath>
+#include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include "common/frame_product.h" // AzaharVR pchelp
 #include "frame_xr/input/controller_choice.h" // AzaharVR pchelp
 #include "frame_xr/input/gamepads.h"
+#include "frame_xr/input/mapper.h" // AzaharVR scframe
 
 // AzaharFrame pads
 using Catch::Approx;
@@ -587,8 +591,146 @@ TEST_CASE("Gamepads: the touchpad for Touchpad Touch", "[frame_xr]") {
     REQUIRE(rig.hub.TouchpadDevice() == kDs4Guid);
     rig.source.State(2).touchpad.contact = true;
     REQUIRE(rig.hub.Merge(rig.frame, rig.routes, c, false).touchpad.id == kDs4Guid);
-    REQUIRE(rig.hub.Touchpad("0300000028de00000211000000000000").contact);
-    REQUIRE_FALSE(rig.hub.Touchpad("nope").present);
+    REQUIRE(rig.hub.Touchpad("0300000028de00000211000000000000").pad.contact);
+    REQUIRE_FALSE(rig.hub.Touchpad("nope").pad.present);
+}
+
+// AzaharVR input
+TEST_CASE("Gamepads: two touchpads, the left, the right or both", "[frame_xr][input]") {
+    Rig rig;
+    ControlState c;
+    const char* const kSc = "03000000de2800000213000000000000";
+    rig.source.Add(1, kSc, "Steam Controller", PadType::Unknown, kValveVendor, 0x1302, true);
+    CHECK_FALSE(rig.hub.TwoTouchpads());
+    rig.source.infos[0].touchpads = 2;
+    rig.source.State(1).touchpad_left.present = true;
+    rig.source.generation++;
+    CHECK(rig.hub.TwoTouchpads());
+    rig.source.State(1).touchpad.x = 0.75f;
+    rig.source.State(1).touchpad_left.contact = true;
+    rig.source.State(1).touchpad_left.x = 0.25f;
+    const TouchpadPick pick = rig.hub.Merge(rig.frame, rig.routes, c, false).touchpad;
+    CHECK(pick.pad.x == Approx(0.75f));
+    CHECK(pick.left.x == Approx(0.25f));
+    CHECK(pick.left.contact);
+    CHECK_FALSE(pick.recentre); // one to one unless Recentre at Edge is turned on
+    TouchpadFrame f;
+    PickTouchpads(pick, 0, TouchpadMode::Click, TouchpadMode::Touch, f); // Left
+    CHECK_FALSE(f.pad.present);
+    CHECK(f.left_pad.present);
+    CHECK(f.left_mode == TouchpadMode::Click); // the Touchpad row is the one chosen
+    PickTouchpads(pick, 1, TouchpadMode::Click, TouchpadMode::Touch, f); // Right
+    CHECK(f.pad.present);
+    CHECK_FALSE(f.left_pad.present);
+    CHECK(f.mode == TouchpadMode::Click);
+    PickTouchpads(pick, 2, TouchpadMode::Click, TouchpadMode::Touch, f); // Both, each its own
+    CHECK(f.pad.present);
+    CHECK(f.left_pad.present);
+    CHECK(f.mode == TouchpadMode::Click);
+    CHECK(f.left_mode == TouchpadMode::Touch);
+    // One pad: whatever the choice was for another controller.
+    TouchpadPick one = pick;
+    one.left = {};
+    PickTouchpads(one, 0, TouchpadMode::Touch, TouchpadMode::Click, f);
+    CHECK(f.pad.present);
+    CHECK_FALSE(f.left_pad.present);
+}
+
+TEST_CASE("Gamepads: from the pads to the Secondary Screen, one to one", "[frame_xr][input]") {
+    // SDL's samples through the hub, Touchpad Side and the touch, as InputBridge has them.
+    for (const uint32_t side : {0u, 1u, 2u}) {
+        for (const bool left : {true, false}) {
+            Rig rig;
+            ControlState c;
+            rig.source.Add(1, "03000000de2800000213000000000000", "Steam Controller",
+                           PadType::Unknown, kValveVendor, 0x1302, true);
+            rig.source.infos[0].touchpads = 2;
+            rig.source.State(1).touchpad_left.present = true;
+            TouchpadTouch touch;
+            int64_t now = 1'000'000'000;
+            const auto step = [&] {
+                TouchpadFrame f;
+                PickTouchpads(rig.hub.Merge(rig.frame, rig.routes, c, false).touchpad, side,
+                              TouchpadMode::Touch, TouchpadMode::Touch, f);
+                f.bottom_visible = true;
+                f.time_ns = now += 8'000'000;
+                return touch.Update(f);
+            };
+            step(); // nothing down at the start
+            auto& state = rig.source.State(1);
+            auto& finger = left ? state.touchpad_left : state.touchpad;
+            const bool chosen = side == 2 || side == (left ? 0u : 1u);
+            finger.contact = true;
+            bool first = true;
+            for (const auto& [x, y] : {std::pair{0.5f, 0.5f}, {0.0f, 0.0f}, {1.0f, 0.0f},
+                                       {1.0f, 1.0f}, {0.0f, 1.0f}, {0.5f, 0.5f}}) {
+                finger.x = x;
+                finger.y = y;
+                const TouchpadResult r = step();
+                INFO("side " << side << (left ? ", left pad at " : ", right pad at ") << x << ", "
+                             << y);
+                REQUIRE(r.event_count == (chosen ? 1 : 0));
+                CHECK(r.cursor.visible == chosen);
+                if (chosen) {
+                    CHECK(r.events[0].type ==
+                          (first ? TouchEventType::Pressed : TouchEventType::Moved));
+                    CHECK(r.events[0].x == Approx(x * 320.0f).margin(0.01f));
+                    CHECK(r.events[0].y == Approx(y * 240.0f).margin(0.01f));
+                    CHECK(r.cursor.u == Approx(x).margin(0.0001f));
+                    CHECK(r.cursor.v == Approx(y).margin(0.0001f));
+                    CHECK(touch.owner() == (left ? TouchSource::PadLeft : TouchSource::Pad));
+                }
+                first = false;
+            }
+        }
+    }
+}
+
+TEST_CASE("Gamepads: each touchpad's own click", "[frame_xr][input]") {
+    using InputCommon::TouchpadClicks;
+    // SDL 3 on Valve's: its touchpad button is the left pad, Misc 2 the right one.
+    CHECK(TouchpadClicks(2, 0x28de, true, false).left);
+    CHECK_FALSE(TouchpadClicks(2, 0x28de, true, false).right);
+    CHECK(TouchpadClicks(2, 0x28de, false, true).right);
+    CHECK_FALSE(TouchpadClicks(2, 0x28de, false, true).left);
+    // One pad (a DualSense): the touchpad button; Misc 2 is something else.
+    CHECK(TouchpadClicks(1, 0x054c, true, false).right);
+    CHECK_FALSE(TouchpadClicks(1, 0x054c, false, true).right);
+    CHECK_FALSE(TouchpadClicks(1, 0x054c, true, false).left);
+}
+
+TEST_CASE("Gamepads: Recentre at Edge is off for a touchpad, a stored choice stays",
+          "[frame_xr][input]") {
+    CHECK_FALSE(DefaultGamepadMapping(PadType::PS4, true).recentre);
+    CHECK(DefaultMouseMapping().recentre);
+    const std::string kLine = " buttons=1,0,3,2,11,12,13,14,9,10,6,4,-1,-1,21,22,-1,-1 analogs=0,1";
+    const std::string kEnd = " vendor=054c product=09cc name=Pad\n";
+    MappingFile f;
+    f.Parse("pad0" + kLine + " recentre=0" + kEnd + "pad1" + kLine + " recentre=1" + kEnd +
+            "padn" + kLine + kEnd + "mouse" + kLine + " name=Mouse\n");
+    const auto on = [&](const MappingFile& file, const char* key) {
+        const MappingEntry* e = file.Find(key, 0, 0, "");
+        REQUIRE(e);
+        return e->mapping.recentre;
+    };
+    MappingFile again;
+    again.Parse(f.Format());
+    for (const MappingFile* file : {&f, &again}) {
+        CHECK_FALSE(on(*file, "pad0")); // turned off by the player: off
+        CHECK(on(*file, "pad1"));       // turned on
+        CHECK_FALSE(on(*file, "padn")); // never said: the new default
+        CHECK(on(*file, "mouse"));      // the mouse keeps its own
+    }
+    // Written only where it isn't the default, for each its own.
+    CHECK(f.Format().find("recentre=0") == std::string::npos);
+    CHECK(f.Format().find("recentre=1") != std::string::npos);
+    GamepadMapping m = DefaultMouseMapping();
+    m.recentre = false;
+    MappingFile mouse;
+    mouse.Set("mouse", {m, 0, 0, "Mouse"});
+    CHECK(mouse.Format().find("recentre=0") != std::string::npos);
+    again.Parse(mouse.Format());
+    CHECK_FALSE(on(again, "mouse"));
 }
 
 TEST_CASE("Gamepads: the menu's terms", "[frame_xr]") {
@@ -794,6 +936,13 @@ TEST_CASE("Gamepads: a desktop start's 3DS pad (DesktopPads)", "[frame_xr]") {
     REQUIRE(pad.analogs[NA::CirclePad].y == Catch::Approx(1.0f).margin(0.01f)); // up is up
     REQUIRE(pad.analogs[NA::CirclePad].x == Catch::Approx(0.0f).margin(0.01f));
 
+    // The left stick's click, though it is no button of the 3DS here (the dodge's)
+    REQUIRE_FALSE(pad.stick_click);
+    state.buttons[P(PadInput::LeftStick)] = true;
+    REQUIRE(rig.hub.DesktopPads().stick_click);
+    state.buttons[P(PadInput::LeftStick)] = false;
+    REQUIRE_FALSE(rig.hub.DesktopPads().stick_click);
+
     // A stick barely off centre is nothing (the hub's dead zone)
     state.axes[1] = 0.0f;
     state.axes[2] = 0.03f;
@@ -875,4 +1024,383 @@ TEST_CASE("Gamepads: Flat with another pad driving (SetFlatDriver)", "[frame_xr]
     rig.source.State(1).buttons[6] = true;
     rig.Step();
     REQUIRE(rig.Step(true, 100 * kMs).buttons[static_cast<std::size_t>(start_control)]);
+}
+
+TEST_CASE("Gamepads: a pad button shared by two 3DS buttons survives the mapping file",
+          "[frame_xr]") {
+    // Share Buttons: the pad's south button drives the 3DS's A and D-pad down.
+    GamepadMapping m = DefaultGamepadMapping(PadType::PS4, true);
+    m.buttons[NB::A] = P(PadInput::South);
+    m.buttons[NB::Down] = P(PadInput::South);
+    MappingFile file;
+    file.Set(kDs4Guid, {m, 0x054c, 0x09cc, "Wireless Controller"});
+    MappingFile back;
+    back.Parse(file.Format());
+    const MappingEntry* e = back.Find(kDs4Guid, 0, 0, "");
+    REQUIRE(e);
+    REQUIRE(e->mapping == m);
+    REQUIRE(e->mapping.buttons[NB::A] == P(PadInput::South));
+    REQUIRE(e->mapping.buttons[NB::Down] == P(PadInput::South));
+    // And the pad's one press reaches both 3DS buttons.
+    PadInputs pad;
+    pad.pressed[P(PadInput::South)] = true;
+    const ThreeDsPadState three = ApplyGamepadMapping(pad, e->mapping);
+    REQUIRE(three.buttons[NB::A]);
+    REQUIRE(three.buttons[NB::Down]);
+}
+
+// ---- AzaharVR scframe: the Steam Controller (2026) drives the Frame controls --------------
+
+namespace {
+const char* kSc2026Guid = "03000000de2800000213000001000000";
+const char* kSteamVirtualGuid = "03000000de280000ff11000001000000";
+} // namespace
+
+TEST_CASE("Gamepads: which pads drive the Frame controls", "[frame_xr]") {
+    for (const uint16_t product : {0x1302, 0x1303, 0x1304, 0x1305}) {
+        REQUIRE(DrivesFrameControls(kValveVendor, product));
+    }
+    // The older Steam Controller, the Steam Deck, Steam's virtual pad, the Frame's own pad.
+    for (const uint16_t product : {0x1102, 0x1142, 0x1205, 0x11ff, 0x11e0}) {
+        REQUIRE_FALSE(DrivesFrameControls(kValveVendor, product));
+    }
+    REQUIRE_FALSE(DrivesFrameControls(0x045e, 0x1302));
+}
+
+TEST_CASE("Gamepads: a Steam Controller's inputs as the Frame controls, by position",
+          "[frame_xr]") {
+    InputCommon::SDLPadState raw;
+    const auto press = [&raw](PadInput input) { raw.buttons[static_cast<std::size_t>(P(input))] = true; };
+    press(PadInput::South);
+    press(PadInput::West);
+    press(PadInput::Back);
+    press(PadInput::Start);
+    press(PadInput::LeftShoulder);
+    press(PadInput::RightStick);
+    press(PadInput::DpadLeft);
+    press(PadInput::Paddle4); // lower left back button
+    press(PadInput::Paddle1); // upper right
+    raw.axes = {0.5f, -1.0f, 0.0f, 0.2f, 0.7f, 0.3f};
+
+    InputFrame f;
+    AddPadToFrame(raw, f, false);
+    REQUIRE(f.a);       // SDL's A, the bottom button: the Frame's A (the mapper swaps)
+    REQUIRE_FALSE(f.b);
+    REQUIRE(f.x);
+    REQUIRE_FALSE(f.y);
+    REQUIRE(f.view);
+    REQUIRE(f.menu);
+    REQUIRE(f.hand[0].bumper);
+    REQUIRE_FALSE(f.hand[1].bumper);
+    REQUIRE_FALSE(f.hand[0].stick_click);
+    REQUIRE(f.hand[1].stick_click);
+    REQUIRE(f.dpad_left);
+    REQUIRE_FALSE(f.dpad_up);
+    REQUIRE(f.hand[0].grip == 1.0f);
+    REQUIRE(f.hand[0].grip_from_pad);
+    REQUIRE(f.hand[1].grip == 1.0f);
+    REQUIRE(f.hand[0].stick.x == Approx(0.5f));
+    REQUIRE(f.hand[0].stick.y == Approx(1.0f)); // SDL's up is negative
+    REQUIRE(f.hand[1].stick.y == Approx(-0.2f));
+    // The triggers never become the Frame's own (a beam's pull).
+    REQUIRE(f.hand[0].trigger == 0.0f);
+    REQUIRE(f.hand[0].pad_trigger == Approx(0.7f));
+    REQUIRE(f.hand[1].pad_trigger == Approx(0.3f));
+
+    // ORed with the Frame's own; the stick pushed further wins; a Frame grip held stays its own.
+    InputFrame g;
+    g.b = true;
+    g.hand[0].stick = {0.0f, -1.0f};
+    g.hand[1].stick = {0.9f, 0.0f};
+    g.hand[0].grip = 1.0f;
+    AddPadToFrame(raw, g, false);
+    REQUIRE(g.a);
+    REQUIRE(g.b);
+    REQUIRE(g.hand[0].stick.x == Approx(0.5f)); // the pad's is further (1.12 against 1.0)
+    REQUIRE(g.hand[1].stick.x == Approx(0.9f));
+    REQUIRE_FALSE(g.hand[0].grip_from_pad);
+
+    // Azahar's windows have the pads: only the gestures.
+    InputFrame w;
+    AddPadToFrame(raw, w, true);
+    REQUIRE(w.menu);
+    REQUIRE(w.view);
+    REQUIRE(w.hand[0].bumper);
+    REQUIRE(w.hand[1].stick_click);
+    REQUIRE(w.hand[0].grip == 1.0f);
+    REQUIRE_FALSE(w.a);
+    REQUIRE_FALSE(w.x);
+    REQUIRE_FALSE(w.dpad_left);
+    REQUIRE(w.hand[0].stick.x == 0.0f);
+    REQUIRE(w.hand[0].pad_trigger == 0.0f);
+}
+
+TEST_CASE("Gamepads: a Steam Controller presses the Frame controls, never twice", "[frame_xr]") {
+    Rig rig;
+    rig.source.Add(1, kSc2026Guid, "Steam Controller", PadType::Unknown, kValveVendor, 0x1302,
+                   true, true);
+    rig.Step();
+    auto& sc = rig.source.State(1);
+    const auto frame_now = [&rig] {
+        InputFrame f;
+        f.time_ns = rig.now;
+        rig.hub.AddFramePads(f);
+        return f;
+    };
+
+    // Its Menu is the Frame's Menu, and no 3DS mapping of its own presses Start as well.
+    sc.buttons[P(PadInput::Start)] = true;
+    sc.buttons[P(PadInput::East)] = true;
+    REQUIRE(frame_now().menu);
+    REQUIRE(frame_now().b);
+    for (int i = 0; i < 4; i++) {
+        frame_now(); // VR: added before the merge, every frame
+        const ControlState c = rig.Step(true, 100 * kMs);
+        REQUIRE_FALSE(c.Get(Control::Menu));
+        REQUIRE_FALSE(c.Get(Control::A));
+    }
+    // Listed (Edit Controls, Use This Device), and never taken for an echo of its own presses.
+    REQUIRE(rig.hub.Devices(rig.now).size() == 2);
+    REQUIRE_FALSE(rig.hub.IsEchoPad(1));
+    REQUIRE(rig.hub.DrivesFrame(1));
+
+    // Azahar's windows have the pads: the gestures only (B is the windows' Back).
+    rig.hub.SetWindowsHavePads(true);
+    REQUIRE(frame_now().menu);
+    REQUIRE_FALSE(frame_now().b);
+    rig.hub.SetWindowsHavePads(false);
+
+    // Use This Device off: nothing.
+    const std::string id = rig.hub.Devices(rig.now)[1].id;
+    GamepadMapping m = rig.hub.Mapping(id, rig.routes);
+    m.enabled = false;
+    REQUIRE(rig.hub.SetMapping(id, m));
+    REQUIRE_FALSE(frame_now().menu);
+    REQUIRE_FALSE(rig.hub.DrivesFrame(1));
+    m.enabled = true;
+    REQUIRE(rig.hub.SetMapping(id, m));
+    REQUIRE(frame_now().menu);
+
+    // Edit Controls listening to it: its presses are the listener's.
+    REQUIRE(rig.hub.BeginListen(id));
+    REQUIRE_FALSE(frame_now().menu);
+    rig.hub.CancelListen();
+    REQUIRE(frame_now().menu);
+
+    // The merge off (AZAHARFRAME_PADS=0): nothing.
+    rig.hub.SetMergeEnabled(false);
+    REQUIRE_FALSE(frame_now().menu);
+}
+
+TEST_CASE("Gamepads: Steam's virtual pad echoing a Steam Controller never reaches the game",
+          "[frame_xr]") {
+    Rig rig;
+    rig.source.Add(1, kSc2026Guid, "Steam Controller", PadType::Unknown, kValveVendor, 0x1302,
+                   true, true);
+    rig.source.Add(2, kSteamVirtualGuid, "Steam Virtual Gamepad", PadType::XboxOne, kValveVendor,
+                   0x11ff, false, true);
+    rig.Step();
+    REQUIRE(rig.hub.Devices(rig.now).size() == 3);
+    auto& sc = rig.source.State(1);
+    auto& echo = rig.source.State(2);
+    // One physical press shows on both pads; the frame (the Frame's and the controller's) has it.
+    const auto step = [&rig](int64_t dt = 11 * kMs) {
+        rig.now += dt;
+        InputFrame f;
+        f.time_ns = rig.now;
+        rig.hub.AddFramePads(f);
+        ControlState c;
+        rig.hub.Merge(f, rig.routes, c, true);
+        return c;
+    };
+    const auto both = [&](PadInput input, bool down) {
+        sc.buttons[P(input)] = down;
+        echo.buttons[P(input)] = down;
+    };
+    for (int i = 0; i < EchoGuard::kVerdictPresses; i++) {
+        both(PadInput::East, true);
+        REQUIRE_FALSE(step().Get(Control::A));
+        REQUIRE_FALSE(step(100 * kMs).Get(Control::A));
+        both(PadInput::East, false);
+        step();
+    }
+    REQUIRE(rig.hub.IsEchoPad(2));
+    REQUIRE_FALSE(rig.hub.IsEchoPad(1));
+    REQUIRE(rig.hub.Devices(rig.now).size() == 2); // the echo leaves the list
+    // Its triggers too: the controller's pull is in the frame, the echo's never merges.
+    sc.axes[5] = 1.0f;
+    echo.axes[5] = 1.0f;
+    REQUIRE_FALSE(step().Get(Control::TriggerR));
+}
+
+TEST_CASE("Gamepads: a Steam Controller not in the frame keeps its 3DS mapping", "[frame_xr]") {
+    // Another scheme (PC, Quest): AddFramePads is not called, so the pad plays as any other.
+    Rig rig;
+    rig.source.Add(1, kSc2026Guid, "Steam Controller", PadType::Unknown, kValveVendor, 0x1302,
+                   true, true);
+    rig.Step();
+    rig.source.State(1).buttons[P(PadInput::East)] = true;
+    rig.Step();
+    REQUIRE(rig.Step(true, 100 * kMs).Get(Control::A));
+}
+
+TEST_CASE("Gamepads: a Steam Controller's press the windows had stays away until let go",
+          "[frame_xr]") {
+    Rig rig;
+    rig.source.Add(1, kSc2026Guid, "Steam Controller", PadType::Unknown, kValveVendor, 0x1302,
+                   true, true);
+    rig.Step();
+    auto& sc = rig.source.State(1);
+    const auto frame_now = [&rig] {
+        InputFrame f;
+        rig.hub.AddFramePads(f);
+        return f;
+    };
+    frame_now(); // read once with nothing held: the connect-time hold is over
+    rig.hub.SetWindowsHavePads(true);
+    sc.buttons[P(PadInput::East)] = true; // B closes a dialog
+    sc.axes[5] = 1.0f;
+    REQUIRE_FALSE(frame_now().b);
+    rig.hub.SetWindowsHavePads(false); // the game has the pads again, B still held
+    InputFrame f = frame_now();
+    REQUIRE_FALSE(f.b);
+    REQUIRE(f.hand[1].pad_trigger == 0.0f);
+    sc.buttons[P(PadInput::East)] = false;
+    sc.axes[5] = 0.0f;
+    frame_now();
+    sc.buttons[P(PadInput::East)] = true;
+    REQUIRE(frame_now().b);
+}
+
+TEST_CASE("Gamepads: a Steam Controller's Menu held opens the in-game menu", "[frame_xr]") {
+    // The composed path of a VR frame: AddFramePads, then the mapper.
+    Rig rig;
+    rig.source.Add(1, kSc2026Guid, "Steam Controller", PadType::Unknown, kValveVendor, 0x1302,
+                   true, true);
+    rig.Step();
+    Mapper mapper;
+    PanelGeometry panels;
+    InputFrame idle;
+    rig.hub.AddFramePads(idle);
+    rig.source.State(1).buttons[P(PadInput::Start)] = true;
+    bool opened = false;
+    for (int64_t t = 0; t <= 1'100 * kMs; t += 11 * kMs) {
+        InputFrame f;
+        f.time_ns = 2'000 * kMs + t;
+        rig.hub.AddFramePads(f);
+        const MapperOutput out = mapper.Update(f, panels);
+        REQUIRE_FALSE(out.controls.Get(Control::Menu)); // never Start
+        opened = opened || out.commands.menu_toggle;
+    }
+    REQUIRE(opened);
+}
+
+// ---- AzaharVR: a program's Trigger Layout for the gamepads --------------------------------
+
+namespace {
+std::optional<PadTriggers> g_test_triggers;
+struct WithTriggers {
+    explicit WithTriggers(std::optional<PadTriggers> now) {
+        g_test_triggers = now;
+        g_pad_triggers = +[] { return g_test_triggers; };
+    }
+    ~WithTriggers() {
+        g_pad_triggers = nullptr;
+    }
+};
+std::vector<int> Pressed3ds(const ThreeDsPadState& s) {
+    std::vector<int> out;
+    for (std::size_t b = 0; b < s.buttons.size(); b++) {
+        if (s.buttons[b]) {
+            out.push_back(static_cast<int>(b));
+        }
+    }
+    return out;
+}
+} // namespace
+
+TEST_CASE("Gamepads: Fire and Power for a pad nobody changed", "[frame_xr]") {
+    using Buttons = std::vector<int>;
+    Rig rig;
+    rig.source.Add(1, "03000000", "Pad", PadType::Xbox360, 0x045e, 0x028e);
+    const std::string id = rig.hub.Devices(0)[1].id;
+    auto& pad = rig.source.State(1);
+    enum Axis { kLt = 4, kRt = 5 };
+    constexpr std::size_t kLb = 9, kRb = 10, kSdlDpadLeft = 13;
+    const auto let_go = [&] {
+        pad.axes = {};
+        pad.buttons = {};
+        rig.hub.DesktopPads();
+        std::this_thread::sleep_for(std::chrono::milliseconds(110)); // the short presses are over
+        CHECK(Pressed3ds(rig.hub.DesktopPads()).empty());
+    };
+    const auto axis = [&](Axis a) {
+        pad.axes[a] = 1.0f;
+        const Buttons out = Pressed3ds(rig.hub.DesktopPads());
+        let_go();
+        return out;
+    };
+    const auto button = [&](std::size_t b) {
+        pad.buttons[b] = true;
+        const Buttons out = Pressed3ds(rig.hub.DesktopPads());
+        let_go();
+        return out;
+    };
+    const auto as_on_a_3ds = [&] {
+        CHECK(axis(kRt) == Buttons{NB::ZR});
+        CHECK(axis(kLt) == Buttons{NB::ZL});
+        CHECK(button(kLb) == Buttons{NB::L});
+        CHECK(button(kRb) == Buttons{NB::R});
+    };
+    let_go(); // connected with nothing held
+    as_on_a_3ds(); // Azahar VR: nothing set
+    {
+        const WithTriggers with({{.fire_and_power = true}});
+        CHECK(axis(kRt) == Buttons{NB::L});
+        CHECK(axis(kLt) == Buttons{NB::Down});
+        CHECK(button(kLb) == Buttons{NB::Left});
+        CHECK(button(kRb) == Buttons{NB::Right});
+        CHECK(button(kSdlDpadLeft) == Buttons{NB::Left}); // the D-pad keeps its own
+        // Held: the shot lasts, a power is one short press.
+        pad.axes[kRt] = pad.axes[kLt] = 1.0f;
+        rig.hub.DesktopPads();
+        std::this_thread::sleep_for(std::chrono::milliseconds(110));
+        CHECK(Pressed3ds(rig.hub.DesktopPads()) == Buttons{NB::L});
+        let_go();
+        g_test_triggers->air = true;
+        CHECK(axis(kRt) == Buttons{NB::L});
+        CHECK(axis(kLt) == Buttons{NB::Down});
+        CHECK(button(kLb).empty());
+        CHECK(button(kRb).empty());
+        g_test_triggers->air = false;
+        // Another button changed: the triggers are still the default ones.
+        GamepadMapping m = rig.hub.DefaultMapping(id);
+        std::swap(m.buttons[NB::X], m.buttons[NB::Y]);
+        REQUIRE(rig.hub.SetMapping(id, m));
+        CHECK(axis(kRt) == Buttons{NB::L});
+        // One of the four changed: all as the player's mapping says.
+        m.buttons[NB::A] = P(PadInput::RightTrigger);
+        m.buttons[NB::ZR] = -1;
+        REQUIRE(rig.hub.SetMapping(id, m));
+        CHECK(axis(kRt) == Buttons{NB::A});
+        CHECK(axis(kLt) == Buttons{NB::ZL});
+        CHECK(button(kLb) == Buttons{NB::L});
+        REQUIRE(rig.hub.ResetMapping(id));
+        g_test_triggers->fire_and_power = false; // Original
+        as_on_a_3ds();
+    }
+    // In VR the buttons go where they were asked to, the sticks stay with the controls.
+    const WithTriggers with({{.fire_and_power = true}});
+    rig.MakeReal(1);
+    rig.Step(true, 200 * kMs);
+    pad.axes[kRt] = 1.0f;
+    pad.axes[0] = 1.0f;
+    rig.now += 11 * kMs;
+    rig.frame.time_ns = rig.now;
+    ControlState controls, pads;
+    rig.hub.Merge(rig.frame, rig.routes, controls, true, &pads);
+    CHECK(pads.Get(Control::BumperL)); // L's
+    CHECK_FALSE(pads.Get(Control::TriggerR));
+    CHECK_FALSE(controls.Get(Control::BumperL));
+    CHECK(controls.GetStick(AnalogControl::StickL).x > 0.9f);
 }

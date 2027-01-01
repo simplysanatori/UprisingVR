@@ -32,12 +32,14 @@
 
 ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const QString& file_name,
                                    QString gl_renderer, std::span<const QString> physical_devices,
-                                   Core::System& system_)
+                                   Core::System& system_, bool is_running)
     : QDialog(parent), ui(std::make_unique<Ui::ConfigurePerGame>()),
       filename{file_name.toStdString()}, title_id{title_id_}, system{system_} {
     const auto config_file_name = title_id == 0 ? std::string(FileUtil::GetFilename(filename))
                                                 : fmt::format("{:016X}", title_id);
-    game_config = std::make_unique<QtConfig>(config_file_name, QtConfig::ConfigType::PerGameConfig);
+    game_config = std::make_unique<QtConfig>(
+        config_file_name, QtConfig::ConfigType::PerGameConfig,
+        is_running ? QtConfig::Reads::WhileRunning : QtConfig::Reads::Everything);
 
     const bool is_powered_on = system.IsPoweredOn();
     audio_tab = std::make_unique<ConfigureAudio>(is_powered_on, this);
@@ -99,7 +101,7 @@ void ConfigurePerGame::ResetDefaults() {
         tr("Are you sure you want to <b>reset your settings for this application</b>?"),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
 
-    if (answer == QMessageBox::No) {
+    if (answer != QMessageBox::Yes) {
         return;
     }
 

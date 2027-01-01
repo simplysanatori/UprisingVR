@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 
 #include "frame_xr/menu/swkbd_model.h"
@@ -29,6 +30,9 @@ struct SwkbdOutcome {
 /// Any thread: shows the keyboard in the headset; `done` is called once, on any thread, with the
 /// answer. False (and `done` never called): no VR session.
 bool OpenGameKeyboard(Swkbd::Spec spec, std::function<void(const SwkbdOutcome&)> done);
+/// OpenGameKeyboard shows one now: in the headset, or a window with a keyboard of its own. Any
+/// thread.
+bool GameKeyboardShows();
 /// The keyboard is open (waiting for an answer). Any thread.
 bool GameKeyboardOpen();
 /// AzaharFrame ui2: the open keyboard was asked for by the in-game menu (Spec::over_menu). Any
@@ -49,5 +53,12 @@ void CancelGameKeyboard(bool fallback = false);
 /// AzaharFrame ui2: the menu closed: a keyboard it asked for (Spec::over_menu) closes too, as with
 /// its Cancel button. False: none was open. Any thread.
 bool CancelMenuKeyboard();
+
+/// For the window's keyboard (WindowMenu::keyboard): the number of the open request, 0 for none,
+/// and what it asks for.
+uint64_t OpenKeyboardRequest(std::optional<Swkbd::Spec>* spec);
+/// What was typed since (GameKeyboardText, GameKeyboardPress) into `model`; what closes it.
+std::optional<Swkbd::Result> TypeQueuedKeys(Swkbd::Model& model);
+void AnswerGameKeyboard(uint64_t request, const Swkbd::Result& result);
 
 } // namespace FrameXr

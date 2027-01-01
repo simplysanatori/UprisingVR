@@ -1082,6 +1082,15 @@ public:
         friend class boost::serialization::access;
     };
 
+public:
+    /// AzaharVR: the shared font as the game reads it (a BCFNT) and the address it's at; nothing
+    /// before the game has asked for it. Emulation thread.
+    struct SharedFont {
+        std::span<const u8> data;
+        VAddr address = 0;
+    };
+    SharedFont RelocatedSharedFont() const;
+
 private:
     bool LoadSharedFont();
     bool LoadLegacySharedFont();

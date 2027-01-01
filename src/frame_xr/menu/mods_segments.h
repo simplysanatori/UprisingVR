@@ -141,6 +141,7 @@ enum class ModsDialogKind : uint8_t {
     RemoveOriginal, ///< AzaharFrame ui3: kRemoveOriginalTitle, `mod` = RemoveOriginalBody: Cancel, Remove
     Notice, ///< AzaharFrame savestate: `mod` the title, `other` the body, `confirm` (and `cancel`)
     RequiresCtgp7, ///< AzaharFrame ctgp7: kRequiresCtgp7Title, kRequiresCtgp7Body: Cancel, Open CTGP-7
+    DeleteCheat, ///< AzaharVR: "Delete This Cheat?", `mod` = its name, `other` under it: Cancel, Delete
 };
 
 struct ModsDialog {
@@ -368,7 +369,9 @@ struct TexturesModel {
 /// the questions. The Qt side (citra_qt/frame_mods.cpp) fills it.
 /// AzaharFrame ui2: Cheats: a cheat file (.txt, or a zip holding one), from the Cheats segment.
 /// AzaharFrame kiu140: Hand: a hand model for Pit's arm (Angel's Aim's page).
-enum class ZipTarget : uint8_t { Textures, Mods, Cheats, Hand, Shaders };
+/// AzaharVR: LosslessDll: the player's Lossless.dll for Frame Generation (Graphics, Import
+/// Lossless.dll), copied into the user folder (frame_xr/vis/frame_gen_logic.h ImportLosslessDll).
+enum class ZipTarget : uint8_t { Textures, Mods, Cheats, Hand, Shaders, LosslessDll };
 
 struct ZipEntry {
     std::string name;
@@ -438,6 +441,10 @@ std::string DownloadsText(uint64_t count);
 /// it breaks at a " · " only; the author always stays on the first, and with no author the first
 /// part does (cut to fit).
 std::size_t BylineSplit(float lead_w, const std::vector<float>& part_w, float sep_w, float width);
+/// AzaharVR: a catalogue's description for a look's strip: the whole sentences for which `fits` is
+/// true, the text itself when all of it does, "" when not even the first one does.
+std::string WholeSentences(const std::string& text,
+                           const std::function<bool(const std::string&)>& fits);
 /// The byline as text, "\n" where it goes on to the second line after `first` parts (tests).
 std::string BylineText(const std::string& author, const std::vector<std::string>& parts,
                        std::size_t first);
@@ -475,6 +482,7 @@ inline constexpr const char* kOptimizeStale = "Optimized From a Previous Version
 std::string UpdateNoteText(const std::string& pack);
 inline constexpr const char* kOptimizeStopped = "Stopped. Optimize Again to Carry On.";
 /// AzaharFrame ui3: Remove Original's dialog.
+inline constexpr const char* kDeleteCheatTitle = "Delete This Cheat?"; ///< AzaharVR
 inline constexpr const char* kRemoveOriginalTitle = "Remove the Original Pack?";
 /// "Frees 4.7 GB. The optimized pack keeps working. To go back to the original, you'd need to
 /// download it again." (`catalog`; else "add it again"); no size known: no first sentence.

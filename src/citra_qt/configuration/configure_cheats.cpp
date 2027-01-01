@@ -89,7 +89,7 @@ bool ConfigureCheats::CheckSaveCheat() {
     if (answer == QMessageBox::Yes) {
         return SaveCheat(last_row);
     } else {
-        return answer != QMessageBox::Cancel;
+        return answer == QMessageBox::No;
     }
 }
 
@@ -115,7 +115,7 @@ bool ConfigureCheats::SaveCheat(int row) {
             tr("Cheat code line %1 is not valid.\nWould you like to ignore the error and continue?")
                 .arg(i + 1),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (answer == QMessageBox::No)
+        if (answer != QMessageBox::Yes)
             return false;
     }
 

@@ -7,17 +7,20 @@
 #include <array>
 
 #include "common/frame_test_switches.h"
+#include "common/frame_way.h"
 #include "common/logging/log.h"
 #include "common/settings.h"
 #include "frame_xr/kiu_hud2.h"
 #include "frame_xr/kiu_powers_live.h"
+#include "video_core/kiu_effects.h"
+#include "video_core/kiu_hud_apart.h"
 
 namespace FrameXr::Kiu::Hud2 {
 
 namespace {
 constexpr std::array<const char*, kPieces> kPieceSwitches{
     "AZAHARFRAME_KIU_HUD2_HEARTS", "AZAHARFRAME_KIU_HUD2_ITEM", "AZAHARFRAME_KIU_HUD2_POWER",
-    "AZAHARFRAME_KIU_HUD2_HELD", "AZAHARFRAME_KIU_HUD2_POPUP"};
+    "AZAHARFRAME_KIU_HUD2_HELD", "AZAHARFRAME_KIU_HUD2_POPUP", "AZAHARFRAME_KIU_HUD2_BOSS"};
 } // namespace
 
 Asked AskedNow() {
@@ -26,7 +29,14 @@ Asked AskedNow() {
     const bool first_person = FirstPerson::On();
     a.on = OnFor(sw ? sw->c_str() : nullptr, first_person,
                  first_person ? FirstPerson::BottomScreenNow().mode : FirstPerson::BottomScreen::Off);
+    const bool one_screen = !first_person && Common::FrameWay::OneScreen(); // AzaharVR
+    a.on |= one_screen;
     if (!a.on) {
+        a.on = ForEffectsAlone(sw ? sw->c_str() : nullptr, first_person,
+                               VideoCore::KiuEffects::g_live.wanted.load(std::memory_order_relaxed));
+        if (a.on) {
+            a.piece = {};
+        }
         return a;
     }
     // Bottom Screen HUD's settings (Hearts and Intensity, Items, Treasure Pop-up); a piece's switch
@@ -41,18 +51,26 @@ Asked AskedNow() {
             a.piece[i] = piece == "1";
         }
     }
+    if (one_screen) { // AzaharVR: the powers' list from its own sprites (kiu_powers.h)
+        a.power_menu = true;
+        return a;
+    }
     const Vis::Powers::Settings powers = Powers::SettingsNow();
-    a.power_menu = powers.powers;
+    a.power_menu = NoItemBox(powers.powers, Common::FrameWay::HasWays()); // AzaharVR
     a.power_dots = powers.dots;
     return a;
 }
 
 void Part(bool game) {
-    const bool on = game && Wanted();
+    const bool on = game && Wanted() &&
+                    (FirstPerson::On() || !Common::FrameWay::OneScreen()); // AzaharVR: no layer
     if (VideoCore::KiuHud2::g_live.part.exchange(on, std::memory_order_relaxed) != on) {
         LOG_INFO(Frontend, "xr: Kid Icarus hooks: the bottom screen's HUD part {}",
                  on ? "on" : "off");
     }
+    // AzaharVR: and the image the battle's 2D and these go into, the same way (kiu_hud_apart.h).
+    VideoCore::KiuHudApart::g_live.wanted.store(
+        game && FirstPerson::On() && FirstPerson::HudLocked(), std::memory_order_relaxed);
 }
 
 } // namespace FrameXr::Kiu::Hud2

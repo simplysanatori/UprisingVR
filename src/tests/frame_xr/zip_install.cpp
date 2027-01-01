@@ -17,8 +17,10 @@
 #include <unistd.h>
 #endif
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include "core/custom_tex/download.h"
 #include "core/custom_tex/packs.h"
+#include "core/custom_tex/update.h"
 #include "core/mods/archive.h"
 #include "core/mods/library.h"
 #include "core/mods/zip_install.h"
@@ -179,6 +181,26 @@ TEST_CASE("zipinstall: what an archive is", "[frame_xr][zipinstall]") {
         CHECK(Detect({}).reason == "Empty Zip");
         CHECK(Detect({"__MACOSX/._a"}).reason == "Empty Zip");
     }
+}
+
+TEST_CASE("zipinstall: an app of one game installs for that game only", "[frame_xr][zipinstall]") {
+    const auto same = [](u64 other) { return other == kOotEu; };
+    const u64 other = 0x0004000000125500ULL;
+    Detected mod{Kind::Mod, {}, {}};
+    Detected pack{Kind::TexturePack, {}, {}};
+    CHECK(ResolveOwnTitle(mod, kOot, same).title_id == kOot); // names no title
+    CHECK(ResolveOwnTitle(mod, 0, same).error == kNoGame);
+    mod.title_ids = pack.title_ids = {other, kOot};
+    CHECK(ResolveOwnTitle(mod, kOot, same).title_id == kOot);
+    mod.title_ids = pack.title_ids = {other};
+    CHECK(ResolveOwnTitle(mod, kOot, same).error == kOtherGame);
+    CHECK(ResolveOwnTitle(pack, kOot, same).error == kOtherGame);
+    mod.title_ids = pack.title_ids = {kOotEu};
+    CHECK(ResolveOwnTitle(mod, kOot, same).error == kOtherVersion);
+    CHECK(ResolveOwnTitle(pack, kOot, same).title_id == kOot);
+    // ... from the other release's folder, not from another game's beside it.
+    pack.title_ids = {other, kOotEu};
+    CHECK(ResolveOwnTitle(pack, kOot, same).source_title == kOotEu);
 }
 
 TEST_CASE("zipinstall: which title an archive is for", "[frame_xr][zipinstall]") {
@@ -352,6 +374,375 @@ TEST_CASE("zipinstall: a mod from a zip", "[frame_xr][zipinstall]") {
     REQUIRE(Open(bad, t.load(), job).empty());
     CHECK(InstallMod(job, kOot, library, false).error == "Not a valid code patch");
     Close(job);
+}
+
+TEST_CASE("zipinstall: a pack that can't be replaced stays", "[frame_xr][zipinstall]") {
+    Temp t;
+    const fs::path packs = fs::path(t.load()) / "texture-packs" / kOotText;
+    const std::string picture = "tex1_8x8_ABCDEF0123456789_1.png";
+    Job job;
+    REQUIRE(Open(Zip(t, "Pack.zip", {{picture, "old"}}), t.load(), job).empty());
+    REQUIRE(InstallTextures(job, kOot, t.load(), false).result == Outcome::Result::Ok);
+    Close(job);
+    REQUIRE(Open(Zip(t, "Pack.zip", {{picture, "new"}}), t.load(), job).empty());
+#ifndef _WIN32
+    if (geteuid() != 0) { // root may write anywhere
+        fs::permissions(packs, fs::perms::owner_read | fs::perms::owner_exec);
+        CHECK(InstallTextures(job, kOot, t.load(), true).result == Outcome::Result::Error);
+        fs::permissions(packs, fs::perms::owner_all);
+        CHECK(ReadFile(packs / "Pack" / picture) == "old");
+    }
+#endif
+    CustomTex::Paths paths;
+    paths.load_dir = t.load();
+    const fs::path old = CustomTex::Update::OldPath((packs / "Pack").string());
+    // Cut off between the renames: the old one comes back
+    fs::rename(packs / "Pack", old);
+    CustomTex::Update::Apply(paths, kOot);
+    CHECK(ReadFile(packs / "Pack" / picture) == "old");
+    CHECK_FALSE(fs::exists(old));
+    // and after them: it goes
+    fs::copy(packs / "Pack", old, fs::copy_options::recursive);
+    CustomTex::Update::Apply(paths, kOot);
+    CustomTex::Update::Finish(paths, kOot);
+    CHECK_FALSE(fs::exists(old));
+    CHECK(fs::exists(packs / "Pack" / picture));
+
+    REQUIRE(InstallTextures(job, kOot, t.load(), true).result == Outcome::Result::Ok);
+    CHECK(ReadFile(packs / "Pack" / picture) == "new");
+    CHECK_FALSE(fs::exists(old));
+    Close(job);
+}
+
+TEST_CASE("zipinstall: a mod that can't be replaced stays", "[frame_xr][zipinstall]") {
+    Temp t;
+    auto library = MakeLibrary(t);
+    const fs::path mods = fs::path(t.load()) / "mods" / kOotText;
+    const fs::path lib = fs::path(t.load()) / "mod-library" / kOotText;
+    const auto source = [&](const std::string& name, const std::string& data) {
+        WriteFile(t.root / "src" / name, data);
+        return (t.root / "src" / name).string();
+    };
+    const std::string old = source("old", "old"), fresh = source("new", "new");
+    const std::string mine = "zip-mine", other = "zip-other";
+    using R = Mods::InstallResult;
+    REQUIRE(library.InstallLocal(kOot, mine, "Mine", {{old, "romfs/a"}, {old, "romfs/b"}}).result == R::Ok);
+
+    // The second file can't be copied (a full disk stops it the same way)
+    CHECK(library.InstallLocal(kOot, mine, "Mine",
+                               {{fresh, "romfs/a"}, {(t.root / "gone").string(), "romfs/c"}}, true)
+              .result == R::Error);
+    CHECK(ReadFile(mods / "romfs/a") == "old");
+    CHECK(ReadFile(lib / mine / "files/romfs/b") == "old");
+    CHECK_FALSE(fs::exists(lib / (".next-" + mine)));
+    REQUIRE(library.ListLoaded(kOot).size() == 1);
+    CHECK(library.ListLoaded(kOot)[0].state == Mods::ModState::Active);
+
+    // The new one clashes with another mod: a question, and nothing has changed yet
+    REQUIRE(library.InstallLocal(kOot, other, "Other", {{old, "romfs/c"}}).result == R::Ok);
+    const std::vector<Mods::LocalFile> next{{fresh, "romfs/a"}, {fresh, "romfs/c"}};
+    const auto asked = library.InstallLocal(kOot, mine, "Mine", next, true);
+    CHECK(asked.result == R::Conflict);
+    CHECK(asked.conflict_id == other);
+    CHECK(ReadFile(mods / "romfs/a") == "old");
+    CHECK(library.DropWaiting(kOot, mine)); // no
+    CHECK_FALSE(library.DropWaiting(kOot, mine));
+    CHECK(library.Install(kOot, mine, true).result == R::AlreadyInstalled);
+    CHECK(ReadFile(mods / "romfs/b") == "old");
+    REQUIRE(library.InstallLocal(kOot, mine, "Mine", next, true).result == R::Conflict);
+    REQUIRE(library.Install(kOot, mine, true).result == R::Ok); // yes
+    CHECK(ReadFile(mods / "romfs/a") == "new");
+    CHECK(ReadFile(mods / "romfs/c") == "new");
+    CHECK_FALSE(fs::exists(mods / "romfs/b"));
+    CHECK(library.ListLoaded(kOot).size() == 2); // the other one is off
+
+    // While the game runs its files stay, and the new one goes in when it stops
+    library.SetRunningTitle(kOot);
+    REQUIRE(library.InstallLocal(kOot, mine, "Mine", {{old, "romfs/d"}}, true).result == R::Ok);
+    CHECK(ReadFile(mods / "romfs/a") == "new");
+    library.SetRunningTitle(0);
+    library.ApplyPending();
+    CHECK(ReadFile(mods / "romfs/d") == "old");
+    CHECK_FALSE(fs::exists(mods / "romfs/a"));
+
+    // Cut off between the renames
+    fs::rename(lib / mine, lib / (".old-" + mine));
+    CHECK(library.ListLoaded(kOot).size() == 2); // its files are there, but nobody's
+    library.ApplyPending();
+    CHECK(ReadFile(lib / mine / "files/romfs/d") == "old");
+    CHECK(library.Remove(kOot, mine).ok);
+    CHECK_FALSE(fs::exists(mods / "romfs/d"));
+}
+
+namespace {
+
+struct Cut {}; ///< the app ends here
+
+/// What is in a folder: relative path -> content.
+std::map<std::string, std::string> Contents(const fs::path& dir) {
+    std::map<std::string, std::string> out;
+    if (fs::exists(dir)) {
+        for (const auto& e : fs::recursive_directory_iterator(dir)) {
+            if (e.is_regular_file()) {
+                out[fs::relative(e.path(), dir).generic_string()] = ReadFile(e.path());
+            }
+        }
+    }
+    return out;
+}
+
+/// A mod of two files that a newer one of two others replaces: a in both, b in the old, c in the new.
+struct SwapBench {
+    enum Way {
+        On,      ///< from a zip, the old one is on
+        Off,     ///< from a zip, the player has turned the old one off
+        Waited,  ///< it waited for the game to stop, and turns off another mod that has c too
+        Blocked, ///< the new one can't go in: a folder is where its c goes
+    };
+    Way way;
+    Temp t;
+    const std::string mine = "zip-mine", other = "zip-other";
+    fs::path mods = fs::path(t.load()) / "mods" / kOotText;
+    fs::path lib = fs::path(t.load()) / "mod-library" / kOotText;
+    fs::path textures = fs::path(t.load()) / "textures" / kOotText / mine;
+    fs::path ctgp7 = t.root / "CTGP-7";
+
+    struct Start { ///< the app started anew
+        explicit Start(const SwapBench& b) : library(MakeLibrary(b.t)) {
+            library.SetCtgp7Dir(b.ctgp7.string());
+        }
+        Mods::Library library;
+    };
+    std::string Source(const std::string& data) const {
+        WriteFile(t.root / "src" / data, data);
+        return (t.root / "src" / data).string();
+    }
+    /// A mod as an install leaves it in the library, with all three kinds of files.
+    void Put(const fs::path& dir, const std::string& data, const V& names, const std::string& rest) const {
+        std::string files, tex, ct;
+        for (const auto& n : names) {
+            WriteFile(dir / "files/romfs" / n, data);
+            WriteFile(dir / "tex" / n, data);
+            WriteFile(dir / "ctgp7/MyStuff" / n, data);
+            const std::string comma = files.empty() ? "" : ",";
+            files += comma + "\"romfs/" + n + "\"";
+            tex += comma + "\"" + n + "\"";
+            ct += comma + "\"MyStuff/" + n + "\"";
+        }
+        WriteFile(dir / "manifest.json", "{\"schema\":1,\"id\":\"" + mine + "\",\"name\":\"Mine\",\"source\":\"" +
+                                             std::string(Mods::kZipSource) + "\",\"files\":[" + files +
+                                             "],\"texture_files\":[" + tex + "],\"ctgp7_files\":[" + ct + "]" + rest + "}");
+    }
+
+    explicit SwapBench(Way way_) : way(way_) {
+        Start start{*this};
+        auto& library = start.library;
+        const std::string old = Source("old"), theirs = Source("theirs");
+        using R = Mods::InstallResult;
+        REQUIRE(library.InstallLocal(kOot, other, "Other",
+                                     {{theirs, way == Waited ? "romfs/c" : "romfs/z"}, {theirs, "romfs/y"}})
+                    .result == R::Ok);
+        if (way == Waited) {
+            Put(lib / mine, "old", {"a", "b"}, ",\"active\":true,\"pending\":\"activate\"");
+            Put(lib / (".next-" + mine), "new", {"a", "c"}, "");
+            for (const char* n : {"a", "b"}) {
+                WriteFile(mods / "romfs" / n, "old");
+                WriteFile(textures / n, "old");
+                WriteFile(ctgp7 / "MyStuff" / n, "old");
+            }
+            return;
+        }
+        REQUIRE(library.InstallLocal(kOot, mine, "Mine", {{old, "romfs/a"}, {old, "romfs/b"}}).result == R::Ok);
+        if (way == Off) {
+            REQUIRE(library.Deactivate(kOot, mine).ok);
+        } else if (way == Blocked) {
+            WriteFile(mods / "romfs/c/player", "theirs");
+        }
+    }
+
+    /// The swap, or a start of the app after it, cut off before its `cut`th step (0: not at all). False: it got to its end.
+    bool Run(bool first, int cut) {
+        Start start{*this};
+        auto& library = start.library;
+        int step = 0;
+        library.SetStep([&] {
+            if (++step == cut) {
+                throw Cut{};
+            }
+        });
+        try {
+            if (first && way != Waited) {
+                const std::string fresh = Source("new");
+                library.InstallLocal(kOot, mine, "Mine", {{fresh, "romfs/a"}, {fresh, "romfs/c"}}, true);
+            } else {
+                library.ApplyPending();
+            }
+        } catch (const Cut&) {
+            if (ReadFile(lib / mine / "manifest.json").find("\"active\": true") == std::string::npos) {
+                for (const fs::path& dir : {mods, textures, ctgp7}) { // half written, not whole
+                    for (const auto& [name, data] : Contents(dir)) {
+                        if (data == "new") {
+                            fs::remove(dir / name); // (a texture is a link to the library's own)
+                            WriteFile(dir / name, "n");
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// One mod, whole, on or off as it should be, and nobody else's file touched.
+    void Check(bool cut, bool was_in) const {
+        std::map<std::string, std::string> want{{"romfs/y", "theirs"}, {"romfs/z", "theirs"}};
+        const auto loaded = Start{*this}.library.ListLoaded(kOot);
+        const auto found = std::find_if(loaded.begin(), loaded.end(), [&](const auto& m) { return m.id == mine; });
+        REQUIRE(found != loaded.end());
+        const bool newer = found->files == V{"romfs/a", "romfs/c"};
+        const std::string data = newer ? "new" : "old";
+        CHECK((newer || found->files == V{"romfs/a", "romfs/b"}));
+        // Off stays off when the swap was cut. One that got to its end turns the mod on, as always.
+        const bool on = way != Off || !cut || was_in;
+        CHECK((found->state == Mods::ModState::Active) == on);
+        CHECK(found->pending.empty());
+        std::map<std::string, std::string> pair{{"a", data}, {newer ? "c" : "b", data}};
+        if (way == Blocked) {
+            CHECK_FALSE(newer);
+            want["romfs/c/player"] = "theirs";
+        }
+        if (way == Waited) {
+            CHECK(newer); // it goes in at the next start
+            want.clear(); // the other one is off
+            CHECK(Contents(textures) == pair);
+            CHECK(Contents(ctgp7 / "MyStuff") == pair);
+        }
+        if (on) {
+            for (const auto& [name, content] : pair) {
+                want["romfs/" + name] = content;
+            }
+        }
+        CHECK(Contents(mods) == want);
+        CHECK(loaded.size() == (way == Blocked ? 3 : 2)); // nobody's files: only the player's
+        for (const auto& [name, content] : pair) {
+            CHECK(ReadFile(lib / mine / "files/romfs" / name) == content);
+        }
+        for (const auto& e : fs::directory_iterator(lib)) {
+            // Cut off before the first rename: the old one is whole, and the newer one waits beside
+            // it as after a question nobody answered. Turning the mod off or a new zip takes it away
+            const std::string name = e.path().filename().string();
+            CHECK((name.front() != '.' || (cut && !newer && name == ".next-" + mine)));
+        }
+    }
+    bool In() const {
+        return ReadFile(lib / mine / "manifest.json").find("\"active\": true") != std::string::npos;
+    }
+};
+
+} // namespace
+
+TEST_CASE("zipinstall: a swap cut off at any step is put right at the next start", "[frame_xr][zipinstall]") {
+    const auto way = GENERATE(SwapBench::On, SwapBench::Off, SwapBench::Waited, SwapBench::Blocked);
+    int steps = 0, again = 0;
+    for (int cut = 1;; cut++) {
+        CAPTURE(way, cut);
+        {
+            SwapBench bench{way};
+            const bool was_cut = bench.Run(true, cut);
+            const bool in = bench.In();
+            bench.Run(false, 0);
+            bench.Check(was_cut, in);
+            if (!was_cut) {
+                break;
+            }
+            bench.Run(false, 0); // and another start changes nothing
+            bench.Check(true, in);
+        }
+        steps = cut;
+        for (int second = 1;; second++) { // the start that puts it right is cut off too
+            CAPTURE(second);
+            SwapBench bench{way};
+            REQUIRE(bench.Run(true, cut));
+            const bool in = bench.In();
+            if (!bench.Run(false, second)) {
+                break;
+            }
+            again++;
+            bench.Run(false, 0);
+            bench.Check(true, in);
+        }
+    }
+    CHECK(steps >= 6); // two renames, what goes in, the manifest, the old one's folder
+    CHECK(again > 0);
+}
+
+TEST_CASE("zipinstall: a first install cut off at any step is whole or off", "[frame_xr][zipinstall]") {
+    for (int cut = 1;; cut++) {
+        CAPTURE(cut);
+        SwapBench b{SwapBench::On};
+        const std::string third = "zip-third", fresh = b.Source("new");
+        bool was_cut = false;
+        try {
+            SwapBench::Start start{b};
+            int step = 0;
+            start.library.SetStep([&] {
+                if (++step == cut) {
+                    throw Cut{};
+                }
+            });
+            start.library.InstallLocal(kOot, third, "Third", {{fresh, "romfs/d"}, {fresh, "romfs/e"}});
+        } catch (const Cut&) {
+            was_cut = true;
+        }
+        SwapBench::Start start{b};
+        start.library.ApplyPending();
+        const auto loaded = start.library.ListLoaded(kOot);
+        CHECK(loaded.size() == 3); // no files of nobody's
+        const auto found = std::find_if(loaded.begin(), loaded.end(), [&](const auto& m) { return m.id == third; });
+        REQUIRE(found != loaded.end());
+        const std::string want = found->state == Mods::ModState::Active ? "new" : "";
+        CHECK((want == "new" || cut == 1)); // before anything of it was in the game's folder
+        CHECK(ReadFile(b.mods / "romfs/d") == want);
+        CHECK(ReadFile(b.mods / "romfs/e") == want);
+        CHECK(start.library.Install(kOot, third, false).result != Mods::InstallResult::Conflict);
+        if (!was_cut) {
+            break;
+        }
+    }
+}
+
+TEST_CASE("zipinstall: what a cut in deleting a folder leaves", "[frame_xr][zipinstall]") {
+    // The old one's folder, half deleted, after the newer one went in: only that goes
+    SwapBench on{SwapBench::On};
+    REQUIRE_FALSE(on.Run(true, 0));
+    WriteFile(on.lib / (".old-" + on.mine) / "files/romfs/a", "old");
+    on.Run(false, 0);
+    on.Check(false, true);
+
+    // Whole, and then the player turns the mod off: it isn't turned on again
+    fs::copy(on.lib / on.mine, on.lib / (".old-" + on.mine), fs::copy_options::recursive);
+    REQUIRE(SwapBench::Start{on}.library.Deactivate(kOot, on.mine).ok);
+    on.Run(false, 0);
+    CHECK_FALSE(on.In());
+    CHECK_FALSE(fs::exists(on.mods / "romfs/a"));
+
+    // The newer one's, half deleted, while the old one comes back
+    SwapBench back{SwapBench::On};
+    fs::rename(back.lib / back.mine, back.lib / (".old-" + back.mine));
+    WriteFile(back.lib / back.mine / "files/romfs/a", "new");
+    back.Run(false, 0);
+    back.Check(true, true);
+}
+
+TEST_CASE("zipinstall: a newer mod never takes the player's own file in CTGP-7's folder", "[frame_xr][zipinstall]") {
+    SwapBench b{SwapBench::Off};
+    fs::remove_all(b.lib / b.mine);
+    b.Put(b.lib / b.mine, "old", {"a", "b"}, "");
+    b.Put(b.lib / (".next-" + b.mine), "new", {"a", "c"}, "");
+    WriteFile(b.ctgp7 / "MyStuff/a", "player");
+    CHECK(SwapBench::Start{b}.library.Install(kOot, b.mine, true).result == Mods::InstallResult::Conflict);
+    CHECK(ReadFile(b.ctgp7 / "MyStuff/a") == "player");
+    CHECK(ReadFile(b.lib / b.mine / "files/romfs/b") == "old");
 }
 
 TEST_CASE("zipinstall: what cannot be installed", "[frame_xr][zipinstall]") {

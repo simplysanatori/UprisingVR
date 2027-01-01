@@ -1,0 +1,55 @@
+# Uprising VR for the Steam Frame: the package, the FrameDrop zip and uprising-vr.framedrop.json, with
+# the program's own Qt (steam-frame/uprising/package-linux.sh, in the container of
+# steam-frame/portable/Containerfile, as Azahar VR's releases were built). By hand, or called by
+# release.yml; it publishes nothing. GitHub's standard arm64 runners are free for public repositories.
+name: uprising-frame
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version (e.g. 0.1.0); leave empty for a test build
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    env:
+      CONTAINER_ENGINE: docker
+      UPRISING_PKG_CACHE: ${{ github.workspace }}/../package-cache
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - name: Cache the compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.UPRISING_PKG_CACHE }}/ccache
+          key: uprising-frame-${{ github.sha }}
+          restore-keys: uprising-frame-
+      - name: Build and pack
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          V="$INPUT_VERSION"
+          echo "$V" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || V="0.1.0-dev-$(git rev-parse --short=9 HEAD)"
+          UPRISING_JOBS="$(nproc)" steam-frame/uprising/package-linux.sh "$V" "$RUNNER_TEMP/package"
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: uprising-vr-linux-arm64
+          path: |
+            ${{ runner.temp }}/package/uprising-vr-*-linux-arm64.tar.gz
+            ${{ runner.temp }}/package/uprising-vr-*-framedrop-linux-arm64.zip
+            ${{ runner.temp }}/package/uprising-vr.framedrop.json

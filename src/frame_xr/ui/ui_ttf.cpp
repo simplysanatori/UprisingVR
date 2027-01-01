@@ -8,6 +8,8 @@
 #include <cmath>
 #include <fstream>
 #include <iterator>
+#include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 
 #include "frame_xr/keyboard/stb_truetype.h" // the implementation: keyboard/stb_truetype.cpp
@@ -158,6 +160,8 @@ struct TtfFont::Impl {
     bool ok = false;
     uint8_t lut[256]{};
     std::unordered_map<uint64_t, Glyph> cache;
+    std::shared_mutex cache_mutex; ///< AzaharVR: several threads draw; a glyph stays where it is
+    Impl* fallback = nullptr; ///< AzaharVR: SetFallback
 
     bool Init() {
         const int offset = data.size() > 12 ? stbtt_GetFontOffsetForIndex(data.data(), 0) : -1;
@@ -186,7 +190,8 @@ struct TtfFont::Impl {
         std::string out = s.substr(0, i);
         while (i < s.size()) {
             const char32_t cp = NextUtf8(s, i);
-            out += cp < 0x80 || stbtt_FindGlyphIndex(&info, static_cast<int>(cp)) != 0
+            out += cp < 0x80 || stbtt_FindGlyphIndex(&info, static_cast<int>(cp)) != 0 ||
+                           (fallback && stbtt_FindGlyphIndex(&fallback->info, static_cast<int>(cp)) != 0)
                        ? Utf8Of(cp)
                        : FoldedText(cp);
         }
@@ -197,14 +202,47 @@ struct TtfFont::Impl {
         return stbtt_ScaleForMappingEmToPixels(&info, px);
     }
 
+    /// AzaharVR: a line's next letter: the face that has it (this one, or the fallback) and its
+    /// glyph there; `pen` moves by the kerning after the letter before it in the same face.
+    struct Letter {
+        const Impl* face = nullptr;
+        int glyph = 0;
+    };
+    Letter Next(const Letter& prev, char32_t cp, float px, float scale, float& pen) const {
+        Letter l{this, stbtt_FindGlyphIndex(&info, static_cast<int>(cp))};
+        if (l.glyph == 0 && fallback) {
+            if (const int g = stbtt_FindGlyphIndex(&fallback->info, static_cast<int>(cp))) {
+                l = {fallback, g};
+            }
+        }
+        if (prev.glyph && prev.face == l.face) {
+            pen += static_cast<float>(stbtt_GetGlyphKernAdvance(&l.face->info, prev.glyph, l.glyph)) *
+                   (l.face == this ? scale : l.face->Scale(px));
+        }
+        return l;
+    }
+    float Advance(const Letter& l, float px, float scale) const {
+        int adv = 0, lsb = 0;
+        stbtt_GetGlyphHMetrics(&l.face->info, l.glyph, &adv, &lsb);
+        return static_cast<float>(adv) * (l.face == this ? scale : l.face->Scale(px));
+    }
+
     const Glyph& GlyphFor(int glyph, float px, int phase) {
         const int size_q = std::max(8, static_cast<int>(px * 8.0f + 0.5f));
         const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(glyph)) << 24) |
                              (static_cast<uint64_t>(size_q) << 4) | static_cast<uint64_t>(phase);
-        if (const auto found = cache.find(key); found != cache.end()) {
-            return found->second;
+        {
+            std::shared_lock lock{cache_mutex};
+            if (const auto found = cache.find(key); found != cache.end()) {
+                return found->second;
+            }
         }
-        Glyph& out = cache[key];
+        std::unique_lock lock{cache_mutex};
+        const auto [at, added] = cache.try_emplace(key);
+        Glyph& out = at->second;
+        if (!added) {
+            return out; // another thread's meanwhile
+        }
         const float scale = Scale(static_cast<float>(size_q) / 8.0f);
         const float shift = static_cast<float>(phase) / 4.0f;
         int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -279,6 +317,10 @@ bool TtfFont::HasGlyph(char32_t cp) const { // AzaharFrame emerald
     return impl->ok && stbtt_FindGlyphIndex(&impl->info, static_cast<int>(cp)) != 0;
 }
 
+void TtfFont::SetFallback(TtfFont* other) {
+    impl->fallback = other && other != this && other->impl->ok ? other->impl.get() : nullptr;
+}
+
 float TtfFont::Width(float px, const std::string& text) const {
     if (!impl->ok) {
         return 0.0f;
@@ -286,16 +328,11 @@ float TtfFont::Width(float px, const std::string& text) const {
     const std::string s = impl->Usable(text);
     const float scale = impl->Scale(px);
     float x = 0.0f;
-    int prev = 0;
+    Impl::Letter prev;
     for (std::size_t i = 0; i < s.size();) {
-        const int g = stbtt_FindGlyphIndex(&impl->info, static_cast<int>(NextUtf8(s, i)));
-        int adv = 0, lsb = 0;
-        stbtt_GetGlyphHMetrics(&impl->info, g, &adv, &lsb);
-        if (prev) {
-            x += static_cast<float>(stbtt_GetGlyphKernAdvance(&impl->info, prev, g)) * scale;
-        }
-        x += static_cast<float>(adv) * scale;
-        prev = g;
+        const Impl::Letter l = impl->Next(prev, NextUtf8(s, i), px, scale, x);
+        x += impl->Advance(l, px, scale);
+        prev = l;
     }
     return x;
 }
@@ -340,20 +377,15 @@ float TtfFont::Draw(Canvas& cv, float x, float baseline, float px, const Color& 
     float pen = x - (align == 1 ? width * 0.5f : align == 2 ? width : 0.0f);
     const float scale = impl->Scale(px);
     const int by = static_cast<int>(std::floor(baseline + 0.5f));
-    int prev = 0;
+    Impl::Letter prev;
     for (std::size_t i = 0; i < s.size();) {
         const char32_t cp = NextUtf8(s, i);
-        const int g = stbtt_FindGlyphIndex(&impl->info, static_cast<int>(cp));
-        if (prev) {
-            pen += static_cast<float>(stbtt_GetGlyphKernAdvance(&impl->info, prev, g)) * scale;
-        }
-        int adv = 0, lsb = 0;
-        stbtt_GetGlyphHMetrics(&impl->info, g, &adv, &lsb);
+        const Impl::Letter l = impl->Next(prev, cp, px, scale, pen);
         if (cp > U' ') {
-            impl->Put(cv, g, px, pen, by, c);
+            (l.face == impl.get() ? impl.get() : impl->fallback)->Put(cv, l.glyph, px, pen, by, c);
         }
-        pen += static_cast<float>(adv) * scale;
-        prev = g;
+        pen += impl->Advance(l, px, scale);
+        prev = l;
     }
     return width;
 }

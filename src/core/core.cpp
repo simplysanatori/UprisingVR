@@ -20,6 +20,7 @@
 #include "audio_core/hle/hle.h"
 #include "audio_core/lle/lle.h"
 #include "common/arch.h"
+#include "common/frame_way.h" // AzaharVR
 #include "common/logging/log.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -69,6 +70,7 @@
 #include "core/loader/loader.h"
 #include "core/movie.h"
 #include "core/savestate.h"
+#include "core/state_mods.h" // AzaharVR
 #ifdef ENABLE_SCRIPTING
 #include "core/rpc/server.h"
 #endif
@@ -324,6 +326,15 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         if (autosave_writer) {
             autosave_writer->WaitIdle(); // AzaharFrame autosave: an undo file still being written
         }
+        // AzaharVR: LoadStateAt refuses in a room, but only after the moment before was saved, and
+        // that took the place of the one Undo Load had. So it's asked here first.
+        if (const auto member = Network::GetRoomMember().lock(); member && member->IsConnected()) {
+            autosave_loading_path.clear();
+            autosave_loading_time = 0;
+            LOG_ERROR(Core, "Error loading: connected to multiplayer");
+            status_details = "Unable to load while connected to multiplayer";
+            return ResultStatus::ErrorSavestate;
+        }
         if (const std::string path = std::exchange(autosave_loading_path, {}); !path.empty()) {
             // AzaharFrame advfix: still the state the list showed (after the writer's last write)
             if (!Autosave::SameState(path, title_id, std::exchange(autosave_loading_time, 0))) {
@@ -557,6 +568,10 @@ bool System::RequestAutosave(Autosave::Reason reason) {
 }
 
 bool System::RequestLoadAutosave(const std::string& path, bool anyway, u64 time) {
+    if (Common::FrameWay::Together()) { // AzaharVR
+        LOG_INFO(Core, "No autosave is loaded while others play along");
+        return false;
+    }
     std::scoped_lock lock{signal_mutex};
     if (current_signal != Signal::None) {
         LOG_ERROR(Core, "Unable to load an autosave as {} is ongoing", current_signal);
@@ -683,6 +698,12 @@ void System::MakeAutosave() {
 }
 
 bool System::SendSignal(System::Signal signal, u32 param) {
+    if ((signal == Signal::Save || signal == Signal::Load || signal == Signal::LoadAnyway ||
+         signal == Signal::Autosave) &&
+        Common::FrameWay::Together()) { // AzaharVR: whoever asks, scripts (rpc) too
+        LOG_INFO(Core, "Unable to {} while others play along", signal);
+        return false;
+    }
     std::scoped_lock lock{signal_mutex};
     if (current_signal != signal && current_signal != Signal::None) {
         LOG_ERROR(Core, "Unable to {} as {} is ongoing", signal, current_signal);
@@ -699,6 +720,7 @@ System::ResultStatus System::SingleStep() {
 
 System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::string& filepath,
                                   Frontend::EmuWindow* secondary_window) {
+    const std::lock_guard console{Common::FrameWay::g_console}; // AzaharVR
     Settings::ResetTemporaryFrameLimit();
     FileUtil::SetCurrentRomPath(filepath);
     if (early_app_loader) {
@@ -924,17 +946,17 @@ void System::LoadAMTitles() {
     if (!am) {
         return;
     }
-    bool bundle_registered = false;
-    if (!GetCartridge().empty()) {
-        auto tar = FileUtil::TarArchive::OpenTarArchive(GetCartridge());
+    // The bundle of the booted application is registered first, so that its titles take
+    // precedence over the ones of an inserted cartridge bundle.
+    app_loader->LoadBundle();
+    const auto& cartridge = GetCartridge();
+    // TODO(PabloMK7): This path comparation is a weak check but it shouldn't have any side effects.
+    if (!cartridge.empty() && cartridge != app_loader->GetFilePath()) {
+        auto tar = FileUtil::TarArchive::OpenTarArchive(cartridge);
         if (tar) {
             tar.reset();
-            am->GetBundleCIAHandler()->RegisterBundle(GetCartridge());
-            bundle_registered = true;
+            am->GetBundleCIAHandler()->RegisterBundle(cartridge);
         }
-    }
-    if (!bundle_registered) {
-        app_loader->LoadBundle();
     }
     am->ScanForAllTitles();
 }
@@ -1142,6 +1164,7 @@ void System::RegisterImageInterface(std::shared_ptr<Frontend::ImageInterface> im
 }
 
 void System::Shutdown(bool is_deserializing) {
+    const std::lock_guard console{Common::FrameWay::g_console}; // AzaharVR
 
 #ifdef ENABLE_SCRIPTING
     // Stop the RPC server before anything its requests may touch is torn down
@@ -1203,6 +1226,7 @@ void System::Shutdown(bool is_deserializing) {
 }
 
 void System::Reset() {
+    const std::lock_guard console{Common::FrameWay::g_console}; // AzaharVR
     // This is NOT a proper reset, but a temporary workaround by shutting down the system and
     // reloading.
     // TODO: Properly implement the reset
@@ -1378,6 +1402,9 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     // Flush on save, don't flush on load
     const bool should_flush = !Archive::is_loading::value;
     gpu->ClearAll(should_flush);
+    if (Archive::is_saving::value) {
+        gpu->FinishHeldTransfer(); // AzaharVR timing: before anything that would have to record it
+    }
     ar&* timing.get();
     for (u32 i = 0; i < num_cores; i++) {
         ar&* cpu_cores[i].get();
@@ -1387,6 +1414,7 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     // AzaharFrame romfsload: the state keeps where the RomFS sat in the ROM file it was made
     // with; the running ROM may hold the game elsewhere (FileSys::UseRunningRomFS)
     if (Archive::is_loading::value && app_loader) {
+        StateMods::LoadStarts(); // AzaharVR
         archive_manager->UseRunningRomFS(*app_loader);
     }
 
@@ -1410,6 +1438,13 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         ar & cheats_pid;
         timing->UnlockEventQueue();
         cheat_engine.Connect(cheats_pid);
+        if (StateMods::g_on) { // AzaharVR
+            for (const auto& process : kernel->GetProcessList()) {
+                if (process && process->codeset) {
+                    StateMods::CodeLoaded(process->codeset->program_id, process->codeset->memory);
+                }
+            }
+        }
 
         if (Settings::values.custom_textures) {
             custom_tex_manager->FindCustomTextures();

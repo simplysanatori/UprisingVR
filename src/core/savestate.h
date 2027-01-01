@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "common/frame_app.h"
 #include "common/frame_product.h"
 #include "common/common_types.h"
 #include "common/transient_memory.h"
@@ -60,10 +61,13 @@ inline constexpr std::string_view kFrameBuildTag = "AZF ";
 
 /// Shown once, the first time a state is saved or loaded.
 inline constexpr const char* kSaveStatesAboutTitle = "About Save States";
-inline constexpr const char* kSaveStatesAboutBody =
-    "Save states are NOT a replacement for saving in the game. They only load in the version of "
-    "Azahar for Frame that made them, so after an update older ones may not load. Save in the "
-    "game before you update.";
+inline std::string SaveStatesAboutBody() {
+    return std::string("Save states are NOT a replacement for saving in the game. They only load "
+                       "in the version of ") +
+           Common::FrameApp::Get().long_name +
+           " that made them, so after an update older ones may not load. Save in the game before "
+           "you update.";
+}
 inline constexpr const char* kSaveStatesAboutButton = "Got It";
 /// A state from another build: Cancel, Load Anyway.
 inline constexpr const char* kLoadAnywayButton = "Load Anyway";
@@ -74,13 +78,14 @@ inline constexpr const char* kSaveStateNotLoadedBody =
     "The game and its save data weren't changed.";
 /// AzaharFrame advfix: a save state (a slot or Quick Save) that could not be written.
 inline constexpr const char* kSaveFailedTitle = "Couldn't Save State";
-inline const std::string kSaveFailedBody =
-    std::string("The game is still running. Try another slot, or free up space on the ") +
-    Common::FrameProduct::kHeadset + ".";
+inline std::string SaveFailedAdvice() {
+    return std::string("The game is still running. Try another slot, or free up space on the ") +
+           Common::FrameApp::Device() + ".";
+}
 /// Why a state file could not be written, when known.
 enum class SaveFailure : u8 { Unknown, NoSpace, Write };
 /// The notice's body: the reason on a line of its own ("Not Enough Space", "Couldn't Write the
-/// File"), then kSaveFailedBody; kSaveFailedBody alone when the reason is not known.
+/// File"), then SaveFailedAdvice; it alone when the reason is not known.
 std::string SaveFailedBody(SaveFailure failure);
 /// NoSpace when the folder of `path` (or the nearest one that exists) has less free space than
 /// `needed` bytes, else Write.
@@ -120,9 +125,14 @@ void WriteStateFile(const std::string& path, std::span<const u8> header, std::sp
 /// AzaharFrame savemem: writes (replacing, atomically as WriteStateFile) a state file from the
 /// serialized system: the header, then `raw` compressed into it as it is written
 /// (Common::Compression::CompressDataZSTDTo, the same zstd frame), so no compressed copy of the
-/// state is held. Returns the file's size; throws on failure.
+/// state is held. Returns the file's size; throws on failure. `durable` false: without waiting for
+/// the disk (Common::AtomicFileWriter::Commit).
 std::size_t WriteStateFileFrom(const std::string& path, std::span<const u8> header,
-                               std::span<const u8> raw);
+                               std::span<const u8> raw, bool durable = true);
+/// The slot's file is on the disk before the save counts as done: every slot's but Undo Load's
+/// (Autosave::kUndoLoadSlot). That one is written on the emulation thread before each load, and the
+/// game stood still for as long as a busy disk took.
+bool SaveIsDurable(u32 slot);
 /// AzaharFrame savemem: removes `<states_dir><program id>.*.cst.tmp`: what a save killed during
 /// its write (a crash, the display lost) left beside a slot (its file was never replaced). The
 /// game's start does it, once the writer is idle. Returns how many went.

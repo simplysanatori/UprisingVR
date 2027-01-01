@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "frame_xr/menu/look.h"
 #include "frame_xr/ui/ui_canvas.h"
 #include "frame_xr/ui/ui_ttf.h"
 
@@ -26,32 +27,61 @@ namespace FrameXr::Menu {
 using frame_xr::ui::Canvas;
 using frame_xr::ui::Color;
 
-/// Material 3 dark scheme tokens, 0xRRGGBB (steam-frame/dev/make-md3-fonts.py notes how they
-/// were made: material-color-utilities, SchemeTonalSpot, 2021 spec, dark, seed #9CC9FF).
+/// Material 3's colour roles, 0xRRGGBB, as the look in use has them (look.h).
 namespace Tok {
-constexpr uint32_t kPrimary = 0xA0CAFD;
-constexpr uint32_t kOnPrimary = 0x003258;
-constexpr uint32_t kPrimaryContainer = 0x194975;
-constexpr uint32_t kOnPrimaryContainer = 0xD1E4FF;
-constexpr uint32_t kSecondary = 0xBBC7DB;
-constexpr uint32_t kSecondaryContainer = 0x3B4858;
-constexpr uint32_t kOnSecondaryContainer = 0xD6E3F7;
-constexpr uint32_t kSurface = 0x111418;
-constexpr uint32_t kSurfaceContainerLow = 0x191C20;
-constexpr uint32_t kSurfaceContainer = 0x1D2024;
-constexpr uint32_t kSurfaceContainerHigh = 0x272A2F;
-constexpr uint32_t kSurfaceContainerHighest = 0x32353A;
-constexpr uint32_t kOnSurface = 0xE1E2E8;
-constexpr uint32_t kOnSurfaceVariant = 0xC3C7CF;
-constexpr uint32_t kOutline = 0x8D9199;
-constexpr uint32_t kOutlineVariant = 0x42474E;
-constexpr uint32_t kInverseSurface = 0xE1E2E8;
-constexpr uint32_t kInverseOnSurface = 0x2E3135;
-constexpr uint32_t kInversePrimary = 0x35618E; ///< AzaharFrame remap: snackbar actions (primary tone 40)
-constexpr uint32_t kError = 0xFFB4AB;
-constexpr uint32_t kErrorContainer = 0x93000A;
-constexpr uint32_t kOnErrorContainer = 0xFFDAD6;
+inline constexpr const uint32_t& kPrimary = LookDetail::live.palette.primary;
+inline constexpr const uint32_t& kOnPrimary = LookDetail::live.palette.on_primary;
+inline constexpr const uint32_t& kPrimaryContainer = LookDetail::live.palette.primary_container;
+inline constexpr const uint32_t& kOnPrimaryContainer = LookDetail::live.palette.on_primary_container;
+inline constexpr const uint32_t& kSecondary = LookDetail::live.palette.secondary;
+inline constexpr const uint32_t& kSecondaryContainer = LookDetail::live.palette.secondary_container;
+inline constexpr const uint32_t& kOnSecondaryContainer = LookDetail::live.palette.on_secondary_container;
+inline constexpr const uint32_t& kSurface = LookDetail::live.palette.surface;
+inline constexpr const uint32_t& kSurfaceContainerLow = LookDetail::live.palette.surface_container_low;
+inline constexpr const uint32_t& kSurfaceContainer = LookDetail::live.palette.surface_container;
+inline constexpr const uint32_t& kSurfaceContainerHigh = LookDetail::live.palette.surface_container_high;
+inline constexpr const uint32_t& kSurfaceContainerHighest = LookDetail::live.palette.surface_container_highest;
+inline constexpr const uint32_t& kOnSurface = LookDetail::live.palette.on_surface;
+inline constexpr const uint32_t& kOnSurfaceVariant = LookDetail::live.palette.on_surface_variant;
+inline constexpr const uint32_t& kOutline = LookDetail::live.palette.outline;
+inline constexpr const uint32_t& kOutlineVariant = LookDetail::live.palette.outline_variant;
+inline constexpr const uint32_t& kInverseSurface = LookDetail::live.palette.inverse_surface;
+inline constexpr const uint32_t& kInverseOnSurface = LookDetail::live.palette.inverse_on_surface;
+inline constexpr const uint32_t& kInversePrimary = LookDetail::live.palette.inverse_primary;
+inline constexpr const uint32_t& kError = LookDetail::live.palette.error;
+inline constexpr const uint32_t& kErrorContainer = LookDetail::live.palette.error_container;
+inline constexpr const uint32_t& kOnErrorContainer = LookDetail::live.palette.on_error_container;
 } // namespace Tok
+
+/// The look's sizes (look.h), dp.
+namespace Dim {
+inline constexpr const float& kPanelRadius = LookDetail::live.sizes.panel_radius;
+inline constexpr const float& kRailW = LookDetail::live.sizes.rail_w;
+inline constexpr const float& kRailItemH = LookDetail::live.sizes.rail_item_h;
+inline constexpr const float& kRailItemSmallH = LookDetail::live.sizes.rail_item_small_h;
+inline constexpr const float& kRailTop = LookDetail::live.sizes.rail_top;
+inline constexpr const float& kPaneMargin = LookDetail::live.sizes.pane_margin;
+inline constexpr const float& kPaneRadius = LookDetail::live.sizes.pane_radius;
+inline constexpr const float& kPad = LookDetail::live.sizes.pad;
+inline constexpr const float& kPadY = LookDetail::live.sizes.pad_y;
+inline constexpr const float& kHeadingH = LookDetail::live.sizes.heading_h;
+inline constexpr const float& kStripH = LookDetail::live.sizes.strip_h;
+inline constexpr const float& kRowH = LookDetail::live.sizes.row_h;
+inline constexpr const float& kFrontRowH = LookDetail::live.sizes.front_row_h;
+inline constexpr const float& kBarGap = LookDetail::live.sizes.bar_gap;
+inline constexpr const float& kRowOut = LookDetail::live.sizes.row_out;
+inline constexpr const float& kControlW = LookDetail::live.sizes.control_w;
+inline constexpr const bool& kOneColumn = LookDetail::live.sizes.one_column;
+inline constexpr const float& kControlH = LookDetail::live.sizes.control_h;
+inline constexpr const float& kLabelGap = LookDetail::live.sizes.label_gap;
+inline constexpr const float& kStatRowH = LookDetail::live.sizes.stat_row_h;
+inline constexpr const float& kSwitchW = LookDetail::live.sizes.switch_w;
+inline constexpr const float& kChipH = LookDetail::live.sizes.chip_h;
+inline constexpr const bool& kOneMark = LookDetail::live.sizes.one_mark;
+inline constexpr const float& kDiagramText = LookDetail::live.sizes.diagram_text;
+inline constexpr const float& kMenuItemH = LookDetail::live.sizes.menu_item_h;
+inline constexpr const float& kMenuPad = LookDetail::live.sizes.menu_pad;
+} // namespace Dim
 
 /// Material state layer opacities.
 constexpr float kHoverLayer = 0.08f;
@@ -71,6 +101,7 @@ enum class Type {
     Title,     ///< the filled button: 20, Medium
     Headline,  ///< the game's title: 26
     Tooltip,   ///< plain tooltips: 14
+    Typed,     ///< the keyboard's letters: 26
 };
 
 struct Rect {
@@ -92,7 +123,15 @@ struct Rect {
     }
 };
 
+/// `c`, a page's labels and controls, out to where its rows' grounds and buttons end.
+inline Rect Wide(const Rect& c) {
+    // Material's rows reach 12 past them, its buttons don't. In one column both end together.
+    const float out = Dim::kRowOut + (Dim::kOneColumn ? 6.0f : -12.0f);
+    return {c.x0 - out, c.y0, c.x1 + out, c.y1};
+}
+
 enum class ButtonStyle { Filled, Tonal, Danger, Text };
+enum class CardKind { Slot, Autosave, List, Dialog, Snackbar, Keyboard, Key, KeyLit };
 
 /// AzaharFrame menuux: a line of text as drawn (for the overflow tests): its box from the cap
 /// height to the baseline, the clip it was drawn in, the text.
@@ -118,6 +157,29 @@ public:
     /// Drawing outside `r` is dropped (a scrolled list); ClearClip ends it.
     void Clip(const Rect& r);
     void ClearClip();
+    const Rect& Clipped() const {
+        return clip;
+    }
+    /// AzaharVR: the canvas, for a look's own shapes (pixels, Px() a dp; keep to its clip).
+    Canvas& Target() {
+        return *cv;
+    }
+    /// AzaharVR: sliders without their knob while something else stands for it.
+    void HideKnob(bool hide) {
+        knob_hidden = hide;
+    }
+    bool KnobHidden() const {
+        return knob_hidden;
+    }
+    /// AzaharVR: from now on tooltips are drawn here, not where they are asked for (an empty one:
+    /// off).
+    void TooltipsIn(const Rect& strip) {
+        tip_strip = strip;
+    }
+    /// AzaharVR: how wide a line in the strip can be.
+    float StripTextWidth() const {
+        return tip_strip.W() - 48.0f;
+    }
 
     // Primitives (dp).
     void Fill(const Rect& r, float radius, uint32_t rgb, float opacity = 1.0f);
@@ -136,10 +198,17 @@ public:
     /// Text at any size (dp), for the controller diagram's labels.
     float TextSized(float x, float baseline, float size_dp, bool medium, uint32_t rgb,
                     const std::string& s, int align = 0, float opacity = 1.0f);
+    /// AzaharVR: the same in any of the look's faces, for its own parts.
+    float TextIn(Face face, float x, float baseline, float size_dp, uint32_t rgb,
+                 const std::string& s, int align = 0, float opacity = 1.0f);
+    float TextWidthIn(Face face, float size_dp, const std::string& s) const;
+    float CapHeightIn(Face face, float size_dp) const;
     float TextWidth(Type type, const std::string& s) const;
     float TextWidthSized(float size_dp, bool medium, const std::string& s) const;
     float CapHeightSized(float size_dp, bool medium) const;
     std::string Fit(Type type, const std::string& s, float width) const;
+    /// For TextSized(size_dp, not medium).
+    std::string FitSized(float size_dp, const std::string& s, float width) const;
     void Icon(float cx, float cy, float size, char32_t icon, bool filled, uint32_t rgb,
               float opacity = 1.0f);
     /// Straight-alpha RGBA8 pixels drawn into `r`.
@@ -154,7 +223,23 @@ public:
     /// A state layer of `rgb` over `r` for `state` (nothing at rest or disabled).
     void StateLayer(const Rect& r, float radius, uint32_t rgb, State state);
 
-    // Components (dp). Hit targets are the rectangles given; each is at least 48 dp tall.
+    // Components (dp). Hit targets are the rectangles given; each is at least 48 dp tall. Each is
+    // the look's own part when it has one (look.h), else Material's, M3... below.
+    /// The whole menu's ground, and the open tab's.
+    void Panel(const Rect& r, float radius);
+    void Pane(const Rect& r, float radius);
+    /// The open page's name over it (Material: nothing), with Back before an inner page's.
+    void Heading(const Rect& r, const std::string& text, bool back = false,
+                 State state = State::Rest);
+    /// Where Back is in a heading.
+    static Rect HeadingBack(const Rect& r);
+    /// Under a row's label and control: Material's state layer when the row itself is clicked
+    /// (`whole`), else nothing.
+    void Row(const Rect& r, float radius, State state, bool whole);
+    /// A ground of its own: a save slot, the autosave card, an open list, a dialog. Material: `rgb`
+    /// at `opacity`, `on` over it for the state.
+    void Card(const Rect& r, CardKind kind, float radius, uint32_t rgb, float opacity, uint32_t on,
+              State state);
     /// A navigation rail item: the indicator pill (56 x 32) with the icon, the label under it.
     void RailItem(const Rect& r, char32_t icon, const std::string& label, bool active, State state);
     /// A common button: the icon (may be 0) before the label, a full pill.
@@ -169,9 +254,11 @@ public:
                    int pressed, bool disabled = false);
     /// A switch centred vertically in `r`, at its right end (52 x 32).
     void Switch(const Rect& r, bool on, State state);
+    /// Where Slider's track is in `r` (hit testing).
+    SliderEnds SliderTrack(const Rect& r, bool with_value = true) const;
     /// A slider in `r`: `t` 0..1, the value text at the right.
     void Slider(const Rect& r, float t, const std::string& value, State state, int stops = 0,
-                float value_w = 64.0f);
+                bool with_value = true);
     /// A tonal menu button showing `value` with a drop-down arrow.
     /// `recommended`: the Recommended badge (name_chip.h) after the value.
     void MenuButton(const Rect& r, const std::string& value, bool open, State state,
@@ -180,8 +267,14 @@ public:
     /// `recommended` is the index of the option with the Recommended badge after it (-1 = none).
     Rect Menu(const Rect& r, const std::vector<std::string>& options, int selected, int hover,
               int recommended = -1);
-    static float MenuItemHeight() {
-        return 48.0f;
+    /// How tall a menu of `options` is, and where its item `i` is in its box (hit testing).
+    static float MenuHeight(std::size_t options) {
+        return Dim::kMenuPad * 2.0f + Dim::kMenuItemH * static_cast<float>(options);
+    }
+    static Rect MenuItem(const Rect& box, std::size_t i) {
+        const float y0 = box.y0 + Dim::kMenuPad;
+        return {box.x0, y0 + Dim::kMenuItemH * static_cast<float>(i), box.x1,
+                y0 + Dim::kMenuItemH * static_cast<float>(i + 1)};
     }
     /// A plain tooltip above (or below) the point.
     void Tooltip(float cx, float y, const std::string& text, bool above = true);
@@ -197,18 +290,39 @@ public:
     /// The segments' edges in `r` (count + 1 values), as Segmented draws them (hit testing).
     std::vector<float> SegmentEdges(const Rect& r, const std::vector<std::string>& options) const;
 
+    // Material's own, for a look's part that draws over them.
+    void M3RailItem(const Rect& r, char32_t icon, const std::string& label, bool active, State state);
+    void M3Button(const Rect& r, ButtonStyle style, char32_t icon, const std::string& label,
+                  State state, Type type);
+    void M3Tile(const Rect& r, ButtonStyle style, char32_t icon, const std::string& label,
+                State state);
+    void M3Segmented(const Rect& r, const std::vector<std::string>& options, int selected, int hover,
+                     int pressed, bool disabled);
+    float M3SegmentedWidth(const std::vector<std::string>& options, float max_width) const;
+    std::vector<float> M3SegmentEdges(const Rect& r, const std::vector<std::string>& options) const;
+    void M3Switch(const Rect& r, bool on, State state);
+    void M3Slider(const Rect& r, float t, const std::string& value, State state, int stops,
+                  bool with_value);
+    void M3MenuButton(const Rect& r, const std::string& value, bool open, State state,
+                      bool recommended);
+    void M3Menu(const Rect& box, const std::vector<std::string>& options, int selected, int hover,
+                int recommended);
+
 private:
     float D(float dp) const {
         return dp * s;
     }
-    frame_xr::ui::TtfFont& FontFor(bool medium) const;
+    bool StripTooltip(const std::string& text);
     float SizeOf(Type type) const;
-    bool Medium(Type type) const;
+    Face FaceOf(Type type) const;
 
     Canvas* cv = nullptr;
     float s;
+    frame_xr::ui::TtfFont* faces[3]; ///< by Face
     std::vector<DrawnText>* record = nullptr; ///< AzaharFrame menuux
     Rect clip{-1e9f, -1e9f, 1e9f, 1e9f};
+    Rect tip_strip{}; ///< AzaharVR: TooltipsIn
+    bool knob_hidden = false; ///< AzaharVR: HideKnob
 };
 
 /// Opaque colour from 0xRRGGBB with an opacity.

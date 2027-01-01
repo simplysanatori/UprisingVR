@@ -149,9 +149,49 @@ constexpr std::string_view PositionOutput =
     "    gl_Position = EyeShift(gl_Position);\n";
 #endif
 
+/// AzaharVR: see kOutputsReadId.
+static std::string OutputsReadDefinition() {
+    return fmt::format("layout(constant_id = {}) const int outputs_read = -1;\n", kOutputsReadId);
+}
+
+/// AzaharVR: a line that writes an output, only for a fragment shader that reads it.
+static std::string OutputCode(u32 bit, std::string_view code, bool only_if_read) {
+    return only_if_read
+               ? fmt::format("    if ((outputs_read & {}) != 0) {{\n    {}    }}\n", bit, code)
+               : std::string{code};
+}
+
+static std::string OutputCode(Attributes output, std::string_view code, bool only_if_read) {
+    return OutputCode(1u << static_cast<u32>(output), code, only_if_read);
+}
+
+// AzaharVR: a quaternion's rotation times its squared length, which is the same for q and -q, so that
+// it can be interpolated between any vertices. The fragment shader puts the length right.
+static std::string LightMatrixOutput(bool only_if_read) {
+    return "\nvoid SetLightMatrix(vec4 q) {\n"
+           "    vec4 s = q * q;\n" +
+           OutputCode(ATTRIBUTE_NORMQUAT,
+                      "    light_x = vec3(s.w + s.x - s.y - s.z, 2.0 * (q.x * q.y + q.w * q.z), "
+                      "2.0 * (q.x * q.z - q.w * q.y));\n",
+                      only_if_read) +
+           OutputCode(ATTRIBUTE_LIGHT_Y,
+                      "    light_y = vec3(2.0 * (q.x * q.y - q.w * q.z), s.w - s.x + s.y - s.z, "
+                      "2.0 * (q.y * q.z + q.w * q.x));\n",
+                      only_if_read) +
+           OutputCode(ATTRIBUTE_LIGHT_Z,
+                      "    light_z = vec3(2.0 * (q.x * q.z + q.w * q.y), "
+                      "2.0 * (q.y * q.z - q.w * q.x), s.w - s.x - s.y + s.z);\n",
+                      only_if_read) +
+           "}\n";
+}
+
 static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_planes,
-                                                 bool separable_shader) {
+                                                 bool separable_shader, bool light_matrix = false,
+                                                 bool outputs_by_use = false) {
     std::string out;
+    if (outputs_by_use) { // AzaharVR
+        out += OutputsReadDefinition();
+    }
 
     const auto append_variable = [&](std::string_view var, int location) {
         if (separable_shader) {
@@ -165,7 +205,13 @@ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_p
     append_variable("vec2 texcoord1", ATTRIBUTE_TEXCOORD1);
     append_variable("vec2 texcoord2", ATTRIBUTE_TEXCOORD2);
     append_variable("float texcoord0_w", ATTRIBUTE_TEXCOORD0_W);
-    append_variable("vec4 normquat", ATTRIBUTE_NORMQUAT);
+    if (light_matrix) {
+        append_variable("vec3 light_x", ATTRIBUTE_NORMQUAT);
+        append_variable("vec3 light_y", ATTRIBUTE_LIGHT_Y);
+        append_variable("vec3 light_z", ATTRIBUTE_LIGHT_Z);
+    } else {
+        append_variable("vec4 normquat", ATTRIBUTE_NORMQUAT);
+    }
     append_variable("vec3 view", ATTRIBUTE_VIEW);
 
     if (is_output && separable_shader) {
@@ -183,11 +229,15 @@ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_p
         }
         out += "};\n";
     }
+    if (is_output && light_matrix) {
+        out += LightMatrixOutput(outputs_by_use);
+    }
 
     return out;
 }
 
-std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_shader) {
+std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_shader,
+                                        bool light_matrix, bool outputs_by_use) {
     std::string out;
     if (separable_shader) {
         out += "#extension GL_ARB_separate_shader_objects : enable\n";
@@ -205,7 +255,9 @@ std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_sha
                     ATTRIBUTE_POSITION, ATTRIBUTE_COLOR, ATTRIBUTE_TEXCOORD0, ATTRIBUTE_TEXCOORD1,
                     ATTRIBUTE_TEXCOORD2, ATTRIBUTE_TEXCOORD0_W, ATTRIBUTE_NORMQUAT, ATTRIBUTE_VIEW);
 
-    out += GetVertexInterfaceDeclaration(true, use_clip_planes, separable_shader);
+    // AzaharVR: only the light matrix takes work here, the rest is handed on as it is.
+    out += GetVertexInterfaceDeclaration(true, use_clip_planes, separable_shader, light_matrix,
+                                         outputs_by_use);
     out += VSUniformBlockDef;
 
     out += R"(
@@ -215,8 +267,9 @@ void main() {
     texcoord1 = vert_texcoord1;
     texcoord2 = vert_texcoord2;
     texcoord0_w = vert_texcoord0_w;
-    normquat = vert_normquat;
-    view = vert_view;
+)";
+    out += light_matrix ? "    SetLightMatrix(vert_normquat);\n" : "    normquat = vert_normquat;\n";
+    out += R"(    view = vert_view;
     vec4 vtx_pos = SanitizeVertex(vert_position);
     if (flip_viewport) {
         vtx_pos.y = -vtx_pos.y;
@@ -309,7 +362,8 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
         }
         out += "void EmitVtx() {}\n";
     } else {
-        out += GetVertexInterfaceDeclaration(true, extra.use_clip_planes, separable_shader);
+        out += GetVertexInterfaceDeclaration(true, extra.use_clip_planes, separable_shader,
+                                             extra.light_matrix, extra.outputs_by_use);
 
         // output attributes declaration
         for (u32 i = 0; i < config.state.num_outputs; ++i) {
@@ -355,25 +409,41 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
             out += "    }\n\n";
         }
 
-        out += "    normquat = GetVertexQuaternion();\n";
+        const auto write = [&](auto output, std::string_view code) { // AzaharVR
+            out += OutputCode(output, code, extra.outputs_by_use);
+        };
+        if (extra.light_matrix) {
+            out += "    SetLightMatrix(GetVertexQuaternion());\n";
+        } else {
+            write(ATTRIBUTE_NORMQUAT, "    normquat = GetVertexQuaternion();\n");
+        }
         out += "    vec4 vtx_color = vec4(" + semantic(VSOutputAttributes::COLOR_R) + ", " +
                semantic(VSOutputAttributes::COLOR_G) + ", " +
                semantic(VSOutputAttributes::COLOR_B) + ", " +
                semantic(VSOutputAttributes::COLOR_A) + ");\n";
-        out += "    primary_color = min(abs(vtx_color), vec4(1.0));\n\n";
+        if (extra.outputs_by_use) { // AzaharVR
+            write(ATTRIBUTE_COLOR, "    primary_color.rgb = min(abs(vtx_color.rgb), vec3(1.0));\n");
+            write(kAlphaRead, "    primary_color.a = min(abs(vtx_color.a), 1.0);\n");
+        } else {
+            out += "    primary_color = min(abs(vtx_color), vec4(1.0));\n\n";
+        }
 
-        out += "    texcoord0 = vec2(" + semantic(VSOutputAttributes::TEXCOORD0_U) + ", " +
-               semantic(VSOutputAttributes::TEXCOORD0_V) + ");\n";
-        out += "    texcoord1 = vec2(" + semantic(VSOutputAttributes::TEXCOORD1_U) + ", " +
-               semantic(VSOutputAttributes::TEXCOORD1_V) + ");\n\n";
+        write(ATTRIBUTE_TEXCOORD0, "    texcoord0 = vec2(" +
+                                       semantic(VSOutputAttributes::TEXCOORD0_U) + ", " +
+                                       semantic(VSOutputAttributes::TEXCOORD0_V) + ");\n");
+        write(ATTRIBUTE_TEXCOORD1, "    texcoord1 = vec2(" +
+                                       semantic(VSOutputAttributes::TEXCOORD1_U) + ", " +
+                                       semantic(VSOutputAttributes::TEXCOORD1_V) + ");\n\n");
 
-        out += "    texcoord0_w = " + semantic(VSOutputAttributes::TEXCOORD0_W) + ";\n";
-        out += "    view = vec3(" + semantic(VSOutputAttributes::VIEW_X) + ", " +
-               semantic(VSOutputAttributes::VIEW_Y) + ", " + semantic(VSOutputAttributes::VIEW_Z) +
-               ");\n\n";
+        write(ATTRIBUTE_TEXCOORD0_W,
+              "    texcoord0_w = " + semantic(VSOutputAttributes::TEXCOORD0_W) + ";\n");
+        write(ATTRIBUTE_VIEW, "    view = vec3(" + semantic(VSOutputAttributes::VIEW_X) + ", " +
+                                  semantic(VSOutputAttributes::VIEW_Y) + ", " +
+                                  semantic(VSOutputAttributes::VIEW_Z) + ");\n\n");
 
-        out += "    texcoord2 = vec2(" + semantic(VSOutputAttributes::TEXCOORD2_U) + ", " +
-               semantic(VSOutputAttributes::TEXCOORD2_V) + ");\n\n";
+        write(ATTRIBUTE_TEXCOORD2, "    texcoord2 = vec2(" +
+                                       semantic(VSOutputAttributes::TEXCOORD2_U) + ", " +
+                                       semantic(VSOutputAttributes::TEXCOORD2_V) + ");\n\n");
         out += "}\n";
     }
 

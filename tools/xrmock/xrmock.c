@@ -37,6 +37,10 @@
 //                             seconds after the session began
 //   MOCK_XR_IPD_JITTER=<m>    the eyes this much further apart and closer, alternating each
 //                             display frame (eye positions that jitter)
+//   MOCK_XR_LOCAL_Y=<m>[,<m>@<s>]  AzaharVR: how high over the floor LOCAL's origin is (1.6, where
+//                             the head began; 0: on the floor, as ALVR sets SteamVR's seated
+//                             zero), and optionally where a recentre puts it at <s> seconds after
+//                             the session began (referenceSpaceChangePending)
 //   MOCK_XR_SPACEWARP=1       offer XR_FB_space_warp
 //   MOCK_XR_EXTENSIONS=a,b    replace the list of extensions offered
 //   MOCK_XR_SKIP=1            a frame begun late loses refreshes (the display
@@ -48,6 +52,13 @@
 //                             app's queue to go idle is an error (off unless
 //                             set: it stalls the app's queue)
 //   MOCK_XR_INPUT_SCRIPT=<f>  scripted controller input, see README.md
+//   MOCK_XR_RUNTIME_NAME=<n>  AzaharVR: the runtime name reported (e.g. "VIVE WAVE" for the XR Elite)
+//   MOCK_XR_HTC_PASSTHROUGH=1 AzaharVR: offer XR_HTC_passthrough (create/destroy, its layer type)
+//                             =unsupported: listed, but xrCreatePassthroughHTC answers
+//                             XR_ERROR_FUNCTION_UNSUPPORTED and still writes a handle (the
+//                             tester's Virtual Desktop runtime with the XR Elite, Azahar VR 1.6.0)
+//   MOCK_XR_MAX_LAYERS=<n>    AzaharVR: a frame with more layers is an error (the XR Elite
+//                             freezes over 8 while passthrough shows)
 //   MOCK_XR_PROFILE=<p>       AzaharVR: the controllers' interaction profile once the action
 //                             sets are attached (oculus/touch_controller, valve/index_controller,
 //                             htc/vive_focus3_controller, valve/frame_controller, ...); default:
@@ -172,6 +183,8 @@ static float gFov[4] = {-0.84f, 0.84f, 0.84f, -0.84f};
 static int gIpdStepSaid = 0;
 static double gEyesUntrackedS = 0.0; // MOCK_XR_EYES_UNTRACKED
 static int gEyesTrackedSaid = 0;
+static double gLocalY = 1.6, gLocalY2 = 0.0, gLocalYAt = 0.0; // AzaharVR: MOCK_XR_LOCAL_Y
+static int gLocalYSaid = 0;
 static int64_t gT0 = 0, gPeriod = 8333333, gEndAt = 0;
 // Sessions begun so far. A later session (an app that ended its session and made a new one)
 // keeps the first one's timeline: script times, shown dumps and MOCK_XR_SECONDS count from the
@@ -300,7 +313,8 @@ static XrResult XRAPI_CALL mResultToString(XrInstance i, XrResult r, char buf[XR
 static XrResult XRAPI_CALL mGetInstanceProps(XrInstance i, XrInstanceProperties* p) {
     (void)i;
     p->runtimeVersion = XR_MAKE_VERSION(0, 1, 0);
-    strcpy(p->runtimeName, "xrmock");
+    const char* rn = getenv("MOCK_XR_RUNTIME_NAME");
+    snprintf(p->runtimeName, sizeof(p->runtimeName), "%s", rn && rn[0] ? rn : "xrmock");
     return XR_SUCCESS;
 }
 static XrResult XRAPI_CALL mGetSystem(XrInstance i, const XrSystemGetInfo* gi, XrSystemId* id) {
@@ -916,7 +930,7 @@ static XrResult XRAPI_CALL mCreateRefSpace(XrSession s, const XrReferenceSpaceCr
     default: kind = SP_STAGE; break;
     }
     *out = newSpace(kind, 0, XR_NULL_PATH, ci->poseInReferenceSpace);
-    trace("createReferenceSpace %s", kSpaceNames[kind]);
+    trace("createReferenceSpace %s y=%.2f", kSpaceNames[kind], ci->poseInReferenceSpace.position.y);
     return *out ? XR_SUCCESS : XR_ERROR_LIMIT_REACHED;
 }
 static XrResult XRAPI_CALL mEnumRefSpaces(XrSession s, uint32_t cap, uint32_t* count, XrReferenceSpaceType* t) {
@@ -955,10 +969,19 @@ static XrPosef handPose(int act, XrPath sub) {
     return (XrPosef){{0, 0, 0, 1}, {left ? -0.25f : 0.25f, -0.4f, -0.35f}};
 }
 
+// AzaharVR: LOCAL's origin over the floor at `t` (MOCK_XR_LOCAL_Y).
+static XrTime localYChange(void) {
+    return gLocalYAt > 0.0 && gT0 ? gT0 + (int64_t)(gLocalYAt * 1e9) : 0;
+}
+static double localYAt(XrTime t) {
+    const XrTime change = localYChange();
+    return change && t >= change ? gLocalY2 : gLocalY;
+}
+
 static XrPosef worldOf(const Space* sp, XrTime t) {
     XrPosef w;
     switch (sp->kind) {
-    case SP_LOCAL: w = (XrPosef){{0, 0, 0, 1}, {0, 1.6f, 0}}; break;  // where the head began
+    case SP_LOCAL: w = (XrPosef){{0, 0, 0, 1}, {0, (float)localYAt(t), 0}}; break;
     case SP_VIEW: w = headAt(t); break;
     case SP_ACTION: w = pmul((XrPosef){{0, 0, 0, 1}, {0, 1.6f, 0}}, handPose(sp->act, sp->sub)); break;
     default: w = pident(); break;
@@ -1595,6 +1618,20 @@ static XrResult XRAPI_CALL mRequestExit(XrSession s) {
 static XrResult XRAPI_CALL mPollEvent(XrInstance i, XrEventDataBuffer* ev) {
     (void)i;
     LOCK();
+    // AzaharVR: MOCK_XR_LOCAL_Y's recentre, told of 50 ms ahead.
+    const XrTime change = localYChange();
+    if (change && !gLocalYSaid && nowNs() >= change - 50000000) {
+        gLocalYSaid = 1;
+        UNLOCK();
+        XrEventDataReferenceSpaceChangePending* e = (XrEventDataReferenceSpaceChangePending*)ev;
+        memset(e, 0, sizeof(*e));
+        e->type = XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING;
+        e->session = (XrSession)(uintptr_t)2;
+        e->referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+        e->changeTime = change;
+        trace("event referenceSpaceChangePending local y=%.2f", gLocalY2);
+        return XR_SUCCESS;
+    }
     if (gEventCount == 0) {
         UNLOCK();
         return XR_EVENT_UNAVAILABLE;
@@ -1698,6 +1735,29 @@ static long shownRel(const Chain* c, int* idx) {
     }
     if (idx) *idx = c->lastRel;
     return c->releases;
+}
+// AzaharVR xremock: XR_HTC_passthrough (VIVE WAVE, the XR Elite standalone).
+static int gHtcPassthrough;
+static XrResult XRAPI_CALL mCreatePassthroughHTC(XrSession s, const XrPassthroughCreateInfoHTC* ci, XrPassthroughHTC* out) {
+    (void)s;
+    if (!ci || ci->type != XR_TYPE_PASSTHROUGH_CREATE_INFO_HTC) mock_error("createPassthroughHTC: bad create info");
+    const char* mode = getenv("MOCK_XR_HTC_PASSTHROUGH");
+    if (mode && strcmp(mode, "unsupported") == 0) {
+        *out = (XrPassthroughHTC)(uintptr_t)0x7702; // written all the same, as that runtime did
+        trace("passthroughHTC create: XR_ERROR_FUNCTION_UNSUPPORTED");
+        return XR_ERROR_FUNCTION_UNSUPPORTED;
+    }
+    if (gHtcPassthrough) mock_error("createPassthroughHTC while one exists");
+    gHtcPassthrough = 1;
+    *out = (XrPassthroughHTC)(uintptr_t)0x7701;
+    trace("passthroughHTC created");
+    return XR_SUCCESS;
+}
+static XrResult XRAPI_CALL mDestroyPassthroughHTC(XrPassthroughHTC p) {
+    if (!gHtcPassthrough || p != (XrPassthroughHTC)(uintptr_t)0x7701) mock_error("destroyPassthroughHTC of an unknown handle");
+    gHtcPassthrough = 0;
+    trace("passthroughHTC destroyed");
+    return XR_SUCCESS;
 }
 static XrResult XRAPI_CALL mEndFrame(XrSession s, const XrFrameEndInfo* ei) {
     (void)s;
@@ -1840,6 +1900,43 @@ static XrResult XRAPI_CALL mEndFrame(XrSession s, const XrFrameEndInfo* ei) {
             strcat(buf, t);
         }
         if (strlen(buf) > sizeof(buf) - 400) break;
+    }
+    static int maxLayers = -2, overCount = 0, htcFrames = 0, seeFrames = 0;
+    if (maxLayers == -2) maxLayers = getenv("MOCK_XR_MAX_LAYERS") ? atoi(getenv("MOCK_XR_MAX_LAYERS")) : -1;
+    int htcLayer = 0;
+    for (uint32_t i = 0; i < ei->layerCount; i++) {
+        if (ei->layers[i]->type != XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_HTC) continue;
+        htcLayer = 1;
+        if (i != 0) mock_error("endFrame with the HTC passthrough layer at %u, not first", i);
+    }
+    if (htcLayer) {
+        if (!gHtcPassthrough) mock_error("endFrame with an HTC passthrough layer but no passthrough");
+        if (++htcFrames == 1) trace("first frame with the HTC passthrough layer: %u layers", ei->layerCount);
+    }
+    // AzaharVR pcpt: only the blend modes offered (Virtual Desktop's runtime refuses any other
+    // with XR_ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED), and the see-through projection layer
+    // under the opaque blend mode noted once (AZAHARFRAME_XR_PASSTHROUGH_ALPHA).
+    {
+        const char* alphaEnv = getenv("XRMOCK_ALPHA_BLEND");
+        const int alphaOffered = alphaEnv && alphaEnv[0] == '1'; // as mEnumBlend reads it
+        if (ei->environmentBlendMode != XR_ENVIRONMENT_BLEND_MODE_OPAQUE &&
+            !(alphaOffered && ei->environmentBlendMode == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND)) {
+            mock_error("endFrame with blend mode %d, not offered", (int)ei->environmentBlendMode);
+            res = XR_ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED;
+        }
+        if (ei->environmentBlendMode == XR_ENVIRONMENT_BLEND_MODE_OPAQUE && ei->layerCount > 0 &&
+            ei->layers[0]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION &&
+            (((const XrCompositionLayerProjection*)ei->layers[0])->layerFlags &
+             XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT) &&
+            ++seeFrames == 1)
+            trace("first frame with a see-through projection layer first, opaque blend mode: %u layers",
+                  ei->layerCount);
+    }
+    if (maxLayers > 0 && (int)ei->layerCount > maxLayers) {
+        overCount++;
+        if (overCount <= 5 || overCount % 600 == 0)
+            mock_error("endFrame with %u layers, over MOCK_XR_MAX_LAYERS=%d%s (%d such frames)", ei->layerCount, maxLayers,
+                       htcLayer ? " with HTC passthrough" : "", overCount);
     }
     gTotalEnds++;
     gSec.ends++;
@@ -2029,7 +2126,8 @@ static const Entry kTable[] = {
     E("xrGetActionStatePose", mGetPoseState), E("xrApplyHapticFeedback", mHaptic), E("xrStopHapticFeedback", mHapticStop),
     E("xrGetCurrentInteractionProfile", mGetProfile), E("xrRequestDisplayRefreshRateFB", mReqRefresh),
     E("xrEnumerateDisplayRefreshRatesFB", mEnumRefresh), E("xrGetDisplayRefreshRateFB", mGetRefresh),
-    E("xrPerfSettingsSetPerformanceLevelEXT", mPerfLevel),
+    E("xrPerfSettingsSetPerformanceLevelEXT", mPerfLevel), E("xrCreatePassthroughHTC", mCreatePassthroughHTC),
+    E("xrDestroyPassthroughHTC", mDestroyPassthroughHTC),
 };
 
 static void init(void) {
@@ -2076,6 +2174,16 @@ static void init(void) {
         if (comma && at) {
             gIpd2 = atof(comma + 1);
             gIpdAt = atof(at + 1);
+        }
+    }
+    const char* localY = getenv("MOCK_XR_LOCAL_Y");
+    if (localY && *localY) {
+        gLocalY = atof(localY);
+        const char* comma = strchr(localY, ',');
+        const char* at = comma ? strchr(comma, '@') : NULL;
+        if (at) {
+            gLocalY2 = atof(comma + 1);
+            gLocalYAt = atof(at + 1);
         }
     }
     const char* untracked = getenv("MOCK_XR_EYES_UNTRACKED");
@@ -2137,6 +2245,7 @@ static void init(void) {
                               "XR_KHR_composition_layer_cylinder", "XR_HTC_vive_focus3_controller_interaction"};
         for (unsigned i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) strcpy(gExtNames[gExtCount++], exts[i]);
         if (getenv("MOCK_XR_SPACEWARP")) strcpy(gExtNames[gExtCount++], "XR_FB_space_warp");
+        if (getenv("MOCK_XR_HTC_PASSTHROUGH")) strcpy(gExtNames[gExtCount++], "XR_HTC_passthrough");
     }
 }
 

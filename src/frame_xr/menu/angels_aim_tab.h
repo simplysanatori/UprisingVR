@@ -42,6 +42,7 @@ struct AngelsAimModel {
     std::string hand_zip;       ///< AzaharFrame kiu140: a hand model's zip in Downloads, or ""
     bool hand_installed = false; ///< AzaharFrame kiu140: a hand model for Pit's arm is there
     std::string report_url;     ///< Report an Issue's page ("" none)
+    bool can_send = true; ///< AzaharVR appnames: Send Report shows (CrashReport::CanSend)
     bool operator==(const AngelsAimModel&) const = default;
 };
 
@@ -140,6 +141,14 @@ inline constexpr const char* kBottomScreenResetTip = "Puts the Bottom Screen bac
 /// and its rows (vr_kiu_bottom_hud_hearts, _items, _popup; frame_xr/kiu_hud2.h). "Bottom Screen"
 /// is a hardware-bound exception. Approved by the owner (2026-12-01), the tips too.
 inline constexpr const char* kKiuBottomHudHeading = "Bottom Screen HUD";
+/// AzaharVR: outside first person, in a program with ways to play. PROPOSED
+inline constexpr const char* kKiuBattleScreensRow = "Battle Screens";
+inline constexpr const char* kKiuBattleScreensOne = "One Screen";
+inline constexpr const char* kKiuBattleScreensBoth = "Both Screens";
+inline constexpr const char* kKiuBattleScreensTip =
+    "One Screen shows the Bottom Screen's powers, hearts and items in the Primary Screen.";
+inline constexpr const char* kKiuPartsSizeTip = "How big the powers, hearts and pop-ups are.";
+inline constexpr const char* kKiuPartsOpacityTip = "How solid the powers, hearts and pop-ups are.";
 inline constexpr const char* kKiuBottomHudHeartsRow = "Hearts and Intensity";
 inline constexpr const char* kKiuBottomHudHeartsTip = "Heart count and Intensity card under the score.";
 inline constexpr const char* kKiuBottomHudItemsRow = "Items";
@@ -171,7 +180,7 @@ inline constexpr const char* kWristScreenAngleRow = "Wrist Angle";
 inline constexpr const char* kWristScreenAngleTip =
     "0\u00B0 is the back of your wrist, 180\u00B0 the inside.";
 inline constexpr const char* kWristScreenAlongRow = "Arm Position";
-inline constexpr const char* kWristScreenAlongTip = "Below 0 is toward your hand.";
+inline constexpr const char* kWristScreenAlongTip = "Higher moves it toward your hand."; // draft
 inline constexpr const char* kKiuCutscenesRow = "Cutscenes"; // AzaharFrame kiu140 PROPOSED
 inline constexpr const char* kKiuCutscenesTip =
     "In View: cutscenes play around you, in third person. Primary Screen: on the Primary Screen.";
@@ -224,6 +233,12 @@ inline constexpr const char* kKiuTalkPortraitsTip =
 inline constexpr const char* kKiuTalkPortraitsOpacityRow = "Character Portraits Opacity";
 inline constexpr const char* kKiuTalkPortraitsOpacityTip =
     "How solid the characters look. Lower lets you see through them.";
+/// AzaharFrame kiutalkplace: vr_kiu_portraits_both.
+inline constexpr const char* kKiuPortraitsSideRow = "Portrait Side";
+inline constexpr const char* kKiuPortraitsSideOffHand = "Off Hand";
+inline constexpr const char* kKiuPortraitsSideBoth = "Both Sides";
+inline constexpr const char* kKiuPortraitsSideTip =
+    "Off Hand: all on one side. Both Sides: each character on their own side.";
 /// Asked for by the owner (2026-11-25); the strings PROPOSED.
 inline constexpr const char* kKiuPortraitsLinkedRow = "Portraits and Subtitles";
 inline constexpr const char* kKiuPortraitsLinkedTip =
@@ -260,6 +275,12 @@ inline constexpr const char* kKiuStickClickCamera = "Switch Camera";
 inline constexpr const char* kKiuStickClickSwap = "Swap Screens";
 inline constexpr const char* kKiuStickClickTip =
     "In battles, R3 switches First Person and Third Person.";
+/// The dodge button (vr_kiu_dodge).
+inline constexpr const char* kKiuDodgeRow = "Dodge";
+inline constexpr const char* kKiuDodgeL3 = "L3";
+inline constexpr const char* kKiuDodgeB = "B";
+inline constexpr const char* kKiuDodgeTip =
+    "In battles, this button dodges the way the Left Stick is pushed.";
 /// AzaharFrame kiu60: 60 FPS (vr_kiu_60fps), under View's More. PROPOSED strings, the toast too
 /// (the setting changed while the game runs: it counts from the next start).
 inline constexpr const char* kKiu60FpsRow = "60 FPS";
@@ -302,8 +323,8 @@ inline constexpr const char* kAngelsAimNotSent = "Couldn't Send Report";
 inline constexpr const char* kAngelsAimNotSentHint = "Try Again, or Use Report an Issue.";
 /// Report an Issue's page: a new issue, titled and labelled for Angel's Aim (GitHub ignores a
 /// label the repository does not have). The body is added by the Qt side (AngelsAimReportUrl).
-inline constexpr const char* kAngelsAimIssuesUrl =
-    "https://github.com/simplysanatori/AzaharFrame/issues/new?title=%5BAngel%27s%20Aim%5D%20&labels=Angel%27s%20Aim";
+/// AzaharVR appnames: in the app's own repository ("" without one, and no button).
+std::string AngelsAimIssuesUrl();
 
 /// The page with a prefilled body (percent-encoded; kept short, as the menu's links are at most
 /// 300 characters): the app's version, the game's region and version, the mod's state.
@@ -346,11 +367,28 @@ inline constexpr const char* kAimTipRecoilRapid = "How strong it is for each rap
 /// The page: a front view (Immersive Mode, then a row a group) that never scrolls, and a page a
 /// group with at most kAimPageMost rows; the rest of a group is under More.
 struct MenuView;
-enum class AimGroup : int { Aiming, View, Hud, BottomScreen, Weapon, ModsAndPack, About, Count };
+enum class AimGroup : int {
+    Aiming,
+    View,
+    Hud,
+    BottomScreen,
+    Weapon,
+    ModsAndPack,
+    About,
+    /// AzaharVR: pages of Aiming's, for a program's own rows (AppMenu::rows)
+    Mouse,
+    RightStick,
+    Gyro,
+    Count
+};
 inline constexpr int kAimFrontMost = 8, kAimPageMost = 7;
 inline constexpr const char* kAimPageTitle = "Angel's Aim";
 inline constexpr const char* kAngelsAimGroupHud = "HUD";
 inline constexpr const char* kAimMore = "More";
+/// AzaharVR: a program's own pages under Aiming. PROPOSED
+inline constexpr const char* kAimPageMouse = "Mouse";
+inline constexpr const char* kAimPageRightStick = "Right Stick";
+inline constexpr const char* kAimPageGyro = "Gyro";
 /// A group's value on the front view. Weapon's: "In Hand" is approved, kAimWeaponOff PROPOSED.
 inline constexpr const char* kAimWeaponInHand = "In Hand";
 inline constexpr const char* kAimWeaponOff = "Off";
@@ -376,6 +414,11 @@ std::vector<Id> AimPageUnplaced(const MenuModel& model);
 std::vector<Id> AimScopeRows(const MenuModel& model);
 /// The groups with a row on the front view, in order: those with rows, Mods & Pack, About.
 std::vector<AimGroup> AimFrontGroups(const MenuModel& model);
+/// AzaharVR: the pages `group`'s page opens besides More: those of Aiming's with a row now.
+std::vector<AimGroup> AimPagesOf(const MenuModel& model, AimGroup group);
+/// A group with one row (app_menu.h takes rows out by the way to play): the front view has the row
+/// itself, not a page for it.
+bool AimGroupAlone(const MenuModel& model, AimGroup group);
 /// "Direct Aim", "First Person \u00B7 Smooth", "In View", "Wrist", "In Hand", "Installed"; "" none.
 /// Mods & Pack: Installed with the mod and the pack (and a hand model, once offered), Not
 /// Installed with none, else "1 of 2 Installed" (PROPOSED).

@@ -19,8 +19,12 @@
 #include "video_core/vr_see_through.h" // AzaharVR passthrough
 #include "video_core/kiu_powers.h" // AzaharFrame kiupowers
 #include "video_core/kiu_hud2.h"   // AzaharFrame kiuhud2
+#include "video_core/kiu_hud_apart.h" // AzaharVR
+#include "video_core/load_hold.h"  // AzaharVR
+#include "video_core/pica/pica_core.h"
 #include "video_core/vr_immersive.h" // AzaharFrame doubling
 #include "video_core/vulkan_hooks.h"
+#include "video_core/xr_layer_limit.h" // AzaharVR xrlimit
 
 namespace Vulkan {
 
@@ -174,6 +178,24 @@ void RendererVulkan::DrawKiuPowers(u32 width, u32 height, float alpha) {
     }
 }
 
+/// AzaharVR: after a state load, until the game has drawn what its top screen shows (load_hold.h).
+bool RendererVulkan::HeldAfterLoad() const {
+    auto& hold = VideoCore::g_load_hold;
+    if (!hold.Waiting()) {
+        return false;
+    }
+    const auto& top = pica.regs.framebuffer_config[0];
+    const bool one = top.address_right1 == 0 || top.address_right2 == 0;
+    const bool first = top.active_fb == 0;
+    const PAddr left = first ? top.address_left1 : top.address_left2;
+    const PAddr right = one ? 0 : first ? top.address_right1 : top.address_right2;
+    if (hold.Holds(left, right)) {
+        return true;
+    }
+    LOG_INFO(Render_Vulkan, "xr: the state's first picture shown at VBlank {}", hold.VBlanks());
+    return false;
+}
+
 bool RendererVulkan::RenderToXr() {
     VideoCore::XrScreenSink* sink = VideoCore::GetXrScreenSink();
     if (!sink || !sink->IsActive()) {
@@ -200,28 +222,62 @@ bool RendererVulkan::RenderToXr() {
                                                       *present_pipeline_layout);
     }
 
-    const u32 scale = std::clamp<u32>(GetResolutionScaleFactor(), 1, kMaxScale);
+    const u32 raw_scale = std::clamp<u32>(GetResolutionScaleFactor(), 1, kMaxScale);
+    // AzaharFrame hangwatch: every change of the drawn factor (Dynamic Resolution, a test cap).
+    static u32 logged_raw = 0;
+    if (raw_scale != logged_raw) {
+        LOG_INFO(Render_Vulkan, "xr: the game is drawn at {}x (was {}x)", raw_scale, logged_raw);
+        logged_raw = raw_scale;
+    }
+    const auto sr_mode =
+        static_cast<SuperResMode>(Settings::values.vr_super_resolution.GetValue());
+    const u32 scale = std::clamp<u32>(SuperResScale(raw_scale, sr_mode), raw_scale, kMaxScale);
     // AzaharFrame doubling: packed, both eyes in the TopLeft swapchain (left above, right below).
     const bool packed = xr_target->Packed();
+    VideoCore::XrLayerLimit::g_packed.store(packed, std::memory_order_relaxed); // AzaharVR Optimize
     const bool powers_strip = // AzaharFrame kiupowers
         VideoCore::KiuPowers::g_live.strip.load(std::memory_order_relaxed);
     const float powers_alpha = VideoCore::KiuPowers::g_alpha.load(std::memory_order_relaxed);
+    // AzaharVR xrlimit: no XR image higher than SteamVR on the Frame takes (xr_layer_limit.h);
+    // the bottom one keeps every Kid Icarus strip at a lower scale rather than losing one.
+    const bool talk_strip = VideoCore::KiuTalk::g_live.strip.load(std::memory_order_relaxed);
+    // AzaharVR: the HUD's own image has that part, from the frame after it is made.
+    namespace KA = VideoCore::KiuHudApart;
+    const bool hud_part = VideoCore::KiuHud2::g_live.part.load(std::memory_order_relaxed) &&
+                          !(KA::g_live.InUse() && xr_target->HasHud());
+    const bool hud_image = KA::g_live.wanted.load(std::memory_order_relaxed) || xr_target->HasHud();
+    const u32 top_scale = VideoCore::XrLayerLimit::TopScale(scale, packed);
+    const u32 bottom_scale =
+        VideoCore::XrLayerLimit::BottomScale(scale, powers_strip, talk_strip, hud_part);
+    static u32 logged_top = 0, logged_bottom = 0, logged_scale = 0;
+    if ((top_scale != scale || bottom_scale != scale) &&
+        (logged_top != top_scale || logged_bottom != bottom_scale || logged_scale != scale)) {
+        logged_top = top_scale;
+        logged_bottom = bottom_scale;
+        logged_scale = scale;
+        LOG_INFO(Render_Vulkan,
+                 "xr: images at {}x (top) and {}x (bottom) for the game's {}x: SteamVR's {} px "
+                 "height limit",
+                 top_scale, bottom_scale, scale, VideoCore::XrLayerLimit::kMostHigh);
+    }
     const std::array<vk::Extent2D, XrPresentTarget::kScreens> sizes = {
-        vk::Extent2D{kTopWidth * scale,
-                     packed ? 2 * kScreenHeight * scale + VideoCore::kXrPackedGap
-                            : kScreenHeight * scale},
-        packed ? vk::Extent2D{} : vk::Extent2D{kTopWidth * scale, kScreenHeight * scale},
+        vk::Extent2D{kTopWidth * top_scale, VideoCore::XrLayerLimit::TopHeight(top_scale, packed)},
+        packed ? vk::Extent2D{}
+               : vk::Extent2D{kTopWidth * top_scale, kScreenHeight * top_scale},
         // AzaharFrame kiupowers: with the strip under the picture.
-        vk::Extent2D{kBottomWidth * scale,
+        vk::Extent2D{kBottomWidth * bottom_scale,
                      VideoCore::KiuHud2::ImageHeight( // AzaharFrame kiuhud2: and the HUD's part
                          VideoCore::KiuTalk::ImageHeight( // AzaharFrame kiutalk: and the talk's
-                             VideoCore::KiuPowers::ImageHeight(scale, powers_strip), scale,
-                             VideoCore::KiuTalk::g_live.strip.load(std::memory_order_relaxed)),
-                         scale, VideoCore::KiuHud2::g_live.part.load(std::memory_order_relaxed))},
+                             VideoCore::KiuPowers::ImageHeight(bottom_scale, powers_strip),
+                             bottom_scale, talk_strip),
+                         bottom_scale, hud_part)},
+        hud_image ? vk::Extent2D{KA::kWide, KA::kHigh} : vk::Extent2D{},
     };
     if (!xr_target->Prepare(sizes)) {
+        KA::g_live.ready.store(false, std::memory_order_relaxed);
         return false;
     }
+    KA::g_live.ready.store(xr_target->HasHud(), std::memory_order_relaxed);
 
     const auto sampler = present_samplers[!Settings::values.filter_mode.GetValue()];
     const auto present_set = present_heap.Commit();
@@ -255,21 +311,45 @@ bool RendererVulkan::RenderToXr() {
     }
     PrepareKiuTalk(); // AzaharFrame kiutalk
     PrepareKiuHud2(); // AzaharFrame kiuhud2
+    PrepareKiuOneScreen(true);                                         // AzaharVR
     renderpass_cache.EndRendering(VideoCore::GpuPasses::Why::Present); // AzaharFrame gpupasses
 
     std::array<XrPresentTarget::Target, XrPresentTarget::kScreens> targets{};
     // AzaharFrame doubling: the head pose the picture on the screens was drawn with (immersive
     // modes 2 and 3), handed back with the images' release.
-    if (!xr_target->BeginFrame(targets, VideoCore::Immersive::DrawnContentPose())) {
+    VideoCore::XrContentPose content = VideoCore::Immersive::DrawnContentPose();
+    content.top_one_eye = top_one_eye; // AzaharVR
+    // AzaharVR: black meanwhile. Not no picture at all: what the app draws by (the 2D's place) only
+    // comes back with pictures arriving.
+    const bool held = HeldAfterLoad();
+    PrepareKiuHudApart(content, held); // AzaharVR
+    if (!xr_target->BeginFrame(targets, content)) {
         return false;
     }
+    if (top_one_eye && packed) { // AzaharVR: the left eye's half alone, the other isn't shown
+        XrPresentTarget::Target& left = targets[static_cast<u32>(VideoCore::XrScreen::TopLeft)];
+        left.fb_height = left.height;
+        left.end_pass = true;
+    }
     for (u32 screen_id = 0; screen_id < XrPresentTarget::kScreens; screen_id++) {
+        if (top_one_eye && packed && screen_id == static_cast<u32>(VideoCore::XrScreen::TopRight)) {
+            continue; // AzaharVR
+        }
         XrPresentTarget::Target& target = targets[screen_id];
+        if (screen_id == static_cast<u32>(VideoCore::XrScreen::Hud)) { // AzaharVR
+            if (target.framebuffer) {
+                DrawKiuHudApart(target);
+            }
+            continue;
+        }
         if (screen_id == static_cast<u32>(VideoCore::XrScreen::Bottom)) { // AzaharFrame kiupowers
             target.height = VideoCore::KiuPowers::PictureHeight(target.width, target.height);
         }
+        // AzaharVR: the pause panel without its background: nothing of the game's own picture.
+        const bool panel =
+            kiu_one_screen.panel && screen_id == static_cast<u32>(VideoCore::XrScreen::Bottom);
         const float clear_alpha =
-            screen_id < 2 && see_through == ST::Mode::Alpha ? 0.0f : 1.0f;
+            panel || (screen_id < 2 && see_through == ST::Mode::Alpha) ? 0.0f : 1.0f;
         scheduler.Record([target, present_set, clear_alpha, renderpass = xr_target->RenderPass(),
                           pipeline = xr_target->Pipeline(),
                           layout = *present_pipeline_layout](vk::CommandBuffer cmdbuf) {
@@ -320,10 +400,28 @@ bool RendererVulkan::RenderToXr() {
         const int interlaced = draw_info.reverse_interlaced;
         draw_info.reverse_interlaced =
             screen_id < 2 ? ST::PresentCode(see_through, key_color) : 0;
-        DrawSingleScreen(screen_id, 0.0f, 0.0f, static_cast<float>(target.width),
-                         static_cast<float>(target.height),
-                         Layout::DisplayOrientation::Landscape);
+        if (!panel && (!held || screen_id >= 2)) {
+            DrawSingleScreen(screen_id, 0.0f, 0.0f, static_cast<float>(target.width),
+                             static_cast<float>(target.height),
+                             Layout::DisplayOrientation::Landscape);
+        }
         draw_info.reverse_interlaced = interlaced;
+        if ((panel || (screen_id < 2 && !held && !kiu_one_screen.panel)) &&
+            !kiu_one_screen.draws.empty()) { // AzaharVR
+            DrawKiuOneScreen(
+                panel ? 0 : static_cast<int>(screen_id),
+                {0.0f, 0.0f, static_cast<float>(target.width), static_cast<float>(target.height)},
+                static_cast<float>(target.width), static_cast<float>(target.height),
+                static_cast<float>(target.offset_y));
+            if (panel || !target.end_pass) { // more comes in the same pass
+                scheduler.Record([present_set, pipeline = xr_target->Pipeline(),
+                                  layout = *present_pipeline_layout](vk::CommandBuffer cmdbuf) {
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+                    cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, 0,
+                                              present_set, {});
+                });
+            }
+        }
         if (powers_strip && screen_id == static_cast<u32>(VideoCore::XrScreen::Bottom)) {
             DrawKiuPowers(target.fb_width, target.fb_height, powers_alpha);
         }

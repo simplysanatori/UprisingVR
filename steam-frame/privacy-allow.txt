@@ -2,7 +2,6 @@
 # (No personal data belongs in this file.)
 ^src/tests/	[\w)\]]\.(?:3ds|cci|cia)\b
 ^(docs/TECHNICAL_NOTES\.md|src/citra_qt/citra_qt\.cpp)$	a\.3ds\\?\|b\.cci
-^docs/PRIVACY_AUDIT\.md$	192\.168\.|/home/\w*|Wi-Fi name
 ^steam-frame/test-release\.sh$	someone@example\.org|192\.168\.1\.5|/home/steamos/x|Some Game \(USA\) \(En,Fr\)\.3ds|Stella Glow \(USA\)\\0\(Europe\)|Some Game \(USA\)\.cci|\\0\(En,Fr\)\\0
 # The bundled Qt and OpenSSL libraries (lib/ and plugins/ in the release) are Qt's own builds: their debug strings carry Qt's build
 # folder, the PEM header names Qt parses, and a list of USB vendor names with their country tags.  Not ours, and not in azahar itself.
@@ -19,3 +18,14 @@
 ^tools/kiu_hooks/relocate/resolve\.py$	cave \(USA\)
 # Unit test verifying SplitHttpsUrl rejects userinfo@host URLs.
 ^src/tests/citra_qt/update_version\.cpp$	evil@github\.com
+# Unit-test fixture names in No-Intro style (no game data), and the hang test's symlink to the player's own ROM.
+^src/tests/	\((?:USA|Europe|Japan|World|En,[A-Za-z,]+|Rev \d|Beta)\)
+# The vendored OnlineLibrary's own tests (not built here): made-up game names and an address of no server.
+^externals/online-library/OnlineLibrary/(?:tests/|README\.md$)	\((?:USA|Europe|Japan)\)|192\.168\.1\.\d+
+# Unit test: a user name in front of a host is not the host.
+^src/tests/core/frame_online_http\.cpp$	localhost@romm\.example
+# A comment on how a file name becomes a search title (no file).
+^src/core/frame_cover_sources\.h$	A Link \(USA\)
+^steam-frame/uprising/licenses/(Qt-third-party|jsoncpp-LICENSE)\.txt$	[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+
+# What an address looks like, in the message for a room address that is none.
+^src/uprising_vr/window/room_words\.cpp$|/uprising-vr$	192\.168\.1\.20

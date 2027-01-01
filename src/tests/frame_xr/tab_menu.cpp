@@ -25,6 +25,7 @@
 #include "frame_xr/immersive_names.h" // AzaharFrame projdef
 #include "frame_xr/menu/name_chip.h"   // AzaharFrame kiurec
 #include "frame_xr/ui/ui_canvas.h"
+#include "frame_xr/vis/stats_rows.h" // AzaharVR statsorder
 
 using namespace FrameXr::Menu;
 
@@ -37,7 +38,7 @@ MenuModel Sample() {
     m.game_title = "The Legend of Zelda: Ocarina of Time 3D";
     m.save_slots = {{1, "2026-11-08 21:14"}, {3, "2026-11-09 19:02"}};
     m.immersive_mode = 2;
-    m.stats_game = {{"App FPS", "30"}};
+    m.stats = {{{"App FPS", "30"}}};
     return m;
 }
 
@@ -73,6 +74,16 @@ std::vector<MenuView> AllViews() {
         MenuView end = top;
         end.scroll[static_cast<int>(Tab::Settings)] = 10000.0f;
         views.push_back(end);
+    }
+    // The Graphics section's pages, the same way.
+    for (const Page page : {Page::More3d, Page::Picture, Page::Performance}) {
+        MenuView top;
+        top.tab = Tab::Settings;
+        top.section = SettingsSection::Graphics;
+        top.page = page;
+        views.push_back(top);
+        ShownScroll(top, false) = 10000.0f;
+        views.push_back(top);
     }
     // Each Controls section, the same way.
     for (int sec = 0; sec < static_cast<int>(ControlsSection::Count); sec++) {
@@ -271,8 +282,7 @@ TEST_CASE("Tab menu: sliders map the beam to their range", "[frame_xr][tabmenu]"
 // AzaharFrame depth3d
 TEST_CASE("Tab menu: 3D Depth is a 0 to 100 % slider on the Settings tab", "[frame_xr][tabmenu]") {
     CHECK(LabelFor(Id::Depth3d) == "3D Depth");
-    CHECK(ExplainFor(Id::Depth3d) == // AzaharFrame natural: both meanings
-          "How deep the 3D looks. In the Full modes, 100% puts the farthest scenery at infinity.");
+    CHECK(ExplainFor(Id::Depth3d) == "How strong the 3D is."); // approved 2026-12-08
     const SliderRange r = SliderFor(Id::Depth3d);
     CHECK(r.min == 0.0f);
     CHECK(r.max == 100.0f);
@@ -354,6 +364,49 @@ TEST_CASE("Tab menu: Move Screens, Touchpad, Edit Controls, Cheats", "[frame_xr]
     CHECK(has(Id::TouchpadTouch, 1));
     CHECK(OptionsFor(Id::ReticleAtEdge) == std::vector<std::string>{"Follow", "Snap to Middle"});
     CHECK(LabelFor(Id::ReticleAtEdge) == "At Edge");
+}
+
+// AzaharVR input
+TEST_CASE("Tab menu: Touchpad Side, Left Touchpad and Pointer Dot", "[frame_xr][tabmenu][input]") {
+    Drawn d;
+    MenuModel m = Sample();
+    MenuView v;
+    const auto has = [&d](Id id, int index) {
+        for (const auto& h : d.menu.Hits()) {
+            if (h.t.id == id && h.t.index == index) {
+                return true;
+            }
+        }
+        return false;
+    };
+    v.tab = Tab::Controls;
+    v.controls_section = ControlsSection::Pointing;
+    // A controller with one touchpad or none: Pointer Dot only.
+    d.Draw(m, v);
+    CHECK(has(Id::PointerDot, 0));
+    CHECK(has(Id::PointerDot, 2));
+    CHECK_FALSE(has(Id::TouchpadSide, 0));
+    CHECK_FALSE(has(Id::TouchpadTouchLeft, 0));
+    CHECK(TouchpadLabel(m) == "Touchpad");
+    // Two: which one; the left one's own row with Both.
+    m.two_touchpads = true;
+    d.Draw(m, v);
+    CHECK(has(Id::TouchpadSide, 2));
+    CHECK_FALSE(has(Id::TouchpadTouchLeft, 0));
+    CHECK(TouchpadLabel(m) == "Touchpad");
+    m.touchpad_side = 2;
+    d.Draw(m, v);
+    CHECK(has(Id::TouchpadTouchLeft, 0));
+    CHECK(has(Id::TouchpadTouchLeft, 1));
+    CHECK(TouchpadLabel(m) == "Right Touchpad");
+    CHECK(OptionsFor(Id::TouchpadSide) == std::vector<std::string>{"Left", "Right", "Both"});
+    CHECK(OptionsFor(Id::PointerDot) ==
+          std::vector<std::string>{"Off", "While Touching", "Always"});
+    CHECK(OptionsFor(Id::TouchpadTouchLeft) == OptionsFor(Id::TouchpadTouch));
+    for (const Id id : {Id::TouchpadSide, Id::TouchpadTouchLeft, Id::PointerDot}) {
+        CHECK_FALSE(LabelFor(id).empty());
+        CHECK_FALSE(ExplainFor(id).empty());
+    }
 }
 
 // AzaharFrame cheatstab: the Mods tab and its Cheats segment.
@@ -584,6 +637,16 @@ std::vector<MenuView> PerGameViews() {
             v.tab = Tab::Settings;
             v.section = static_cast<SettingsSection>(sec);
             v.scroll[static_cast<int>(Tab::Settings)] = scroll;
+            views.push_back(v);
+        }
+    }
+    for (const Page page : {Page::More3d, Page::Picture, Page::Performance}) {
+        for (float scroll : {0.0f, 10000.0f}) {
+            MenuView v;
+            v.tab = Tab::Settings;
+            v.section = SettingsSection::Graphics;
+            v.page = page;
+            ShownScroll(v, false) = scroll;
             views.push_back(v);
         }
     }
@@ -1292,10 +1355,21 @@ MenuModel Longest() {
     for (int i = 1; i <= 10; i++) {
         m.save_slots.push_back({i, "2026-12-31 23:59"});
     }
-    m.stats_game = {{"App FPS", "60"}, {"Emulation Speed", "100%"}, {"Frame Time", "16.7 ms"},
-                    {"Internal Resolution", "8x"}, {"Shaders Compiled", "1234"}};
-    m.stats_vr = {{"Display FPS", "120"}, {"Late Frames", "30"}};
-    m.stats_system = {{"Battery", "100%"}, {"Temperature", "45°C"}};
+    // AzaharVR statsorder: every row of the stats panel, in its groups, the longest values.
+    m.stats = {{{"App FPS", "60"},
+                {"Speed", "100%"},
+                {"Frame Time", "16.67 ms"},
+                {"Peak Frame Time", "133.33 ms"},
+                {"Slow Frames", "1234"}},
+               {{"Display", "120 Hz"}, {"Late Frames", "30"}},
+               {{"Resolution", "10x (Dynamic)"}, {"Upscaling", "SGSR 2 + Meta Quality"}},
+               {{"Frame Gen", "Unsupported"}, {"Frame Gen FPS", "120 (bypass)"}},
+               {{"CPU", "100%"},
+                {"GPU", "100%"},
+                {"GPU Clock", "1000 MHz"},
+                {"CPU Temp", "100\xC2\xB0" "C"},
+                {"GPU Temp", "100\xC2\xB0" "C"}},
+               {{"Limit", "GPU + Thermal"}}};
     m.version = "1.2.0";
     m.immersive_mode = 2; // the longest option
     m.screen_shape = 1;
@@ -1409,9 +1483,11 @@ TEST_CASE("Tab menu: Internal Resolution, Dynamic Resolution, Texture Filter and
     bool seen_res = false, seen_dyn = false, seen_filter = false, seen_async = false,
          seen_ff = false, seen_copies = false;
     for (int sec = 0; sec < static_cast<int>(SettingsSection::Count); sec++) // AzaharFrame autosave
+    for (const Page page : {Page::Tabs, Page::Picture, Page::Performance}) // Graphics'
     for (float scroll = 0.0f; scroll <= 3000.0f; scroll += kRowH) {
         v.section = static_cast<SettingsSection>(sec);
-        v.scroll[static_cast<int>(Tab::Settings)] = scroll;
+        v.page = page;
+        ShownScroll(v, false) = scroll;
         d.Draw(m, v);
         for (const auto& h : d.menu.Hits()) {
             seen_res |= h.t.id == Id::InternalResolution && h.t.index == -1;
@@ -1464,8 +1540,7 @@ TEST_CASE("Tab menu: Detect Game FOV is Off, Once or Always", "[frame_xr][tabmen
     CHECK(SectionOf(Id::MatchCamera) == SettingsSection::Immersive);
     CHECK(PerGameSetting(Id::MatchCamera));
     CHECK(OptionsFor(Id::MatchCamera) == std::vector<std::string>{"Off", "Once", "Always"});
-    CHECK(ExplainFor(Id::MatchCamera) ==
-          "Reads the game's field of view so the world lines up with your head.");
+    CHECK(ExplainFor(Id::MatchCamera) == "Lines the game's view up with your head.");
     CHECK(HasOptionTips(Id::MatchCamera));
     CHECK(ExplainOption(Id::MatchCamera, 0) == "Uses Immersive Game FOV as set.");
     CHECK(ExplainOption(Id::MatchCamera, 1) ==
@@ -1531,9 +1606,10 @@ TEST_CASE("Tab menu: a segmented row's choices have their own tooltips", "[frame
     MenuView v;
     v.tab = Tab::Settings;
     v.section = SettingsSection::Graphics;
+    v.page = Page::Performance;
     const MenuLayout::Hit* seg[3] = {};
     for (float scroll = 0.0f; scroll <= 3000.0f && !seg[0]; scroll += kRowH) {
-        v.scroll[static_cast<int>(Tab::Settings)] = scroll;
+        ShownScroll(v, false) = scroll;
         d.Draw(m, v);
         seg[0] = FindHit(d, Id::AccurateImageCopies, 0);
     }
@@ -1594,11 +1670,12 @@ TEST_CASE("Tab menu: Dynamic Resolution has nothing to do at 1x", "[frame_xr][ta
     MenuView v;
     v.tab = Tab::Settings;
     v.section = SettingsSection::Graphics; // AzaharFrame autosave
+    v.page = Page::Performance;
     // Whether its switch can be pressed (-1), or only its tooltip shows (kLabelIndex).
     const auto hit = [&](int factor) {
         m.internal_resolution = factor;
         for (float scroll = 0.0f; scroll <= 3000.0f; scroll += kRowH) {
-            v.scroll[static_cast<int>(Tab::Settings)] = scroll;
+            ShownScroll(v, false) = scroll;
             d.Draw(m, v);
             for (const auto& h : d.menu.Hits()) {
                 if (h.t.id == Id::DynamicResolution) {
@@ -1697,6 +1774,61 @@ TEST_CASE("Tab menu: the Touchpad row says what its value does", "[frame_xr][tab
     CHECK(TouchpadSupporting(0) != TouchpadSupporting(1));
 }
 
+// AzaharVR statsorder
+TEST_CASE("Tab menu: the stats panel names choices as the menu does", "[frame_xr][tabmenu]") {
+    const auto& sr = OptionsFor(Id::SuperResolution);
+    for (uint32_t i = 0; i < sr.size(); i++) {
+        CHECK(FrameXr::Vis::StatsUpscalingText(i, 0) == sr[i]);
+    }
+    const auto& meta = OptionsFor(Id::MetaSuperResolution);
+    for (uint32_t i = 1; i < meta.size(); i++) {
+        CHECK(FrameXr::Vis::StatsUpscalingText(0, i) == "Meta " + meta[i]);
+    }
+    const auto& fg = OptionsFor(Id::FrameGen);
+    for (uint32_t i = 0; i < fg.size(); i++) {
+        CHECK(FrameXr::Vis::StatsFrameGenText(i, FrameXr::Vis::FrameGenState::Active, nullptr) ==
+              fg[i]);
+    }
+}
+
+TEST_CASE("Tab menu: the Stats tab shows every row in order, inside the pane",
+          "[frame_xr][tabmenu]") {
+    Audit a;
+    const MenuModel m = Longest();
+    MenuView v;
+    v.tab = Tab::Stats;
+    a.Draw(m, v);
+    a.Check("Stats");
+    // Each row's label, and where it is drawn: down the left column, then down the right.
+    std::vector<std::string> order;
+    for (const auto& g : m.stats) {
+        for (const auto& [label, value] : g) {
+            order.push_back(label);
+        }
+    }
+    order.push_back("Version");
+    float last_x = -1.0f, last_y = -1.0f;
+    for (const std::string& label : order) {
+        const DrawnText* at = nullptr;
+        for (const auto& t : a.texts) {
+            if (t.text == label && (at == nullptr || t.box.x0 < at->box.x0)) {
+                at = &t; // "CPU" and "GPU" are a Limit's value too: the label is the leftmost
+            }
+        }
+        INFO(label);
+        REQUIRE(at != nullptr);
+        CHECK(at->box.y1 <= kPanelH - 12.0f - 24.0f + 0.5f); // in the pane, above its padding
+        if (at->box.x0 > last_x + 1.0f) {
+            last_x = at->box.x0; // the next column, from the top
+            last_y = -1.0f;
+        } else {
+            CHECK(at->box.x0 == last_x);
+        }
+        CHECK(at->box.y0 > last_y);
+        last_y = at->box.y1;
+    }
+}
+
 TEST_CASE("Tab menu: no text overflows, with the longest strings", "[frame_xr][tabmenu]") {
     Audit a;
     const MenuModel m = Longest();
@@ -1728,6 +1860,18 @@ TEST_CASE("Tab menu: no text overflows, with the longest strings", "[frame_xr][t
         v.page = page;
         a.Draw(m, v);
         a.Check("slots");
+    }
+    // The Graphics section's list with a count on each link, and its pages
+    for (const Page page : {Page::Tabs, Page::More3d, Page::Picture, Page::Performance}) {
+        MenuView v;
+        v.tab = Tab::Settings;
+        v.section = SettingsSection::Graphics;
+        v.page = page;
+        do {
+            a.Draw(AllOwn(m), v);
+            a.Check(("Graphics, " + LabelFor(RowOf(page))).c_str());
+            ShownScroll(v, false) += kRowH;
+        } while (ShownScroll(v, false) <= a.menu.MaxScroll());
     }
     // Both scopes of the Settings tab, each section (AzaharFrame autosave: the scope's menu
     // button at the section row's end).
@@ -2219,6 +2363,18 @@ TEST_CASE("Compat: download buckets and the bullet line", "[frame_xr][tabmenu][c
     CHECK(DownloadsText(49999) == "10K+ Downloads");
     CHECK(DownloadsText(50000) == "50K+ Downloads");
     CHECK(DownloadsText(5000000) == "50K+ Downloads");
+}
+
+TEST_CASE("Mods segments: a description ends with a whole sentence", "[frame_xr][tabmenu]") {
+    const auto upto = [](std::size_t n) {
+        return [n](const std::string& s) { return s.size() <= n; };
+    };
+    const std::string text = "One 1.4.3. Two two. Three three three.";
+    CHECK(WholeSentences(text, upto(100)) == text);
+    CHECK(WholeSentences(text, upto(37)) == "One 1.4.3. Two two.");
+    CHECK(WholeSentences(text, upto(12)) == "One 1.4.3.");
+    CHECK(WholeSentences(text, upto(5)).empty());
+    CHECK(WholeSentences("", upto(5)).empty());
 }
 
 // AzaharFrame ui3: a byline on one line, going on to a second only when it runs out of width, and
@@ -3242,14 +3398,16 @@ TEST_CASE("Tab menu: the Per-Game count and Use Global Values for All, per tab",
     }
     for (Id id : {Id::Background, Id::KeyColor, Id::FreeScreenPosition, Id::SecondaryScreenSize,
                   Id::Depth3d, Id::InternalResolution, Id::TextureFilter, Id::AsyncShaders,
-                  Id::AccurateImageCopies, Id::ImmersiveMode, Id::MarginX, Id::MarginY, Id::GameFov,
+                  Id::AccurateImageCopies, Id::EvenFramePacing, Id::New3dsClock,
+                  Id::ImmersiveMode, Id::MarginX, Id::MarginY, Id::GameFov,
                   Id::MatchCamera, Id::ScaleX, Id::ScaleY, Id::WorldScale, Id::FollowScreen,
                   Id::MotionClarity, // AzaharFrame flash
                   Id::MotionClarityNormal, // AzaharFrame fixa
                   Id::MatchBottom, Id::MatchBottomNormal, Id::FoveatedRendering,
                   Id::Autosave,
                   Id::AutosaveEvery, Id::AutosaveKeep, Id::HideBottomScreen, Id::ScreenShape,
-                  Id::ScreenLayout, Id::ScreenCurve, Id::TouchpadTouch, Id::BottomScreenReticle, Id::ReticleSpeed,
+                  Id::ScreenLayout, Id::ScreenCurve, Id::TouchpadTouch, Id::TouchpadSide,
+                  Id::TouchpadTouchLeft, Id::PointerDot, Id::BottomScreenReticle, Id::ReticleSpeed,
                   Id::ReticleAtEdge, Id::MotionControls, Id::ReticleEdgeCStick}) {
         CHECK(PerGameSetting(id));
     }
@@ -3259,7 +3417,8 @@ TEST_CASE("Tab menu: the Per-Game count and Use Global Values for All, per tab",
     // AzaharFrame kiuaim: Kid Icarus: Uprising's own rows are the Angel's Aim page's.
     CHECK(ControlsScopeRows() ==
           std::vector<Id>{Id::ShowControllers, Id::ControllersInFront, Id::MotionControls,
-                          Id::TouchpadTouch, Id::BottomScreenReticle, Id::ReticleSpeed,
+                          Id::TouchpadTouch, Id::TouchpadSide, Id::TouchpadTouchLeft,
+                          Id::PointerDot, Id::BottomScreenReticle, Id::ReticleSpeed,
                           Id::ReticleAtEdge, Id::ReticleCenter, Id::ReticleStick, Id::GyroAim,
                           Id::GyroSensitivity, Id::Recoil, Id::RecoilCharged, Id::RecoilRapid,
                           Id::LaserSight, Id::KeepOnScreen, Id::GripFreesAim});
@@ -3278,7 +3437,7 @@ TEST_CASE("Tab menu: the Per-Game count and Use Global Values for All, per tab",
     m.game_value[static_cast<std::size_t>(Id::MoveScreens)] = true; // global only: never
     // The Settings tab: its section's
     CHECK(GameValueRows(m, Tab::Settings, SettingsSection::Graphics) ==
-          std::vector<Id>{Id::Depth3d, Id::TextureFilter});
+          std::vector<Id>{Id::TextureFilter, Id::Depth3d});
     CHECK(GameValueRows(m, Tab::Settings, SettingsSection::Immersive) ==
           std::vector<Id>{Id::GameFov});
     CHECK(GameValueRows(m, Tab::Settings, SettingsSection::General) ==
@@ -4175,9 +4334,12 @@ TEST_CASE("Tab menu: the Fast Forward Audio row", "[frame_xr][tabmenu][ffaudio]"
     CHECK(OptionsFor(Id::FastForwardAudio) ==
           std::vector<std::string>{"Sped Up", "Normal Pitch", "Normal Speed (Experimental)",
                                    "Muted"});
-    CHECK(ExplainFor(Id::FastForwardAudio) ==
-          "How the sound plays while fast forwarding. Normal Pitch keeps the pitch. Normal Speed "
-          "(Experimental) plays at real speed.");
+    CHECK(ExplainFor(Id::FastForwardAudio) == "How the sound plays while fast forwarding.");
+    CHECK(HasOptionTips(Id::FastForwardAudio));
+    CHECK(ExplainOption(Id::FastForwardAudio, 0) == "The sound plays faster and higher.");
+    CHECK(ExplainOption(Id::FastForwardAudio, 1) == "The sound plays faster at its own pitch.");
+    CHECK(ExplainOption(Id::FastForwardAudio, 2) == "The sound plays at normal speed.");
+    CHECK(ExplainOption(Id::FastForwardAudio, 3) == "No sound while fast forwarding.");
     CHECK(PerGameSetting(Id::FastForwardAudio));
     CHECK(SectionOf(Id::FastForwardAudio) == SettingsSection::General);
     MenuModel m = Sample();
@@ -4206,14 +4368,14 @@ TEST_CASE("Tab menu: the Fast Forward Audio row", "[frame_xr][tabmenu][ffaudio]"
 }
 
 // AzaharFrame fixes7: Screen Shape: Automatic, the last choice (vr_top_aspect 6).
-TEST_CASE("Tab menu: Screen Shape has Automatic", "[frame_xr][tabmenu][autoshape]") {
+TEST_CASE("Tab menu: Aspect Ratio has Automatic", "[frame_xr][tabmenu][autoshape]") {
     const auto& opts = OptionsFor(Id::ScreenShape);
     REQUIRE(opts.size() == 7);
     CHECK(opts[0] == "3DS (5:3)");
     CHECK(opts[6] == "Automatic");
+    CHECK(LabelFor(Id::ScreenShape) == "Aspect Ratio");
     CHECK(ExplainFor(Id::ScreenShape) ==
-          "The Primary Screen's shape, for games or mods that change it. Automatic follows the "
-          "game's camera.");
+          "The Primary Screen's aspect ratio, for games or mods that change it.");
 }
 
 // AzaharFrame kiu: a selected segment shows its check, the widest last one too, wherever the
@@ -4821,9 +4983,10 @@ TEST_CASE("Tab menu: Motion Clarity's two rows", "[frame_xr][tabmenu][projdef][f
                     MenuView v;
                     v.tab = Tab::Settings;
                     v.section = section;
+                    v.page = Page::Performance; // Graphics: the row's; Immersive has none
                     bool full_row = false, normal_row = false;
                     for (float scroll = 0.0f; scroll <= 3000.0f; scroll += kRowH) {
-                        v.scroll[static_cast<int>(Tab::Settings)] = scroll;
+                        ShownScroll(v, false) = scroll;
                         d.Draw(m, v);
                         full_row |= FindHit(d, Id::MotionClarity, -1) != nullptr;
                         normal_row |= FindHit(d, Id::MotionClarityNormal, -1) != nullptr;
@@ -4875,9 +5038,10 @@ TEST_CASE("Tab menu: Match Bottom Screen Brightness under each row", "[frame_xr]
                     MenuView v;
                     v.tab = Tab::Settings;
                     v.section = section;
+                    v.page = Page::Performance; // as above
                     bool seen = false, under = false, other_seen = false;
                     for (float scroll = 0.0f; scroll <= 3000.0f; scroll += kRowH) {
-                        v.scroll[static_cast<int>(Tab::Settings)] = scroll;
+                        ShownScroll(v, false) = scroll;
                         d.Draw(m, v);
                         const auto* row = FindHit(d, child, -1); // a live switch: never locked
                         const auto* top = FindHit(d, parent, -1);
@@ -4917,9 +5081,17 @@ TEST_CASE("Tab menu: Primary Screen as Panel", "[frame_xr][tabmenu][projdef]") {
         CHECK(LabelFor(Id::RefreshRate) == "Refresh Rate");
         const unsigned quest2 = RR::Mask(std::vector<float>{60.0f, 72.0f, 80.0f, 90.0f, 120.0f});
         const unsigned pro = RR::Mask(std::vector<float>{72.0f, 90.0f});
+        const unsigned frame = RR::Mask(std::vector<float>{72.0f, 90.0f, 120.0f, 144.0f});
         CHECK(quest2 == 7u);
-        CHECK(RefreshRateOptions(quest2) == std::vector<std::string>{"72 Hz", "90 Hz", "120 Hz"});
-        CHECK(RefreshRateOptions(pro) == std::vector<std::string>{"72 Hz", "90 Hz"});
+        CHECK(frame == 15u);
+        CHECK(RefreshRateOptions(quest2) ==
+              std::vector<std::string>{"Off", "Auto", "72 Hz", "90 Hz", "120 Hz"});
+        CHECK(RefreshRateOptions(pro) ==
+              std::vector<std::string>{"Off", "Auto", "72 Hz", "90 Hz"});
+        CHECK(RefreshRateOptions(frame) ==
+              std::vector<std::string>{"Off", "Auto", "72 Hz", "90 Hz", "120 Hz", "144 Hz"});
+        CHECK(RR::Wanted(quest2, 0) == RR::kOffSetting);
+        CHECK(RR::Wanted(quest2, 1) == RR::kAutoSetting);
         CHECK(RR::Wanted(quest2, 120) == 120);
         CHECK(RR::Wanted(pro, 120) == 90);
         CHECK(RR::Wanted(RR::Mask(std::vector<float>{90.0f}), 72) == 90);
@@ -4940,6 +5112,7 @@ TEST_CASE("Tab menu: Primary Screen as Panel", "[frame_xr][tabmenu][projdef]") {
             MenuView view;
             view.tab = Tab::Settings;
             view.section = SettingsSection::Graphics;
+            view.page = Page::Performance;
             d.Draw(m, view);
             std::set<int> choices;
             for (const auto& h : d.menu.Hits()) {
@@ -4947,15 +5120,25 @@ TEST_CASE("Tab menu: Primary Screen as Panel", "[frame_xr][tabmenu][projdef]") {
                     choices.insert(h.t.index);
                 }
             }
-            CHECK(choices == std::set<int>{0, 1, 2});
+            CHECK(choices == std::set<int>{0, 1, 2, 3, 4});
         }
         Kit kit{1.0f};
         CHECK(kit.TextWidth(Type::Tooltip, ExplainFor(Id::RefreshRate)) + 28.0f <=
               2.0f * kPanelW * 0.7f);
+        // Eye-tracking features: shown only when gaze_available is true
+        CHECK(PerGameSetting(Id::EyeTrackedConvergence));
+        CHECK(PerGameSetting(Id::GazeDimSecondary));
+        CHECK(BottomScreenReticleOptions(false).size() == 4);
+        CHECK(BottomScreenReticleOptions(true).size() == 5);
+        CHECK(BottomScreenReticleOptions(true)[4] == "Eye Gaze");
+        CHECK(kit.TextWidth(Type::Tooltip, ExplainFor(Id::EyeTrackedConvergence)) + 28.0f <=
+              2.0f * kPanelW * 0.7f);
+        CHECK(kit.TextWidth(Type::Tooltip, ExplainFor(Id::GazeDimSecondary)) + 28.0f <=
+              2.0f * kPanelW * 0.7f);
     }
-    // AzaharVR foveation: Foveated Rendering row under Experimental, with ring controls while on
+    // AzaharVR foveation: Foveated Rendering row under Graphics, with ring controls while on
     CHECK(PerGameSetting(Id::FoveatedRendering));
-    CHECK(SectionOf(Id::FoveatedRendering) == SettingsSection::Immersive);
+    CHECK(SectionOf(Id::FoveatedRendering) == SettingsSection::Graphics);
     CHECK(LabelFor(Id::FoveatedRendering) == "Foveated Rendering");
     CHECK(OptionsFor(Id::FoveatedRendering) ==
           std::vector<std::string>{"Off", "Low", "Medium", "High"});
@@ -4963,7 +5146,7 @@ TEST_CASE("Tab menu: Primary Screen as Panel", "[frame_xr][tabmenu][projdef]") {
     for (const Id id : {Id::FoveationInnerRadius, Id::FoveationMiddleRadius,
                         Id::FoveationMiddleRate, Id::FoveationOuterRate}) {
         CHECK(PerGameSetting(id));
-        CHECK(SectionOf(id) == SettingsSection::Immersive);
+        CHECK(SectionOf(id) == SettingsSection::Graphics);
         Kit kit{1.0f};
         CHECK(kit.TextWidth(Type::Tooltip, ExplainFor(id)) + 28.0f <= 2.0f * kPanelW * 0.7f);
     }
@@ -4974,11 +5157,11 @@ TEST_CASE("Tab menu: Primary Screen as Panel", "[frame_xr][tabmenu][projdef]") {
     {
         MenuModel m = Sample();
         m.foveated_rendering = 0;
-        const auto off_rows = RowIds(Tab::Settings, m, SettingsSection::Immersive);
+        const auto off_rows = RowIds(Tab::Settings, m, SettingsSection::Graphics);
         CHECK(std::find(off_rows.begin(), off_rows.end(), Id::FoveationInnerRadius) ==
               off_rows.end());
         m.foveated_rendering = 2;
-        const auto on_rows = RowIds(Tab::Settings, m, SettingsSection::Immersive);
+        const auto on_rows = RowIds(Tab::Settings, m, SettingsSection::Graphics);
         CHECK(std::find(on_rows.begin(), on_rows.end(), Id::FoveationInnerRadius) != on_rows.end());
         CHECK(std::find(on_rows.begin(), on_rows.end(), Id::FoveationMiddleRadius) !=
               on_rows.end());
@@ -5252,11 +5435,12 @@ TEST_CASE("Tab menu: Black Frame Insertion's rows at a rate it does not flash at
             MenuView v;
             v.tab = Tab::Settings;
             v.section = c.section;
+            v.page = Page::Performance; // Graphics: the row's; Immersive has none
             bool live = false, note = false;
             std::vector<DrawnText> texts;
             d.kit.RecordText(&texts);
             for (float scroll = 0.0f; scroll <= 3000.0f; scroll += kRowH) {
-                v.scroll[static_cast<int>(Tab::Settings)] = scroll;
+                ShownScroll(v, false) = scroll;
                 d.Draw(m, v);
                 live |= FindHit(d, c.id, -1) != nullptr;
             }
@@ -5359,7 +5543,7 @@ MenuModel KiuModel(bool mapped, int mode) {
     m.game_title = "Kid Icarus: Uprising";
     m.mods.angels_aim.shown = true;
     m.mods.angels_aim.mapped = mapped;
-    m.mods.angels_aim.report_url = kAngelsAimIssuesUrl;
+    m.mods.angels_aim.report_url = AngelsAimIssuesUrl();
     m.immersive_mode = mode;
     m.scope = 1;
     m.gyro_aim = 2; // Direct Aim: every Aiming row on
@@ -5532,4 +5716,78 @@ TEST_CASE("Tab menu: Hide Off Hand", "[frame_xr][tabmenu][kiuhands]") {
     m.mods.angels_aim.mapped = false; // not the European game
     CHECK_FALSE(Has(AngelsAimFirstPersonRows(m), Id::KiuHideOffHand));
     CHECK_FALSE(Has(AngelsAimFirstPersonRows(KiuModel(true, 1)), Id::KiuHideOffHand));
+}
+
+// Camera Distance (vr_immersive_pullback): closer below 0, farther above, 0 the game's own place.
+TEST_CASE("Tab menu: Camera Distance moves the camera both ways", "[frame_xr][tabmenu]") {
+    CHECK(LabelFor(Id::CameraPullback) == "Camera Distance");
+    const SliderRange r = SliderFor(Id::CameraPullback);
+    CHECK(r.min == -100.0f);
+    CHECK(r.max == 300.0f);
+    CHECK(std::fmod(0.0f - r.min, r.step) == 0.0f); // 0 is on a step
+    CHECK(PerGameSetting(Id::CameraPullback));
+}
+
+// Gaze-Dim Secondary Screen's Dim Amount: under it while it is on, 0 to 100 % in 10s, 70 the old dim.
+TEST_CASE("Tab menu: Dim Amount drops down under Gaze-Dim Secondary Screen", "[frame_xr][tabmenu]") {
+    CHECK(LabelFor(Id::GazeDimAmount) == "Dim Amount");
+    const SliderRange sr = SliderFor(Id::GazeDimAmount);
+    CHECK(sr.min == 0.0f);
+    CHECK(sr.max == 100.0f);
+    CHECK(sr.step == 10.0f);
+    CHECK(std::fmod(70.0f - sr.min, sr.step) == 0.0f); // the default is on a step
+    CHECK(PerGameSetting(Id::GazeDimAmount));
+    MenuModel m;
+    m.core = CoreCaps::ForN3DS();
+    m.gaze_available = true;
+    const auto ids = [&m] { return RowIds(Tab::Position, m, SettingsSection::General); };
+    m.gaze_dim_secondary = false;
+    auto off = ids();
+    CHECK(std::find(off.begin(), off.end(), Id::GazeDimAmount) == off.end());
+    m.gaze_dim_secondary = true;
+    auto on = ids();
+    const auto at = std::find(on.begin(), on.end(), Id::GazeDimSecondary);
+    REQUIRE(at != on.end());
+    REQUIRE(at + 1 != on.end());
+    CHECK(*(at + 1) == Id::GazeDimAmount);
+}
+
+// AzaharVR: Frame Generation's rows are left out where it isn't offered (the Quest and the XR
+// Elite: frame_gen_logic.h FrameGenOffered), with a mode stored from a copied config too.
+TEST_CASE("Tab menu: Frame Generation's rows only where it is offered", "[tabmenu][framegen]") {
+    MenuModel m = Sample();
+    CHECK(m.frame_gen_row); // the default: PC and the Frame
+    m.frame_gen = 4;        // Target 90
+    m.game_value[static_cast<std::size_t>(Id::FrameGen)] = true;
+    m.game_value[static_cast<std::size_t>(Id::FrameGenFlow)] = true;
+    const auto per_game = [&] {
+        return GameValueRows(m, Tab::Settings, SettingsSection::Graphics);
+    };
+    const auto drawn = [&](Id id) {
+        Drawn d;
+        MenuView v;
+        v.tab = Tab::Settings;
+        v.section = SettingsSection::Graphics;
+        v.page = Page::Performance;
+        for (float scroll = 0.0f; scroll <= 4000.0f; scroll += kRowH) {
+            ShownScroll(v, false) = scroll;
+            d.Draw(m, v);
+            for (const auto& h : d.menu.Hits()) {
+                if (h.t.id == id) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    CHECK(per_game() == std::vector<Id>{Id::FrameGen, Id::FrameGenFlow});
+    CHECK(drawn(Id::FrameGen));
+    CHECK(drawn(Id::ImportLosslessDll));
+    CHECK(drawn(Id::FrameGenFlow));
+    m.frame_gen_row = false;
+    CHECK(per_game().empty());
+    CHECK_FALSE(drawn(Id::FrameGen));
+    CHECK_FALSE(drawn(Id::ImportLosslessDll));
+    CHECK_FALSE(drawn(Id::FrameGenFlow));
+    CHECK(drawn(Id::FoveatedRendering)); // the rows after them still there
 }

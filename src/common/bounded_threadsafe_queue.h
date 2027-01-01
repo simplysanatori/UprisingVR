@@ -94,8 +94,9 @@ private:
         // Determine the position to write to.
         const std::size_t pos = write_index % Capacity;
 
-        // Emplace into the queue.
-        new (std::addressof(m_data[pos])) T(std::forward<Args>(args)...);
+        // Emplace into the queue. AzaharVR: assigned, not built over what is there: that one was
+        // never destroyed, and each log line left a block of memory behind.
+        m_data[pos] = T(std::forward<Args>(args)...);
 
         // Increment the write index.
         ++m_write_index;

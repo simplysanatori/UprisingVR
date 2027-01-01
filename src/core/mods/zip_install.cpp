@@ -17,6 +17,7 @@
 #include "common/atomic_file.h"
 #include "core/custom_tex/download.h"
 #include "core/custom_tex/packs.h"
+#include "core/custom_tex/update.h"
 #include "core/mods/library.h"
 #include "core/mods/zip_install.h"
 
@@ -208,6 +209,25 @@ TitleChoice ResolveTitle(const std::vector<u64>& found, u64 current) {
     return c;
 }
 
+OwnTitle ResolveOwnTitle(const Detected& detected, u64 current,
+                         const std::function<bool(u64)>& same_game) {
+    if (current == 0) {
+        return {0, 0, kNoGame};
+    }
+    const auto& found = detected.title_ids;
+    if (found.empty() || std::find(found.begin(), found.end(), current) != found.end()) {
+        return {current};
+    }
+    const auto release = std::find_if(found.begin(), found.end(), same_game);
+    if (release == found.end()) {
+        return {0, 0, kOtherGame};
+    }
+    if (detected.kind != Kind::TexturePack) {
+        return {0, 0, kOtherVersion};
+    }
+    return {current, *release};
+}
+
 std::string ContentRoot(const std::vector<std::string>& files, const Detected& detected,
                         u64 title_id) {
     if (detected.title_ids.empty()) {
@@ -393,7 +413,8 @@ Outcome InstallTextures(Job& job, u64 title_id, const std::string& load_dir, boo
     if (job.root.empty() || job.detected.kind != Kind::TexturePack) {
         return error("Nothing to install");
     }
-    const std::string prefix = ContentRoot(job.files, job.detected, title_id);
+    const std::string prefix = ContentRoot(
+        job.files, job.detected, job.source_title != 0 ? job.source_title : title_id);
     const auto folders = Dl::FindPackFolders(Under(job.files, prefix), Dl::Layout::Single);
     if (folders.empty()) {
         return error("No textures found in the archive");
@@ -428,6 +449,7 @@ Outcome InstallTextures(Job& job, u64 title_id, const std::string& load_dir, boo
         return error("Cannot make the pack library folder");
     }
     fs::path dst = root / folder;
+    bool swap = false;
     if (fs::exists(dst, ec) || fs::is_symlink(dst, ec)) {
         if (Dl::MarkerId(dst.string()) && !fs::is_symlink(dst, ec)) {
             // one the menu installed (Download Packs or a zip): only after a yes
@@ -437,10 +459,7 @@ Outcome InstallTextures(Job& job, u64 title_id, const std::string& load_dir, boo
                 out.error = "Conflicts with " + folder;
                 return out;
             }
-            fs::remove_all(dst, ec);
-            if (ec) {
-                return error("Cannot remove the old pack");
-            }
+            swap = true;
         } else {
             // the player's own folder: never touched
             for (int n = 2; (fs::exists(dst, ec) || fs::is_symlink(dst, ec)) && n < 100; ++n) {
@@ -448,15 +467,33 @@ Outcome InstallTextures(Job& job, u64 title_id, const std::string& load_dir, boo
             }
         }
     }
-    fs::rename(src, dst, ec);
-    if (ec) {
+    // AzaharVR: the new one is whole before the old one moves aside, and that one is only deleted
+    // once the new one has its place. Cut off in between, CustomTex::Update puts it back.
+    if (!Dl::WriteMarker(src.string(), "zip:" + dst.filename().string(), "zip")) {
         return error("Cannot move the pack into the library");
     }
-    Dl::WriteMarker(dst.string(), "zip:" + dst.filename().string(), "zip");
-    if (!fs::exists(dst / "pack.json", ec)) {
+    if (!fs::exists(src / "pack.json", ec)) {
         nlohmann::json pj;
         pj["name"] = name;
-        Common::WriteFileAtomic((dst / "pack.json").string(), pj.dump(2)); // AzaharFrame harden
+        Common::WriteFileAtomic((src / "pack.json").string(), pj.dump(2)); // AzaharFrame harden
+    }
+    const std::string old = CustomTex::Update::OldPath(dst.string());
+    if (swap) {
+        fs::remove_all(old, ec);
+        fs::rename(dst, old, ec);
+        if (ec) {
+            return error("Cannot remove the old pack");
+        }
+    }
+    fs::rename(src, dst, ec);
+    if (ec) {
+        if (swap) {
+            fs::rename(old, dst, ec);
+        }
+        return error("Cannot move the pack into the library");
+    }
+    if (swap) {
+        fs::remove_all(old, ec);
     }
     out.installed = dst.filename().string();
     return out;

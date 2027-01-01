@@ -6,6 +6,7 @@
 #include <functional>
 
 #include "common/alt_core_types.h"
+#include "common/frame_app.h" // AzaharVR appnames
 #include "common/param_package.h"
 #include "frame_xr/immersive_names.h" // AzaharFrame kiu
 #include "frame_xr/input/controls.h"
@@ -40,6 +41,12 @@ struct Bindings : HelpBindings {
         return GameBoy() ? "Game Boy " : Handheld() ? "GBA " : "3DS ";
     }
 };
+
+// AzaharVR: the program can be played without the headset (not a standalone headset's Uprising VR).
+bool HasFlat() {
+    const auto& app = Common::FrameApp::Get();
+    return !app.bare_window || app.plays_in_window;
+}
 
 // Whether the game's console does anything with a 3DS button.
 bool Has(const Bindings& b, int button) {
@@ -417,7 +424,7 @@ HelpPage BuildPcHelp(const HelpBindings& given, const HelpContext& ctx) {
 
     // ---- Azahar's window (the home panel), the in-game menu ----
     auto& w = page.window;
-    Heading(w, "Azahar's Window", !ctx.game_running || ctx.in_menu);
+    Heading(w, Common::FrameApp::Named("Azahar's Window"), !ctx.game_running || ctx.in_menu);
     Row(w, "Trigger or " + n.Face("A"), "Click");
     Row(w, n.Trackpads() ? "Left Trackpad or Left Stick Up / Down" : "Left Stick Up / Down",
         "Choose Game");
@@ -563,7 +570,7 @@ HelpDiagram BuildPcHelpDiagram(const HelpBindings& given, const HelpContext& ctx
 
     // ---- Azahar's window (the home panel), the in-game menu, Move Screens ----
     DiagramPage& w = d.pages[static_cast<std::size_t>(DiagramPageId::Window)];
-    w.name = "Azahar's Window";
+    w.name = Common::FrameApp::Named("Azahar's Window");
     Label(w, kLeft, {CtrlPart::Trigger}, {Title("Left Trigger", "Click")});
     Label(w, kRight, {CtrlPart::Trigger}, {Title("Right Trigger", "Click")});
     Label(w, kLeft, {CtrlPart::Stick}, {Title("Left Stick", "Choose Game")});
@@ -667,7 +674,7 @@ HelpPage BuildHelp(const HelpBindings& given, const HelpContext& ctx) {
 
     // ---- Azahar's window (the home panel), the in-game menu, everywhere ----
     auto& w = page.window;
-    Heading(w, "Azahar's Window", !ctx.game_running || ctx.in_menu);
+    Heading(w, Common::FrameApp::Named("Azahar's Window"), !ctx.game_running || ctx.in_menu);
     Row(w, "Trigger or A", "Click");
     Row(w, "D-Pad or Left Stick Up / Down", "Choose Game"); // AzaharFrame gamelist
     Row(w, "A Twice", "Start Game");
@@ -682,7 +689,9 @@ HelpPage BuildHelp(const HelpBindings& given, const HelpContext& ctx) {
     Row(w, "B (Nothing Open)", "Back to Game");
     Row(w, "Hold View (1.5 s)", "Stop Game");
     Heading(w, "Everywhere", false);
-    Row(w, "Both Bumpers + View + Menu", "Switch VR / Flat");
+    if (HasFlat()) {
+        Row(w, "Both Bumpers + View + Menu", "Switch VR / Flat");
+    }
 
     page.footer = Footer(given, pos);
     return page;
@@ -726,12 +735,15 @@ HelpDiagram BuildHelpDiagram(const HelpBindings& given, const HelpContext& ctx) 
         lines.insert(lines.begin(), any_plain ? Title("D-Pad", b.Console() + "D-Pad") : SubHeading("D-Pad"));
         Label(g, kLeft, {CtrlPart::Dpad}, std::move(lines));
     }
-    Label(g, kLeft, {CtrlPart::View},
-          {Title("View", OrNothing(ThreeDs(b, Control::View))), Line("Hold (1.5 s)", "Stop Game"),
-           SubHeading("Hold View +"), Sub("Hold Left Bumper (0.5 s)", "Quick Load"),
-           Sub("Right Bumper", "Quick Save"), Sub("Right Trigger", "Fast Forward On / Off"),
-           SubHeading("Both Bumpers +"), Sub("View", "Show or Hide Secondary Screen"),
-           Sub("View + Menu", "Switch VR / Flat")});
+    std::vector<DiagramLine> view{
+        Title("View", OrNothing(ThreeDs(b, Control::View))), Line("Hold (1.5 s)", "Stop Game"),
+        SubHeading("Hold View +"), Sub("Hold Left Bumper (0.5 s)", "Quick Load"),
+        Sub("Right Bumper", "Quick Save"), Sub("Right Trigger", "Fast Forward On / Off"),
+        SubHeading("Both Bumpers +"), Sub("View", "Show or Hide Secondary Screen")};
+    if (HasFlat()) {
+        view.push_back(Sub("View + Menu", "Switch VR / Flat"));
+    }
+    Label(g, kLeft, {CtrlPart::View}, std::move(view));
     // AzaharFrame screenswap: the stick clicks are taps (on release) and 1 s holds (mapper.cpp).
     Label(g, kLeft, {CtrlPart::Stick},
           {Title("Left Stick", OrNothing(StickTo(b, AnalogControl::StickL))),
@@ -772,11 +784,15 @@ HelpDiagram BuildHelpDiagram(const HelpBindings& given, const HelpContext& ctx) 
 
     // ---- Azahar's window (the home panel), the in-game menu, everywhere ----
     DiagramPage& w = d.pages[static_cast<std::size_t>(DiagramPageId::Window)];
-    w.name = "Azahar's Window";
+    w.name = Common::FrameApp::Named("Azahar's Window");
     Label(w, kLeft, {CtrlPart::Trigger}, {Title("Left Trigger", "Click")});
-    Label(w, kLeft, {CtrlPart::View},
-          {SubHeading("In-Game Menu"), Sub("Hold View (1.5 s)", "Stop Game"),
-           SubHeading("Both Bumpers +"), Sub("View + Menu", "Switch VR / Flat")});
+    std::vector<DiagramLine> view_w{SubHeading("In-Game Menu"),
+                                    Sub("Hold View (1.5 s)", "Stop Game")};
+    if (HasFlat()) {
+        view_w.push_back(SubHeading("Both Bumpers +"));
+        view_w.push_back(Sub("View + Menu", "Switch VR / Flat"));
+    }
+    Label(w, kLeft, {CtrlPart::View}, std::move(view_w));
     // AzaharFrame gamelist: the game list (the left stick scrolls in dialogs and menus).
     Label(w, kLeft, {CtrlPart::Stick}, {Title("Left Stick", "Choose Game")});
     Label(w, kLeft, {CtrlPart::Dpad}, {Title("D-Pad Up or Down", "Choose Game")});

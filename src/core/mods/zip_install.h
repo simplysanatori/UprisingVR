@@ -21,6 +21,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -60,6 +61,20 @@ struct TitleChoice {
 /// The title to install for: `found` from Detect, `current` the running (or chosen) game, 0 none.
 TitleChoice ResolveTitle(const std::vector<u64>& found, u64 current);
 
+constexpr const char* kOtherGame = "Zip for Another Game";
+constexpr const char* kOtherVersion = "Zip for Another Version";
+struct OwnTitle {
+    u64 title_id = 0;            ///< 0: refused
+    u64 source_title = 0;        ///< Job::source_title
+    const char* error = nullptr; ///< refused: why
+};
+/// ResolveTitle for an app of one game (Common::FrameApp), which never installs for a title other
+/// than `current`. An archive that names no title is for it. One that names only other titles is
+/// refused, except textures under another release of the game (`same_game`): they go to the copy
+/// that runs.
+OwnTitle ResolveOwnTitle(const Detected& detected, u64 current,
+                         const std::function<bool(u64)>& same_game);
+
 /// The folder of `files` that belongs to `title_id`: the path of its title ID folder ("a/0004...")
 /// when the archive has title ID folders, else "" (the whole archive).
 std::string ContentRoot(const std::vector<std::string>& files, const Detected& detected,
@@ -78,6 +93,9 @@ struct Job {
     std::string root;    ///< the folder that holds the files
     std::vector<std::string> files;
     Detected detected;
+    /// Textures: the title ID folder to take them from when it isn't the title installed for
+    /// (ResolveOwnTitle), 0 the usual.
+    u64 source_title = 0;
 };
 
 /// Unpacks `archive_path` into <load_dir>/zip-install/ and recognises it. "" on success (the kind may

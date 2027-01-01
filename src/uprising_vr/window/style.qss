@@ -1,0 +1,71 @@
+/* The Qt windows that are left (messages, About, a file to pick) and the loading screen, in the menu's
+   colours (look/colours.h). The fonts are look/look_fonts.h's, added by host.cpp. */
+QWidget {
+    font-family: "Uprising Text Medium", "Uprising Text", "Montserrat", sans-serif;
+    font-size: 15px;
+    color: #3A3966;
+}
+QMainWindow { background: black; }
+QDialog, QMessageBox { background: #F9F6DF; }
+QLabel { background: transparent; }
+QToolTip { background: #0A0807; color: white; border: none; padding: 6px; }
+QPushButton {
+    outline: none;
+    background: #F8F3E5;
+    color: #6B4E2E;
+    border: 3px solid #C7A786;
+    border-radius: 9px;
+    min-width: 120px;
+    min-height: 26px;
+    padding: 4px 14px;
+}
+QPushButton:default { background: #FFAB87; color: #0A0807; border-color: #180F0F; }
+QPushButton:hover, QPushButton:focus { border-color: #F00000; outline: none; }
+QPushButton:disabled { color: #B9B0A0; border-color: #DDD3C2; }
+QLineEdit, QPlainTextEdit, QTextEdit, QTextBrowser, QListView, QTreeView, QComboBox, QSpinBox {
+    background: white;
+    border: 2px solid #C7A786;
+    border-radius: 6px;
+    padding: 4px;
+    selection-background-color: #FFAB87;
+    selection-color: #0A0807;
+}
+QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QTreeView:focus, QListView:focus,
+QComboBox:focus, QSpinBox:focus { border-color: #F00000; }
+QComboBox QAbstractItemView { background: white; }
+QComboBox::drop-down { border: none; background: transparent; }
+QComboBox::down-arrow { image: url(:/uprising/down.png); }
+QSpinBox QLineEdit { background: transparent; border: none; padding: 0; }
+QSpinBox::up-button, QSpinBox::down-button { border: none; background: transparent; }
+QSpinBox::up-arrow { image: url(:/uprising/up.png); }
+QSpinBox::down-arrow { image: url(:/uprising/down.png); }
+QCheckBox { outline: none; }
+QCheckBox::indicator { background: white; border: 2px solid #C7A786; border-radius: 5px; }
+QCheckBox::indicator:checked { image: url(:/uprising/check.png); background: #FFAB87; }
+QCheckBox::indicator:hover, QCheckBox::indicator:focus { border-color: #F00000; }
+QHeaderView::section { background: #F8F3E5; color: #6B4E2E; border: none; padding: 4px; }
+QMessageBox, QDialogButtonBox { dialogbuttonbox-buttons-have-icons: 0; }
+QLabel#headline { font-family: "Uprising Head"; font-size: 26px; color: #0A0807; }
+QScrollBar:vertical { background: transparent; width: 14px; margin: 2px; }
+QScrollBar:horizontal { background: transparent; height: 14px; margin: 2px; }
+QScrollBar::handle { background: #C7A786; border-radius: 5px; min-height: 30px; min-width: 30px; }
+QScrollBar::handle:hover { background: #6B4E2E; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+QAbstractScrollArea::corner { background: transparent; border: none; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+
+LoadingScreen, LoadingScreen QWidget { background: black; color: white; }
+LoadingScreen QLabel#title { font-family: "Uprising Head"; font-size: 34px; }
+LoadingScreen QLabel#stage { font-size: 20px; }
+LoadingScreen QLabel#value { font-size: 17px; }
+LoadingScreen QProgressBar {
+    background: #2A2320;
+    color: white;
+    border: none;
+    border-radius: 7px;
+    font-size: 17px;
+    text-align: center;
+    min-height: 30px;
+    max-height: 30px;
+}
+LoadingScreen QProgressBar::chunk { background: #C24E2C; border-radius: 7px; }

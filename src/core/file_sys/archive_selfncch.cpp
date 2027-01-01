@@ -11,7 +11,9 @@
 #include "core/file_sys/archive_selfncch.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/ivfc_archive.h"
+#include "core/file_sys/layered_fs.h" // AzaharVR
 #include "core/hle/kernel/process.h"
+#include "core/state_mods.h" // AzaharVR
 
 SERIALIZE_EXPORT_IMPL(FileSys::ArchiveFactory_SelfNCCH)
 
@@ -305,8 +307,17 @@ bool ArchiveFactory_SelfNCCH::UseRunningRomFS(Loader::AppLoader& app_loader) {
     // start of the file wherever the state was made), and a system without the update reads the
     // base RomFS in its place (AppLoader_NCCH::ReadUpdateRomFS).
     std::shared_ptr<RomFSReader> running;
-    if (app_loader.ReadRomFS(running) != Loader::ResultStatus::Success || !running ||
-        !FileSys::UseRunningRomFS(*it->second.romfs_file, *running)) {
+    if (app_loader.ReadRomFS(running) != Loader::ResultStatus::Success || !running) {
+        return false;
+    }
+    if (Core::StateMods::g_on) { // AzaharVR
+        const auto* mods = dynamic_cast<const LayeredFS*>(running.get());
+        if (mods && mods->HasMods() &&
+            !dynamic_cast<const LayeredFS*>(it->second.romfs_file.get())) {
+            Core::StateMods::FilesWithoutMods();
+        }
+    }
+    if (!FileSys::UseRunningRomFS(*it->second.romfs_file, *running)) {
         return false;
     }
     LOG_WARNING(Service_FS,

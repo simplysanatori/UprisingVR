@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the license.txt file included.
 
+#include "frame_xr/menu/app_menu.h"
 #include "frame_xr/menu/core_rows.h"
 
 #include <bit>
@@ -45,6 +46,8 @@ enum class Need {
     DepthPerScreen,
     HudDepth3D, ///< 3DS or DS (systems with 3D geometry + HUD depth / debug tint)
     AnyDepth,   ///< 3DS, or a core with Layer Depth (3D Convergence)
+    PdCompanion, ///< 3DS or DS: PokeDaisy's Companion (its segment shows only for its games)
+    PdCompanionFlat, ///< DS only so far: the Companion over the window's Secondary Screen
     GbOnly,     ///< Game Boy / Game Boy Color only (GB Palette)
     GbaOnly,    ///< Game Boy Advance only (Map Layer Split)
     ColorCorr,  ///< GB, GBA, or DS (LCD Colour Correction)
@@ -58,6 +61,8 @@ struct Rule {
 constexpr Rule kRules[] = {
     // Position
     {Id::HideBottomScreen, Need::Bottom},
+    {Id::GazeDimSecondary, Need::Bottom},
+    {Id::GazeDimAmount, Need::Bottom},
     {Id::ScreenLayout, Need::Bottom},
     {Id::ScreenGap, Need::Bottom},
     {Id::WristScreenSize, Need::Bottom}, // AzaharVR
@@ -81,6 +86,9 @@ constexpr Rule kRules[] = {
     {Id::GbaDsHeader, Need::GbaDsGroup},
     {Id::PokeDaisyHeader, Need::PokeDaisyGroup},
     {Id::PokeHudUpscaling, Need::PokeDaisyGroup},
+    {Id::Pd3dsCompanion, Need::PdCompanion},
+    {Id::Pd3dsCompanionLocation, Need::PdCompanion},
+    {Id::PdCompanionFlat, Need::PdCompanionFlat},
     {Id::LayerDepth, Need::LayerDepth},
     {Id::Ds3dDepth, Need::DepthPerScreen},
     {Id::DepthOn, Need::DepthPerScreen},
@@ -90,15 +98,26 @@ constexpr Rule kRules[] = {
     {Id::StereoStyle, Need::LayerDepth},
     {Id::DominantEye, Need::LayerDepth},
     {Id::DioramaVolume, Need::LayerDepth},
+    {Id::DioramaShadows, Need::LayerDepth},
     {Id::DioramaAutoDepth, Need::LayerDepth},
     {Id::HudDepth, Need::HudDepth3D},
     {Id::Convergence, Need::AnyDepth},
+    {Id::EyeTrackedConvergence, Need::Stereo},
+    {Id::HoloWindow, Need::Stereo},
+    {Id::EyeConvergenceSpeed, Need::Stereo},
     {Id::StereoDebugTint, Need::LayerDepth},
     {Id::Shader, Need::Any},
     {Id::BrowseShader, Need::Any},
     {Id::ShaderStrength, Need::Any},
     {Id::CrtCurvature, Need::Any},
     {Id::ShaderSecondary, Need::Any},
+    {Id::SuperResolution, Need::Any},
+    {Id::SuperResolutionSharpness, Need::Any},
+    {Id::MetaSuperResolution, Need::Any},
+    {Id::FrameGen, Need::Any},
+    {Id::ImportLosslessDll, Need::Any},
+    {Id::FrameGenFlow, Need::Any},
+    {Id::OptimizePreset, Need::Any},
     {Id::DioramaShader, Need::ColorCorr},
     {Id::ColorCorrection, Need::ColorCorr},
     {Id::GbPalette, Need::GbOnly},
@@ -112,6 +131,7 @@ constexpr Rule kRules[] = {
     // Settings, General
     {Id::Background, Need::Any},
     {Id::MenuPausesGame, Need::Any}, // AzaharVR
+    {Id::MenuSounds, Need::Any},
     {Id::WindowScale, Need::Any},
     {Id::FastForwardSpeed, Need::Any},
     {Id::FastForwardAudio, Need::Any},
@@ -123,6 +143,8 @@ constexpr Rule kRules[] = {
     {Id::GamesHeader, Need::Any},       // the covers' rows, while there is a Games tab
     {Id::DownloadGameCovers, Need::Any},
     {Id::DownloadThumbnails, Need::Any},
+    {Id::CoversRomM, Need::Any},
+    {Id::CoversGridKey, Need::Any},
     {Id::MoreSettings, Need::Any},
     {Id::SwitchToFlat, Need::Flat}, // Main's
     {Id::HelpHeader, Need::Any},
@@ -144,6 +166,9 @@ constexpr Rule kRules[] = {
     {Id::ControllersInFront, Need::Any},
     {Id::MotionControls, Need::Gyro},
     {Id::TouchpadTouch, Need::Touch},
+    {Id::TouchpadSide, Need::Touch}, // AzaharVR input
+    {Id::TouchpadTouchLeft, Need::Touch},
+    {Id::PointerDot, Need::Touch},
     {Id::BottomScreenReticle, Need::Touch},
     {Id::ReticleSpeed, Need::Touch},
     {Id::ReticleAtEdge, Need::Touch},
@@ -155,7 +180,8 @@ constexpr Rule kRules[] = {
 };
 
 constexpr bool ForOthersOnly(Need need) {
-    return need >= Need::ConsoleGroup && need != Need::HudDepth3D && need != Need::AnyDepth;
+    return need >= Need::ConsoleGroup && need != Need::HudDepth3D && need != Need::AnyDepth &&
+           need != Need::PdCompanion;
 }
 
 bool Has(Need need, const CoreCaps& core) {
@@ -226,6 +252,9 @@ bool Has(Need need, const CoreCaps& core) {
         return core.kind == Common::AltCore::CoreKind::GBA;
     case Need::ColorCorr:
         return !Is3ds(core);
+    case Need::PdCompanion: // 3DS handled via !ForOthersOnly above
+    case Need::PdCompanionFlat:
+        return Common::AltCore::IsDs(core.kind);
     }
     return false;
 }
@@ -244,6 +273,9 @@ std::optional<DriverOption> OptionOf(Id id) {
 }
 
 bool RowApplies(Id id, const CoreCaps& core) {
+    if (const auto app = CurrentAppMenu().row; app && !app(id, core)) {
+        return false;
+    }
     if (const auto option = OptionOf(id)) {
         return !Is3ds(core) && (core.driver_options & DriverOptionBit(*option)) != 0;
     }
@@ -255,7 +287,74 @@ bool RowApplies(Id id, const CoreCaps& core) {
     return Is3ds(core);
 }
 
+namespace {
+bool g_graphics_pages = true;
+} // namespace
+
+bool GraphicsRowsBehindPages() {
+    return g_graphics_pages;
+}
+
+void SetGraphicsRowsBehindPages(bool on) {
+    g_graphics_pages = on;
+}
+
+Id RowBehind(Id id, const CoreCaps&) {
+    switch (id) {
+    // A 3DS game's, then a DS, GBA or Game Boy game's layers
+    case Id::HoloWindow:
+    case Id::HudDepth:
+    case Id::Convergence:
+    case Id::EyeTrackedConvergence:
+    case Id::EyeConvergenceSpeed:
+    case Id::CameraZoom:
+    case Id::SeeThroughSky:
+    case Id::Ds3dDepth:
+    case Id::DepthOn:
+    case Id::DepthFollows:
+    case Id::DominantEye:
+    case Id::DioramaVolume:
+    case Id::DioramaShadows:
+    case Id::DioramaAutoDepth:
+    case Id::GbaMapSplit:
+    case Id::InvertDepth:
+    case Id::DepthEdges:
+    case Id::StereoDebugTint:
+        return Id::More3dSettings;
+    case Id::TextureFilter:
+    case Id::SuperResolution:
+    case Id::SuperResolutionSharpness:
+    case Id::MetaSuperResolution:
+    case Id::GbPalette:
+    case Id::ColorCorrection:
+        return Id::PictureSettings;
+    case Id::DynamicResolution:
+    case Id::RefreshRate:
+    case Id::OptimizePreset:
+    case Id::FrameGen:
+    case Id::ImportLosslessDll:
+    case Id::FrameGenFlow:
+    case Id::FoveatedRendering:
+    case Id::FoveationInnerRadius:
+    case Id::FoveationMiddleRadius:
+    case Id::FoveationMiddleRate:
+    case Id::FoveationOuterRate:
+    case Id::AsyncShaders:
+    case Id::AccurateImageCopies:
+    case Id::EvenFramePacing:
+    case Id::New3dsClock:
+    case Id::MotionClarityNormal:
+    case Id::MatchBottomNormal:
+        return Id::PerformanceSettings;
+    default:
+        return Id::None;
+    }
+}
+
 bool TabApplies(Tab tab, const CoreCaps& core) {
+    if (const auto app = CurrentAppMenu().tab; app && !app(tab, core)) {
+        return false;
+    }
     switch (tab) {
     case Tab::Homebrew:
         return Is3ds(core);

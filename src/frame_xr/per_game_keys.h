@@ -4,19 +4,18 @@
 
 // AzaharFrame fixa: the settings the in-game menu writes to a game's own file, in one list.
 //
-// The Qt side saves a per-game change by constructing the game's QtConfig, which reads that file
-// back into the settings first; every value the menu just set is kept across that read and put
-// back before the save (citra_qt.cpp FrameMenuRequest). The keeps were one variable each, and two
-// of them (Primary Screen as Panel and Motion Clarity's In Immersive Modes) were made but never
-// put back, so their per-game changes reverted a few milliseconds later. KeepMenuKeys keeps every
-// setting of ForEachMenuKey and puts them back when it goes out of scope, so a key added here is
-// kept, and one can't be kept without being put back. src/tests/frame_xr/per_game_keep.cpp
-// checks every per-game row's key is in the list and survives a write and a read of the file.
+// The Qt side saves a per-game change through the game's QtConfig, which reads that file into the
+// settings first. While the game runs that read leaves every setting of ForEachMenuKey alone
+// (QtConfig::Reads::WhileRunning): what the menu just set stays, and the headset's and the game's
+// threads never see a value of the file's in between. They used to: the settings were read, then
+// put back, and a VBlank in those milliseconds saw the game without its own values. A key added
+// here is kept. src/tests/frame_xr/per_game_keep.cpp checks every per-game row's key is in the
+// list, console_settings.cpp that the real QtConfig leaves them alone.
 
 #pragma once
 
-#include <functional>
-#include <vector>
+#include <string>
+#include <unordered_set>
 #include "common/settings.h"
 
 namespace FrameXr::PerGame {
@@ -30,6 +29,8 @@ void ForEachMenuKey(F&& f) {
     auto& v = Settings::values;
     // Immersive and the screens
     f(v.vr_hide_bottom_screen);
+    f(v.vr_gaze_dim_secondary);
+    f(v.vr_gaze_dim_amount);
     f(v.vr_top_aspect);
     f(v.vr_screen_gap);
     f(v.vr_screen_layout);
@@ -39,7 +40,7 @@ void ForEachMenuKey(F&& f) {
     f(v.vr_wrist_screen_size); // AzaharVR
     f(v.vr_wrist_screen_opacity); // AzaharVR
     f(v.vr_wrist_screen_angle); // AzaharVR
-    f(v.vr_wrist_screen_along); // AzaharVR
+    f(v.vr_wrist_screen_arm); // AzaharVR
     f(v.vr_screen_curve); // AzaharVR: per game too
     f(v.vr_immersive_mode);
     f(v.vr_immersive_positional_game_scaler);
@@ -54,6 +55,9 @@ void ForEachMenuKey(F&& f) {
     f(v.vr_synthetic_3d);
     f(v.vr_hud_depth);
     f(v.vr_convergence);
+    f(v.vr_eye_tracked_convergence);
+    f(v.vr_holo_window);
+    f(v.vr_eye_convergence_speed);
     f(v.vr_stereo_debug_tint);
     f(v.vr_camera_zoom);
     f(v.vr_immersive_game_fov);
@@ -91,6 +95,8 @@ void ForEachMenuKey(F&& f) {
     f(v.texture_filter);
     f(v.async_shader_compilation);
     f(v.image_copy_accuracy); // AzaharFrame accxfer
+    f(v.pace_render_ahead); // AzaharVR timing
+    f(v.new_3ds_clock); // AzaharVR timing
     f(v.fast_forward_audio);  // AzaharFrame ffaudio
     f(v.autosave_enabled);    // AzaharFrame autosave
     f(v.autosave_every);
@@ -107,6 +113,9 @@ void ForEachMenuKey(F&& f) {
     Settings::ForEachConsoleSetting(f); // each console group's own four (settings.h)
     // Controls (AzaharFrame reticle)
     f(v.vr_touchpad_touch);
+    f(v.vr_touchpad_side); // AzaharVR input
+    f(v.vr_touchpad_touch_left);
+    f(v.vr_pointer_dot);
     f(v.vr_bottom_screen_reticle);
     f(v.vr_reticle_at_edge);
     f(v.vr_reticle_speed);
@@ -146,6 +155,7 @@ void ForEachMenuKey(F&& f) {
     f(v.vr_kiu_bottom_opacity);
     f(v.vr_kiu_talk_portraits); // AzaharFrame kiu1s
     f(v.vr_kiu_talk_portraits_opacity);
+    f(v.vr_kiu_portraits_both);
     f(v.vr_kiu_portraits_linked);
     f(v.vr_kiu_portraits_across);
     f(v.vr_kiu_portraits_height);
@@ -180,12 +190,17 @@ void ForEachMenuKey(F&& f) {
     f(v.vr_kiu_game_camera); // AzaharFrame kiu133
     f(v.vr_kiu_pit_opacity);
     f(v.vr_kiu_stick_click); // AzaharFrame kiucam
+    f(v.vr_kiu_dodge);
     f(v.vr_kiu_60fps); // AzaharFrame kiu60
+    f(v.vr_sm3dl_wider_culling);    // AzaharVR sm3dl
+    f(v.vr_sm3dl_no_cutscene_bars); // AzaharVR sm3dl
+    f(v.vr_dq8_culling_follows_head); // AzaharVR dq8
     f(v.vr_pd3ds_camera);
     f(v.vr_pd3ds_zoom);
     f(v.vr_pokedaisy_hud_upscaling);
     f(v.vr_pd3ds_companion);
     f(v.vr_pd3ds_companion_location);
+    f(v.pd_companion_flat);
     f(v.vr_controls_preset_done);
     // Mode 3's two registers, which a game's preset sets at boot (presets.cpp) and no row
     // writes: the read put them back to Auto, so the first change made in the menu took Mario
@@ -194,41 +209,14 @@ void ForEachMenuKey(F&& f) {
     f(v.vr_immersive_eye_indicator);
 }
 
-/// Every setting of ForEachMenuKey as it is now (whether it follows the global value, and the
-/// game's own value), put back by Restore or, at the latest, when this goes out of scope.
-class KeepMenuKeys {
-public:
-    KeepMenuKeys() {
-        ForEachMenuKey([this](auto& s) { Keep(s); });
-    }
-    ~KeepMenuKeys() {
-        Restore();
-    }
-    KeepMenuKeys(const KeepMenuKeys&) = delete;
-    KeepMenuKeys& operator=(const KeepMenuKeys&) = delete;
-
-    /// Puts every kept setting back (once; later calls do nothing).
-    void Restore() {
-        for (const auto& restore : restores) {
-            restore();
-        }
-        restores.clear();
-    }
-
-private:
-    template <typename T, bool R>
-    void Keep(Settings::SwitchableSetting<T, R>& s) {
-        // The stored value (GetValue(false): the game's own while not using the global one), not
-        // GetValue(): a value supplied for the run (RunSuppliedSetting, Angel's Aim's registers)
-        // must never be put back as the game's own and saved.
-        restores.push_back([&s, global = s.UsingGlobal(), value = s.GetValue(false)] {
-            s.SetGlobal(global);
-            if (!global) {
-                s.SetValue(value);
-            }
-        });
-    }
-    std::vector<std::function<void()>> restores;
-};
+/// Whether `label` is one of ForEachMenuKey's. Any thread.
+inline bool IsMenuKey(const std::string& label) {
+    static const auto labels = [] {
+        std::unordered_set<std::string> all;
+        ForEachMenuKey([&all](const auto& s) { all.insert(s.GetLabel()); });
+        return all;
+    }();
+    return labels.contains(label);
+}
 
 } // namespace FrameXr::PerGame

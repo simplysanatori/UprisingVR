@@ -1,6 +1,8 @@
 add_subdirectory(host_shaders)
 
 add_library(video_core STATIC EXCLUDE_FROM_ALL
+    custom_textures/astc_decode.cpp # AzaharVR
+    custom_textures/astc_decode.h # AzaharVR
     custom_textures/custom_format.cpp
     custom_textures/custom_format.h
     custom_textures/custom_tex_manager.cpp
@@ -14,6 +16,7 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     gpu.h
     gpu_debugger.h
     gpu_impl.h
+    heuristics/pacing_policy.h # AzaharVR timing
     pica_types.h
     precompiled_headers.h
     rasterizer_accelerated.cpp
@@ -22,9 +25,11 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     vr_hud_spacing.h # AzaharFrame hudmove
     vr_view_matrix.h # AzaharFrame
     kiu_clear.h # AzaharFrame kiuhs3
+    draw_savings.h # AzaharVR
     gpu_merge.h # AzaharFrame gpumerge
     surface_sync.h # AzaharFrame eyeshaders
     kiu_sky.h # AzaharVR
+    redrawn_targets.h # AzaharVR
     gpu_pass_stats.cpp # AzaharFrame gpupasses
     gpu_pass_stats.h
     kiu_hud.h # AzaharFrame kiu140
@@ -32,9 +37,15 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     kiu_hud_fade.h # AzaharFrame kiuhs3a
     vr_see_through.h # AzaharVR passthrough
     kiu_talk.h # AzaharFrame kiutalk
+    kiu_effects.h # AzaharVR
     kiu_hud2.h # AzaharFrame kiuhud2
+    kiu_hud_apart.h # AzaharVR
+    kiu_menu.h # AzaharVR
+    kiu_question.h # AzaharVR
     kiu_sheets.h # AzaharFrame kiu140
+    scope_mask.h # AzaharVR
     kiu_view_tap.h # AzaharFrame kiuvr
+    load_hold.h # AzaharVR
     vr_dynamic_resolution.h # AzaharFrame menuux
     vr_cache_save.h # AzaharFrame flash3
     rasterizer_interface.h
@@ -98,6 +109,8 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     shader/generator/pica_fs_config.cpp
     shader/generator/pica_fs_config.h
     shader/generator/profile.h
+    shader/generator/used_program.cpp
+    shader/generator/used_program.h
     shader/generator/shader_gen.cpp
     shader/generator/shader_gen.h
     shader/generator/shader_uniforms.cpp
@@ -118,6 +131,7 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     texture/texture_decode.h
     utils.h
     vr_depth_shift.h
+    vr_sky_draw.h # Next-gen 3D
     video_core.cpp
     video_core.h
 )
@@ -211,12 +225,21 @@ if (ENABLE_VULKAN)
         renderer_vulkan/vk_pipeline_cache.h
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_platform.cpp>
         renderer_vulkan/vk_platform.h
+        $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_present_overlay.cpp>
+        $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_present_overlay.h>
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_present_window.cpp>
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_present_window.h>
+        renderer_vulkan/vk_cache_pieces.cpp
+        renderer_vulkan/vk_cache_pieces.h
+        renderer_vulkan/vk_prepare.cpp
+        renderer_vulkan/vk_prepare.h
         renderer_vulkan/vk_render_manager.cpp
         renderer_vulkan/vk_render_manager.h
         renderer_vulkan/vk_shader_disk_cache.cpp
         renderer_vulkan/vk_shader_disk_cache.h
+        renderer_vulkan/vk_shader_list.h
+        renderer_vulkan/vk_shader_reads.cpp
+        renderer_vulkan/vk_shader_reads.h
         renderer_vulkan/vk_shader_util.cpp
         renderer_vulkan/vk_shader_util.h
         renderer_vulkan/vk_stream_buffer.cpp
@@ -241,6 +264,9 @@ if (ENABLE_VULKAN)
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/renderer_vulkan_xr.cpp>
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/renderer_vulkan_kiu_talk.cpp> # AzaharFrame kiutalk
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/renderer_vulkan_kiu_hud2.cpp> # AzaharFrame kiuhud2
+        $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/renderer_vulkan_kiu_hud_layer.cpp> # AzaharVR
+        $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/renderer_vulkan_kiu_one_screen.cpp> # AzaharVR
+        $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/renderer_vulkan_window_view.cpp> # AzaharVR
         renderer_vulkan/vk_kiu_hud_fade.cpp
         renderer_vulkan/vk_kiu_sky.cpp
         renderer_vulkan/vk_depth_shift.cpp # Next-gen 3D: Depth Shift
@@ -251,15 +277,22 @@ if (ENABLE_VULKAN)
         renderer_vulkan/vk_sky_mask.h
         renderer_vulkan/vk_kiu_hud_fade.h
         renderer_vulkan/vk_kiu_sky.h
+        renderer_vulkan/vk_kiu_menu.cpp # AzaharVR
+        renderer_vulkan/vk_kiu_menu.h
         renderer_vulkan/vk_kiu_talk.cpp
         renderer_vulkan/vk_kiu_talk.h
         renderer_vulkan/vk_kiu_hud2.cpp # AzaharFrame kiuhud2
+        renderer_vulkan/vk_kiu_hud_layer.cpp # AzaharVR
+        renderer_vulkan/vk_kiu_hud_layer.h
         renderer_vulkan/vk_kiu_hud2.h
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_xr_target.cpp>
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_xr_target.h>
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_xr_handoff.h> # AzaharFrame handoff
         vulkan_hooks.h
+        window_overlay.cpp # AzaharVR overlay
+        window_overlay.h
         xr_content_pose.h
+        xr_layer_limit.h # AzaharVR xrlimit
         xr_screen_cover.h
         shader/generator/spv_fs_shader_gen.cpp
         shader/generator/spv_fs_shader_gen.h
@@ -278,9 +311,8 @@ create_target_directory_groups(video_core)
 
 target_link_libraries(video_core PUBLIC citra_common citra_core)
 target_link_libraries(video_core PRIVATE Boost::serialization dds-ktx json-headers nihstro-headers tsl::robin_map)
-if (AZAHARVR_PC) # AzaharVR: ASTC packs decoded for GPUs that cannot sample them (material.cpp)
-    target_link_libraries(video_core PRIVATE astcenc)
-endif()
+# AzaharVR: ASTC packs decoded for GPUs that cannot sample them, and to paint on (astc_decode.cpp)
+target_link_libraries(video_core PRIVATE astcenc)
 
 if ("x86_64" IN_LIST ARCHITECTURE)
     target_link_libraries(video_core PUBLIC xbyak)

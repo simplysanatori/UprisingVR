@@ -560,6 +560,17 @@ private:
     /// Handles the deauthentication frames sent from clients to hosts, when they leave a session
     void HandleDeauthenticationFrame(const Network::WifiPacket& packet);
 
+    /// Takes a client out of the network we host. connection_status_mutex is held.
+    /// @returns whether there's something to tell the game and the others
+    bool RemoveNode(const MacAddress& address);
+
+    /// Sends every client the list as it is now. connection_status_mutex is held.
+    void TellNodes();
+
+    /// Called on the network's thread when the players in the room have changed, with all who are
+    /// there, none of them once we have left it ourselves.
+    void OnRoomChanged(std::span<const MacAddress> here);
+
     void HandleDataFrame(const Network::WifiPacket& packet);
 
     /// Callback to parse and handle a received wifi packet.
@@ -639,6 +650,9 @@ private:
 
     // Callback identifier for the OnWifiPacketReceived event.
     Network::RoomMember::CallbackHandle<Network::WifiPacket> wifi_packet_received;
+    // Those that say who is in the room, and whether we are.
+    Network::RoomMember::CallbackHandle<Network::RoomInformation> room_information_changed;
+    Network::RoomMember::CallbackHandle<Network::RoomMember::State> room_state_changed;
 
     // Mutex to synchronize access to the connection status between the emulation thread and the
     // network thread.

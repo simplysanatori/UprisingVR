@@ -24,6 +24,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <thread>
+#include <vector>
 
 #include "common/frame_log_gate.h" // AzaharFrame bfidr
 #include "common/frame_product.h"
@@ -32,8 +33,10 @@
 #include "frame_xr/power_layers.h" // AzaharFrame kiupowers
 #include "frame_xr/pokedaisy_layer.h" // Optional PokeDaisy 3DS companion
 #include "frame_xr/instance_policy.h" // AzaharFrame flat2
+#include "frame_xr/local_origin.h" // AzaharVR pcfloor
 #include "frame_xr/pacing.h" // AzaharFrame pacing
 #include "frame_xr/perf_line.h" // AzaharFrame bfidr
+#include "frame_xr/refresh_rate.h"
 #include "frame_xr/screens_state.h"
 #include "frame_xr/vulkan_bridge.h"
 
@@ -118,9 +121,16 @@ struct ScreenChain {
     /// and whether it is one for each eye (the bottom screen's; the top one's is top_stereo).
     float layer_shift = 0.0f;
     bool both_eyes = false;
+    bool one_eye = false; ///< AzaharVR: XrContentPose::top_one_eye
+    bool hud = false;     ///< AzaharVR: XrContentPose::hud and its hud_rect, for the Hud's image
+    float hud_rect[4]{}, hud_used[4]{};
     void NoteContent(const VideoCore::XrContentPose& content, bool bottom) {
+        one_eye = !bottom && content.top_one_eye;
         layer_shift = bottom ? content.bottom_shift : content.layer_shift;
         both_eyes = bottom && content.bottom_stereo;
+        hud = content.hud;
+        std::copy(std::begin(content.hud_rect), std::end(content.hud_rect), hud_rect);
+        std::copy(std::begin(content.hud_used), std::end(content.hud_used), hud_used);
     }
 };
 
@@ -199,8 +209,12 @@ public:
                !(Common::FrameProduct::kPc && alpha_blend_supported);
     }
     bool PassthroughSupported() const {
-        return alpha_blend_supported || ExtensionPassthroughAvailable();
+        return alpha_blend_supported || ExtensionPassthroughAvailable() ||
+               OpaqueAlphaPassthrough();
     }
+    /// AzaharVR pcpt: Background Passthrough by the picture's alpha under the opaque blend mode
+    /// (test_switches.h kPassthroughAlphaSwitch; PC only, off unless the switch is set).
+    bool OpaqueAlphaPassthrough() const;
     bool HtcPassthroughActive() const {
         return htc_passthrough != XR_NULL_HANDLE;
     }
@@ -211,8 +225,8 @@ public:
     /// for that refresh rate (XR_FB_display_refresh_rate), or, unset, for the one the session
     /// started with. XR thread, with a session.
     void RequestRefreshRate();
-    /// AzaharVR: standalone headsets: Refresh Rate as it is now (per game, live). XR thread, each frame.
-    void FollowRefreshRate();
+    /// AzaharVR: Refresh Rate as it is now (Off / Auto / fixed Hz, per game, live). XR thread.
+    void FollowRefreshRate(bool game_live, bool motion_clarity_on, double dt_sec);
 
     // XrScreenSink (emu thread / renderer release thread)
     bool IsActive() const override;
@@ -258,6 +272,12 @@ public:
     XrSession session = XR_NULL_HANDLE;
     XrSpace local_space = XR_NULL_HANDLE;
     XrSpace view_space = XR_NULL_HANDLE;
+    /// AzaharVR pcfloor: how much higher than the runtime's LOCAL `local_space` is (PC only, else
+    /// always 0), and the runtime's STAGE, whose origin is the floor (null: it has none). XR
+    /// thread.
+    LocalOrigin local_origin;
+    XrSpace stage_space = XR_NULL_HANDLE;
+    std::vector<XrSpace> retired_local_spaces; ///< the ones a raise replaced (DestroySession)
     std::unique_ptr<VulkanBridge> vulkan;
     std::unique_ptr<VrUi> ui; ///< controllers, picker, pointer (controls.cpp)
     Hud hud;                  ///< passthrough background and toasts (hud.cpp)
@@ -379,8 +399,10 @@ public:
     /// AzaharFrame bfidr: the "xr: perf" line's seconds and when it is written (XR thread).
     PerfLine::Window perf_window;
     Common::FrameLog::ChangeGate perf_gate;
-    float start_refresh_hz = 0.0f; ///< AzaharFrame integ9: the session's rate at its start
-    int chosen_hz = 0;             ///< AzaharVR: Refresh Rate, as asked for last
+    float start_refresh_hz = 0.0f;  ///< AzaharFrame integ9: current target refresh rate
+    float native_refresh_hz = 0.0f; ///< Startup refresh rate (restored when Refresh Rate = Off)
+    int chosen_hz = 0;              ///< AzaharVR: Refresh Rate, as asked for last
+    RefreshRate::AutoSelector auto_refresh;
 
     // Session state (XR thread writes, others read).
     std::atomic<XrSessionState> state{XR_SESSION_STATE_UNKNOWN};
@@ -419,6 +441,7 @@ private:
     void LogFlatSummary(double seconds);
     bool PollEvents();
     void OnState(XrSessionState new_state);
+    void LevelLocalSpace(XrTime time); // AzaharVR pcfloor
     void LocateViews(XrTime time);
     void LogSummary(double seconds, double wait_avg_ms, double wait_max_ms,
                     const LoopPhases& worst);

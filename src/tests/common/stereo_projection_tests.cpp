@@ -135,3 +135,24 @@ TEST_CASE("Phase 4: Independent HUD Depth and 2nd-layer parallax for 3DS and DS"
     CHECK(FrameCores::NdsDepth::HudDepthPixelShift(50) == 6);
     CHECK(FrameCores::NdsDepth::HudDepthPixelShift(-50) == -6);
 }
+
+TEST_CASE("HUD Depth is never behind the far scenery on a screen whose 3D has a limit",
+          "[common][frame_xr]") {
+    using namespace VideoCore::HudSpacing;
+    for (const float far_share : {0.0378f, 0.0656f, 0.086f, 0.0918f}) {
+        for (const float scene : {0.05f, 0.42f, 1.0f}) {
+            for (int depth = 5; depth <= 100; depth += 5) {
+                const float slider = static_cast<float>(depth) / 100.0f;
+                const float share = HudShareWithScene(scene, far_share, slider);
+                CHECK(share <= scene);
+                // Both eyes' shifts of half the width each, against the scenery's two pictures.
+                CHECK(share * kMaxHudDepthNdc <= scene * far_share * slider * 1.0001f);
+            }
+        }
+    }
+    CHECK(HudShareWithScene(0.42f, 0.086f, 0.5f) == 0.42f); // as the scene at the start values
+    CHECK(HudShiftNow(50, true) == HudDepthShiftNdc(50, true)); // nothing changes without one
+    g_no_hud_depth = true; // a way without it: Big Screen's value moves nothing there
+    CHECK(HudShiftNow(50, true) == 0.0f);
+    g_no_hud_depth = false;
+}

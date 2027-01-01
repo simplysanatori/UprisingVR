@@ -43,6 +43,10 @@ namespace FrameMode {
 /// Any thread. Reads input_common's SDL controllers; the one that changed last drives.
 bool ReadGamepad(FrameXr::Input::InputFrame& frame);
 
+/// Test only: starts the script of AZAHARFRAME_TEST_FLAT_PAD where nothing calls ReadGamepad (a PC
+/// without OpenXR), with AZAHARFRAME_TEST_FLAT_PAD_SDL=1.
+void StartTestGamepad();
+
 /// "vr" or "flat" into the mode file, when the launcher started this run.
 void WriteModeFile(bool vr);
 

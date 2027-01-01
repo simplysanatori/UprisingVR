@@ -47,6 +47,8 @@ public:
     std::unique_ptr<std::thread> loop_thread;
     std::mutex send_list_mutex;  ///< Mutex that controls access to the `send_list` variable.
     std::list<Packet> send_list; ///< A list that stores all packets to send the async
+    /// Sends what is in the list. The caller holds network_mutex.
+    void SendList();
 
     template <typename T>
     using CallbackSet = std::set<CallbackHandle<T>>;
@@ -158,11 +160,32 @@ bool RoomMember::RoomMemberImpl::IsConnected() const {
 void RoomMember::RoomMemberImpl::MemberLoop() {
     // Receive packets while the connection is open
     while (IsConnected()) {
-        std::lock_guard network_lock(network_mutex);
+        // The lock is only held for ENet itself, not while waiting for a packet nor while one is
+        // handled: a Send() from another thread goes out at once then, not up to 16 ms later.
         ENetEvent event;
-        if (enet_host_service(client, &event, 16) > 0) {
+        int got = 0;
+        {
+            std::lock_guard network_lock(network_mutex);
+            SendList();
+            got = enet_host_service(client, &event, 0);
+        }
+        if (got <= 0) {
+            bool waiting = false; // sent while the lock was taken
+            {
+                std::lock_guard send_list_lock(send_list_mutex);
+                waiting = !send_list.empty();
+            }
+            if (!waiting) {
+                enet_uint32 condition = ENET_SOCKET_WAIT_RECEIVE;
+                enet_socket_wait(client->socket, &condition, 16);
+            }
+        } else {
             switch (event.type) {
             case ENET_EVENT_TYPE_RECEIVE:
+                if (event.packet->dataLength == 0) {
+                    enet_packet_destroy(event.packet);
+                    break;
+                }
                 switch (event.packet->data[0]) {
                 case IdWifiPacket:
                     HandleWifiPackets(&event);
@@ -180,8 +203,12 @@ void RoomMember::RoomMemberImpl::MemberLoop() {
                 case IdJoinSuccessAsMod:
                     // The join request was successful, we are now in the room.
                     // If we joined successfully, there must be at least one client in the room: us.
-                    ASSERT_MSG(member_information.size() > 0,
-                               "We have not yet received member information.");
+                    if (member_information.empty()) {
+                        LOG_ERROR(Network, "The room let us in and says nobody is there");
+                        SetState(State::Idle);
+                        SetError(Error::UnknownError);
+                        break;
+                    }
                     HandleJoinPacket(&event); // Get the MAC Address for the client
                     if (event.packet->data[0] == IdJoinSuccessAsMod) {
                         SetState(State::Moderator);
@@ -252,29 +279,45 @@ void RoomMember::RoomMemberImpl::MemberLoop() {
                 break;
             }
         }
-
-        std::list<Packet> packets;
-        {
-            std::lock_guard send_list_lock(send_list_mutex);
-            packets.swap(send_list);
-        }
-        for (const auto& packet : packets) {
-            ENetPacket* enetPacket = enet_packet_create(packet.GetData(), packet.GetDataSize(),
-                                                        ENET_PACKET_FLAG_RELIABLE);
-            enet_peer_send(server, 0, enetPacket);
-        }
-        enet_host_flush(client);
     }
     Disconnect();
 };
+
+void RoomMember::RoomMemberImpl::SendList() {
+    std::list<Packet> packets;
+    {
+        std::lock_guard send_list_lock(send_list_mutex);
+        packets.swap(send_list);
+    }
+    if (packets.empty() || !server) {
+        return;
+    }
+    for (const auto& packet : packets) {
+        ENetPacket* enetPacket =
+            enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
+        if (enet_peer_send(server, 0, enetPacket) < 0) {
+            enet_packet_destroy(enetPacket);
+        }
+    }
+    enet_host_flush(client);
+}
 
 void RoomMember::RoomMemberImpl::StartLoop() {
     loop_thread = std::make_unique<std::thread>(&RoomMember::RoomMemberImpl::MemberLoop, this);
 }
 
 void RoomMember::RoomMemberImpl::Send(Packet&& packet) {
-    std::lock_guard lock(send_list_mutex);
-    send_list.push_back(std::move(packet));
+    {
+        std::lock_guard lock(send_list_mutex);
+        send_list.push_back(std::move(packet));
+    }
+    // If the loop has the lock it looks at the list before it waits.
+    if (std::unique_lock network_lock(network_mutex, std::try_to_lock); network_lock) {
+        // While it joins, Join() and then the loop have ENet for themselves.
+        if (state == State::Joined || state == State::Moderator) {
+            SendList();
+        }
+    }
 }
 
 void RoomMember::RoomMemberImpl::SendJoinRequest(const std::string& nickname,
@@ -314,8 +357,12 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
     room_information.preferred_game = info.preferred_game;
     room_information.host_username = info.host_username;
 
-    u32 num_members;
+    u32 num_members{};
     packet >> num_members;
+    if (!packet || num_members > MaxConcurrentConnections) {
+        LOG_ERROR(Network, "The room's information breaks off or names {} members", num_members);
+        return;
+    }
     member_information.resize(num_members);
 
     for (auto& member : member_information) {
@@ -366,6 +413,10 @@ void RoomMember::RoomMemberImpl::HandleWifiPackets(const ENetEvent* event) {
     packet >> wifi_packet.transmitter_address;
     packet >> wifi_packet.destination_address;
     packet >> wifi_packet.data;
+    if (!packet) {
+        LOG_ERROR(Network, "A wireless packet that breaks off");
+        return;
+    }
 
     Invoke<WifiPacket>(wifi_packet);
 }
@@ -415,6 +466,7 @@ void RoomMember::RoomMemberImpl::HandleModBanListResponsePacket(const ENetEvent*
 }
 
 void RoomMember::RoomMemberImpl::Disconnect() {
+    std::lock_guard network_lock(network_mutex); // a Send() may still be in ENet
     member_information.clear();
     room_information.member_slots = 0;
     room_information.name.clear();
@@ -528,7 +580,7 @@ const std::string& RoomMember::GetUsername() const {
 }
 
 const MacAddress& RoomMember::GetMacAddress() const {
-    ASSERT_MSG(IsConnected(), "Tried to get MAC address while not connected");
+    // The last one after leaving: a game may still be sending.
     return room_member_impl->mac_address;
 }
 
@@ -571,12 +623,20 @@ void RoomMember::Join(const std::string& nick, const std::string& console_id_has
     ENetEvent event{};
     int net = enet_host_service(room_member_impl->client, &event, ConnectionTimeoutMs);
     if (net > 0 && event.type == ENET_EVENT_TYPE_CONNECT) {
+        // As the room does it (room.cpp), for one that doesn't.
+        enet_peer_throttle_configure(room_member_impl->server, ENET_PEER_PACKET_THROTTLE_INTERVAL,
+                                     ENET_PEER_PACKET_THROTTLE_ACCELERATION, 0);
         room_member_impl->nickname = nick;
         room_member_impl->StartLoop();
         room_member_impl->SendJoinRequest(nick, console_id_hash, preferred_mac, password, token);
         SendGameInfo(room_member_impl->current_game_info);
     } else {
         enet_peer_disconnect(room_member_impl->server, 0);
+        // The next try gets a socket of its own: an answer to this one that comes late would be
+        // the first it reads, and end it.
+        enet_host_destroy(room_member_impl->client);
+        room_member_impl->client = nullptr;
+        room_member_impl->server = nullptr;
         room_member_impl->SetState(State::Idle);
         room_member_impl->SetError(Error::CouldNotConnect);
     }
@@ -679,6 +739,9 @@ void RoomMember::Unbind(CallbackHandle<T> handle) {
 }
 
 void RoomMember::Leave() {
+    if (!room_member_impl->loop_thread) {
+        return; // the last try to join failed
+    }
     room_member_impl->SetState(State::Idle);
     room_member_impl->loop_thread->join();
     room_member_impl->loop_thread.reset();

@@ -7,6 +7,7 @@
 #include "common/archives.h"
 #include "common/common_paths.h"
 #include "common/file_util.h"
+#include "common/frame_app.h" // AzaharVR
 #include "common/logging/log.h"
 #include "common/lz11.h" // AzaharFrame kiuguns
 #include "common/settings.h"
@@ -24,6 +25,7 @@
 #include "core/hle/service/apt/apt_s.h"
 #include "core/hle/service/apt/apt_u.h"
 #include "core/hle/service/apt/bcfnt/bcfnt.h"
+#include "core/hle/service/apt/bcfnt/stand_in.h" // AzaharVR
 #include "core/hle/service/apt/ns.h"
 #include "core/hle/service/apt/ns_c.h"
 #include "core/hle/service/apt/ns_s.h"
@@ -218,10 +220,28 @@ bool Module::LoadSharedFont() {
         static_cast<u32>(Common::DecompressLZ11( // AzaharFrame kiuguns: common/lz11.h
             font_file.Data(), static_cast<std::size_t>(font_file.Length()),
             shared_font_mem->GetPointer(0x80), shared_font_mem->GetSize() - 0x80));
+    if (Common::FrameApp::Get().mends_font) { // AzaharVR
+        const std::size_t size = BCFNT::MendStandIn(
+            {shared_font_mem->GetPointer(0x80), shared_font_mem->GetSize() - 0x80});
+        if (size != 0) {
+            shared_font_header.decompressed_size = static_cast<u32>(size);
+            LOG_INFO(Service_APT, "The stand-in font got what it hasn't");
+        }
+    }
     std::memcpy(shared_font_mem->GetPointer(), &shared_font_header, sizeof(shared_font_header));
     *shared_font_mem->GetPointer(0x83) = 'U'; // Change the magic from "CFNT" to "CFNU"
 
     return true;
+}
+
+Module::SharedFont Module::RelocatedSharedFont() const { // AzaharVR
+    if (!shared_font_mem || !shared_font_relocated) {
+        return {};
+    }
+    constexpr u32 kHeader = 0x80;
+    return {{shared_font_mem->GetPointer(kHeader), shared_font_mem->GetSize() - kHeader},
+            static_cast<VAddr>(shared_font_mem->GetLinearHeapPhysicalOffset()) +
+                Memory::LINEAR_HEAP_VADDR + kHeader};
 }
 
 bool Module::LoadLegacySharedFont() {

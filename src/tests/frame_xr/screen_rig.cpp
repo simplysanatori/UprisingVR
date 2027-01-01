@@ -68,6 +68,33 @@ TEST_CASE("FrameXr screen rig: a bigger screen gets less 3D depth", "[frame_xr]"
     REQUIRE(DepthScale(15.0f) == Approx(1.0f / kMaxScale));
 }
 
+TEST_CASE("FrameXr screen rig: the far scenery's pictures are never further apart than the eyes",
+          "[frame_xr]") {
+    for (const float far_apart : {0.05f, 0.1f, 0.16f}) {
+        for (const float height : {kMinScale, 1.0f, 2.5f, kMaxScale}) {
+            for (const float ipd : {0.056f, 0.063f, 0.072f}) {
+                const float share = ParallelDepth(far_apart, height, ipd);
+                const float apart = share * far_apart * height;
+                REQUIRE(apart <= ipd + 1e-6f);
+                // As much 3D as the eyes can look at: all of it, or the far end at infinity.
+                REQUIRE((share == 1.0f || apart == Approx(ipd)));
+            }
+        }
+    }
+    REQUIRE(ParallelDepth(0.0f, 1.0f, 0.063f) == 1.0f);  // not known
+    REQUIRE(ParallelDepth(0.16f, 1.0f, -0.01f) == 0.0f); // no room at all
+}
+
+TEST_CASE("FrameXr screen rig: a film with its 3D in the file comes nearer, or is flat",
+          "[frame_xr]") {
+    REQUIRE(FilmNearer(0.06f, 1.0f, 2.0f, 0.063f) == 0.0f); // it fits
+    const auto at_start = FilmNearer(0.153f, 1.0f, 2.0f, 0.063f);
+    REQUIRE(at_start);
+    REQUIRE(*at_start == Approx(0.09f)); // its far end is the eyes' distance apart then
+    REQUIRE_FALSE(FilmNearer(0.153f, 2.0f, 2.0f, 0.063f)); // as near as 0.41 m
+    REQUIRE(FilmNearer(0.153f, 2.0f, 4.0f, 0.063f));       // farther off it looks as at the start
+}
+
 TEST_CASE("FrameXr screen rig: the stick resizes", "[frame_xr]") {
     // Full stick for 1 s: e^0.5 bigger, in small frames.
     float scale = 1.0f;
@@ -1075,4 +1102,36 @@ TEST_CASE("FrameXr screen rig: the per-game screen placement file", "[frame_xr]"
         // The lone second line is dropped when saving.
         REQUIRE(f.Format().find("0004000000090000") == std::string::npos);
     }
+}
+
+// AzaharVR pcfloor: placements saved while LOCAL began on the floor (frame_xr/local_origin.h).
+TEST_CASE("FrameXr screen rig: placements saved over a floor origin", "[frame_xr]") {
+    Slots lifted; // dragged up to the eyes by hand, 1.6 m over a floor origin
+    lifted.main = {FaceViewer({0.0f, 1.5f, -2.0f}, {0, 0, 0}, {0, 1, 0}), {0.0f, 1.5f, -2.0f}};
+    lifted.second_free = true;
+    lifted.second = {Quatf{}, {0.3f, 1.0f, -1.5f}};
+    const Slots now = FromFloor(lifted, 1.6f);
+    REQUIRE(now.main.position.y == Approx(-0.1f));
+    REQUIRE(now.second.position.y == Approx(-0.6f));
+    REQUIRE(Dot(Rotate(now.main.orientation, Vec3f{0, 0, 1}),
+                Normalized(Vec3f{0.0f, 0.1f, 2.0f})) == Approx(1.0f).margin(1e-4f));
+    // Never lifted (saved on the floor as it came), or no raise (the runtime's origin at the eyes).
+    Slots low;
+    low.main.position = {0.0f, 0.24f, -1.64f};
+    REQUIRE(FromFloor(low, 1.1f).main.position.y == Approx(0.24f));
+    REQUIRE(FromFloor(lifted, 0.0f).main.position.y == Approx(1.5f));
+
+    PlacementFile file;
+    file.Set(0x0004000000030800ull, lifted, true);
+    file.Set(0x0004000000054000ull, low);
+    const std::string text = file.Format();
+    REQUIRE(text.find("0004000000030800 main 0.000 1.500 -2.000") != std::string::npos);
+    REQUIRE(text.find("1.000 eyes\n0004000000054000 main 0.000 0.240 -1.640 0.0000 0.0000 0.0000 "
+                      "1.0000 1.000\n") != std::string::npos);
+    PlacementFile read;
+    read.Parse(text);
+    REQUIRE(read.FromEyes(0x0004000000030800ull));
+    REQUIRE_FALSE(read.FromEyes(0x0004000000054000ull));
+    REQUIRE(read.Get(0x0004000000030800ull)->second_free);
+    REQUIRE(read.Get(0x0004000000030800ull)->main.position.y == Approx(1.5f));
 }

@@ -2,16 +2,24 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
+#include <chrono>
+#include <thread>
+
 #include "common/common_paths.h"
-#include "common/stall_telemetry.h" // AzaharFrame stall
 #include "common/file_util.h"
 #include "common/scm_rev.h"
 #include "common/settings.h"
+#include "common/stall_telemetry.h" // AzaharFrame stall
 #include "common/static_lru_cache.h"
+#include "common/thread.h"
 #include "common/zstd_compression.h"
+#include "video_core/renderer_vulkan/vk_cache_pieces.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "video_core/renderer_vulkan/vk_prepare.h"
 #include "video_core/renderer_vulkan/vk_shader_disk_cache.h"
+#include "video_core/renderer_vulkan/vk_shader_reads.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
@@ -38,6 +46,21 @@ namespace Vulkan {
 
 using namespace Pica::Shader::Generator;
 using namespace Pica::Shader;
+
+/// AzaharVR: for Shader::reads, only where a pipeline asks.
+static u32 ReadsOf(const Instance& instance, std::span<const u32> spirv) {
+    if (!instance.IsPipelineLibraryUsed()) {
+        return ~0u;
+    }
+    constexpr u8 kRgb = 0b0111, kAlpha = 0b1000;
+    const auto components = ComponentsRead(spirv);
+    u32 reads = (components[ATTRIBUTE_COLOR] & kRgb) != 0 ? 1u << ATTRIBUTE_COLOR : 0;
+    reads |= (components[ATTRIBUTE_COLOR] & kAlpha) != 0 ? kAlphaRead : 0;
+    for (u32 input = ATTRIBUTE_TEXCOORD0; input <= ATTRIBUTE_LIGHT_Z; ++input) {
+        reads |= components[input] != 0 ? 1u << input : 0;
+    }
+    return reads;
+}
 
 static VideoCore::DiskResourceLoadCallback MakeThrottledCallback(
     VideoCore::DiskResourceLoadCallback original) {
@@ -95,8 +118,36 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
         dst.size = src.size;
     }
 
-    const auto config_hash = config.Hash();
+    auto config_hash = config.Hash();
+    std::unique_ptr<Pica::ShaderSetup> used;
+    if (g_names_by_use.load(std::memory_order_relaxed)) { // AzaharVR
+        const auto [name, new_name] = used_names.try_emplace(config_hash);
+        if (new_name) {
+            NameByUsedProgram(config, setup, used);
+            name->second = config.Hash();
+        }
+        config_hash = name->second;
+    }
 
+    if (const auto it = programmable_vertex_map.find(config_hash);
+        it != programmable_vertex_map.end()) {
+        return std::make_pair(config_hash, it->second);
+    }
+
+    bool new_program = false;
+    Shader* const shader = VertexShaderFor(used ? *used : setup, config, config_hash, new_program);
+    if (!shader) {
+        return {};
+    }
+    if (new_program) {
+        parent.shader_workers.QueueWork([shader] { shader->RunWork(); });
+    }
+    return std::make_pair(config_hash, shader);
+}
+
+Shader* ShaderDiskCache::VertexShaderFor(const Pica::ShaderSetup& setup, const PicaVSConfig& config,
+                                         u64 config_hash, bool& is_new) {
+    is_new = false;
     const auto [iter_config, new_config] = programmable_vertex_map.try_emplace(config_hash);
     if (new_config) {
 
@@ -110,7 +161,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
         if (program.empty()) {
             LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
             programmable_vertex_map.erase(config_hash);
-            return {};
+            return nullptr;
         }
 
         const u64 spirv_id = program.Hash();
@@ -125,7 +176,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
             shader.program = std::move(program);
             const vk::Device device = parent.instance.GetDevice();
             Common::NoteShaderBuildQueued(); // AzaharFrame stall
-            parent.shader_workers.QueueWork([device, &shader, this, spirv_id] {
+            shader.SetWork([device, &shader, this, spirv_id] {
                 auto spirv = CompileGLSL(shader.program, vk::ShaderStageFlagBits::eVertex);
                 AppendVSSPIRV(vs_cache, spirv, spirv_id);
                 shader.program.clear();
@@ -133,35 +184,51 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
                 shader.MarkDone();
                 Common::NoteShaderBuildDone();
             });
+            is_new = true;
         }
 
         AppendVSConfigProgram(vs_cache, config, setup, config_hash, spirv_id);
 
         iter_config->second = &shader;
     }
-
-    Shader* const shader{iter_config->second};
-    if (!shader) {
-        LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
-        return {};
-    }
-
-    return std::make_pair(config_hash, shader);
+    return iter_config->second;
 }
 
 std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
-    const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user) {
+    const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user,
+    const Pica::Shader::FragmentSavings& savings) {
 
-    const FSConfig fs_config{regs};
+    FSConfig fs_config{regs};
+    fs_config.framebuffer.depth_from_viewport.Assign(savings.depth_from_viewport);
+    if (savings.skip_black_lights) {
+        fs_config.lighting.NoteBlack(regs.lighting);
+    }
+    if (savings.color_unused) {
+        fs_config.KeepDepthOnly();
+    }
+    if (g_names_by_use.load(std::memory_order_relaxed)) { // AzaharVR
+        fs_config.LeaveOutUnused();
+    }
     const auto fs_config_hash = fs_config.Hash();
+    bool new_shader = false;
+    Shader& shader = FragmentShaderFor(fs_config, user, fs_config_hash, new_shader, fs_cache);
+    if (new_shader) {
+        parent.shader_workers.QueueWork([&shader] { shader.RunWork(); });
+    }
+    return std::make_pair(fs_config_hash, &shader);
+}
+
+Shader& ShaderDiskCache::FragmentShaderFor(const FSConfig& fs_config, const UserConfig& user,
+                                           u64 fs_config_hash, bool& is_new, CacheFile& file) {
     const auto [it, new_shader] = fragment_shaders.try_emplace(fs_config_hash, parent.instance);
     auto& shader = it->second;
+    is_new = new_shader;
 
     if (new_shader) {
         LOG_NEW_OBJECT(Render_Vulkan, "New FS config {:016X}", fs_config_hash);
 
         Common::NoteShaderBuildQueued(); // AzaharFrame stall
-        parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash]() {
+        shader.SetWork([fs_config, user, this, &shader, fs_config_hash, &file]() {
             std::vector<u32> spirv;
             const bool use_spirv = parent.profile.vk_use_spirv_generator;
             if (use_spirv && !fs_config.UsesSpirvIncompatibleConfig()) {
@@ -173,20 +240,20 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
                 spirv = CompileGLSL(code, vk::ShaderStageFlagBits::eFragment);
                 shader.module = CompileSPV(spirv, parent.instance.GetDevice());
             }
+            shader.reads = ReadsOf(parent.instance, spirv);
             shader.MarkDone();
             Common::NoteShaderBuildDone();
 
             if (user.IsCacheable()) {
                 // Only cache to disk if the user config is cacheable
-                AppendFSSPIRV(fs_cache, spirv, fs_config_hash);
+                AppendFSSPIRV(file, spirv, fs_config_hash);
                 FSConfigEntry entry{.version = FSConfigEntry::EXPECTED_VERSION,
                                     .fs_config = fs_config};
-                AppendFSConfig(fs_cache, entry, fs_config_hash);
+                AppendFSConfig(file, entry, fs_config_hash);
             }
         });
     }
-
-    return std::make_pair(fs_config_hash, &shader);
+    return shader;
 }
 
 std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometryShader(
@@ -194,7 +261,17 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
 
     const PicaFixedGSConfig gs_config{regs};
     const auto gs_config_hash = gs_config.Hash();
+    bool new_shader = false;
+    Shader* const shader = GeometryShaderFor(gs_config, gs_config_hash, new_shader);
+    if (new_shader) {
+        parent.shader_workers.QueueWork([shader] { shader->RunWork(); });
+    }
+    return std::make_pair(gs_config_hash, shader);
+}
 
+Shader* ShaderDiskCache::GeometryShaderFor(const PicaFixedGSConfig& gs_config, u64 gs_config_hash,
+                                           bool& is_new) {
+    is_new = false;
     if (!parent.instance.UseGeometryShaders() ||
         parent.instance.IsFragmentShaderBarycentricSupported()) {
         // Even if we don't support geometry shaders, we still need to cache them
@@ -209,16 +286,17 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
             AppendGSConfig(gs_cache, entry, gs_config_hash);
         }
 
-        return std::make_pair(gs_config_hash, nullptr);
+        return nullptr;
     } else {
         auto [it, new_shader] = fixed_geometry_shaders.try_emplace(gs_config_hash, parent.instance);
         auto& shader = it->second;
+        is_new = new_shader;
 
         if (new_shader) {
             LOG_NEW_OBJECT(Render_Vulkan, "New GS config {:016X}", gs_config_hash);
 
             Common::NoteShaderBuildQueued(); // AzaharFrame stall
-            parent.shader_workers.QueueWork([gs_config, this, &shader, gs_config_hash]() {
+            shader.SetWork([gs_config, this, &shader, gs_config_hash]() {
                 ExtraFixedGSConfig extra;
                 extra.use_clip_planes = parent.profile.has_clip_planes;
                 extra.separable_shader = true;
@@ -238,7 +316,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
             });
         }
 
-        return std::make_pair(gs_config_hash, &shader);
+        return &shader;
     }
 }
 
@@ -264,7 +342,8 @@ GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
         }
         it.value() = std::make_unique<GraphicsPipeline>(
             parent.instance, parent.renderpass_cache, info, *parent.driver_pipeline_cache,
-            *parent.pipeline_layout, parent.current_shaders, &parent.pipeline_workers);
+            *parent.pipeline_layout, parent.current_shaders, &parent.pipeline_workers,
+            stored_pipelines.contains(optimized_hash) ? &parent.stored_builds : nullptr);
     }
 
     if (known_graphic_pipelines.emplace(hash).second) {
@@ -745,6 +824,8 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
     std::unique_ptr<Common::StaticLRUCache<u64, VSProgramEntry, 10>> program_lru =
         std::make_unique<Common::StaticLRUCache<u64, VSProgramEntry, 10>>();
 
+    std::vector<std::pair<u64, Shader*>> named; // AzaharVR: after all that are in the store
+
     for (auto& offset : pending_configs) {
         if (stop_loading) {
             cleanup_on_error();
@@ -895,8 +976,10 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
 
                 LOG_DEBUG(Render_Vulkan, "    linked with SPIRV {:016X}.", entry->spirv_entry_id);
             }
+            NameStored(*entry, iter_config->second, pending_programs, named);
         }
     }
+    programmable_vertex_map.insert(named.begin(), named.end());
 
     if (regenerate_file) {
         // If we are regenerating, replace the old file with the new one.
@@ -1016,6 +1099,7 @@ bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
                         reinterpret_cast<const u32*>(spirv_data), spirv_size / sizeof(u32));
 
                     iter_spirv->second.module = CompileSPV(spirv, parent.instance.GetDevice());
+                    iter_spirv->second.reads = ReadsOf(parent.instance, spirv);
                     iter_spirv->second.MarkDone();
 
                     if (!iter_spirv->second.module) {
@@ -1051,6 +1135,10 @@ bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
         }
 
         LOG_DEBUG(Render_Vulkan, "Linking {:016X}.", offset.first);
+
+        if (NameStored(fs_cache.ReadAt(offset.second), regenerate_file.get())) { // AzaharVR
+            continue;
+        }
 
         if (fragment_shaders.find(offset.first) != fragment_shaders.end()) {
             // SPIRV of config was already compiled, no need to regenerate
@@ -1104,6 +1192,7 @@ bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
             spirv = CompileGLSL(code_glsl, vk::ShaderStageFlagBits::eFragment);
             shader.module = CompileSPV(spirv, parent.instance.GetDevice());
         }
+        shader.reads = ReadsOf(parent.instance, spirv);
         shader.MarkDone();
 
         if (regenerate_file) {
@@ -1393,6 +1482,8 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
     size_t current_callback_index = 0;
     size_t tot_callback_index = tot_entries - 1;
 
+    std::vector<StaticPipelineInfo> newest; // AzaharVR: with g_built_at_start, last the newest
+
     // There is only one entry type in the pipeline info cache,
     // no need to keep track of anything.
     for (int i = 1; i < tot_entries; i++) {
@@ -1424,7 +1515,18 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
             }
 
             known_graphic_pipelines.emplace(curr.Id());
-            auto pl_hash_opt = entry->pl_info.OptimizedHash(parent.instance);
+            StaticPipelineInfo pl_info = entry->pl_info;
+            NameStored(pl_info); // AzaharVR
+            if (only_read) {
+                only_read->push_back(pl_info);
+                continue;
+            }
+            if (g_built_at_start != UINT32_MAX) { // AzaharVR
+                stored_pipelines.insert(pl_info.OptimizedHash(parent.instance));
+                newest.push_back(pl_info);
+                continue;
+            }
+            auto pl_hash_opt = pl_info.OptimizedHash(parent.instance);
 
             if (graphics_pipelines.find(pl_hash_opt) != graphics_pipelines.end()) {
                 // Multiple entries can have the same optimized hash. Skip if that's the case.
@@ -1435,52 +1537,14 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
             // Fetch all the shaders used in the pipeline,
             // if any is missing we cannot build it.
             std::array<Shader*, MAX_SHADER_STAGES> shaders;
-
-            LOG_DEBUG(Render_Vulkan, "    uses VS: {:016X}, FS: {:016X}, GS: {:016X}",
-                      entry->pl_info.shader_ids[ProgramType::VS],
-                      entry->pl_info.shader_ids[ProgramType::FS],
-                      entry->pl_info.shader_ids[ProgramType::GS]);
-
-            if (entry->pl_info.shader_ids[ProgramType::VS]) {
-                auto it_vs =
-                    programmable_vertex_map.find(entry->pl_info.shader_ids[ProgramType::VS]);
-                if (it_vs == programmable_vertex_map.end()) {
-                    LOG_ERROR(Render_Vulkan, "Missing vertex shader {:016X} for pipeline {:016X}",
-                              entry->pl_info.shader_ids[ProgramType::VS], curr.Id());
-                    continue;
-                }
-                shaders[ProgramType::VS] = it_vs->second;
-            } else {
-                shaders[ProgramType::VS] = &parent.trivial_vertex_shader;
-            }
-
-            auto it_fs = fragment_shaders.find(entry->pl_info.shader_ids[ProgramType::FS]);
-            if (it_fs == fragment_shaders.end()) {
-                LOG_ERROR(Render_Vulkan, "Missing fragment shader {:016X} for pipeline {:016X}",
-                          entry->pl_info.shader_ids[ProgramType::FS], curr.Id());
+            if (!FindShaders(pl_info, curr.Id(), shaders)) {
                 continue;
-            }
-            shaders[ProgramType::FS] = &it_fs->second;
-
-            if (parent.instance.UseGeometryShaders() &&
-                !parent.instance.IsFragmentShaderBarycentricSupported() &&
-                entry->pl_info.shader_ids[ProgramType::GS]) {
-                auto it_gs =
-                    fixed_geometry_shaders.find(entry->pl_info.shader_ids[ProgramType::GS]);
-                if (it_gs == fixed_geometry_shaders.end()) {
-                    LOG_ERROR(Render_Vulkan, "Missing geometry shader {:016X} for pipeline {:016X}",
-                              entry->pl_info.shader_ids[ProgramType::GS], curr.Id());
-                    continue;
-                }
-                shaders[ProgramType::GS] = &it_gs->second;
-            } else {
-                shaders[ProgramType::GS] = nullptr;
             }
 
             // Build the pipeline using the cached pipeline info.
             // The dynamic state can be left default initialized.
             PipelineInfo info{};
-            info.state = entry->pl_info;
+            info.state = pl_info;
 
             auto [it_pl, _] = graphics_pipelines.try_emplace(pl_hash_opt);
             it_pl.value() = std::make_unique<GraphicsPipeline>(
@@ -1502,6 +1566,51 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
         }
     }
 
+    // AzaharVR: the newest ones up to the limit, the rest when they're drawn (GetPipeline)
+    struct Chosen {
+        u64 hash;
+        const StaticPipelineInfo* info;
+        std::array<Shader*, MAX_SHADER_STAGES> shaders;
+        bool new_part; ///< a vertex part that none before it has
+    };
+    std::vector<Chosen> chosen;
+    std::unordered_set<u64> chosen_hashes, vertex_parts;
+    for (auto it = newest.rbegin(); it != newest.rend() && chosen.size() < g_built_at_start; ++it) {
+        Chosen one{.hash = it->OptimizedHash(parent.instance), .info = &*it};
+        if (!graphics_pipelines.contains(one.hash) && !chosen_hashes.contains(one.hash) &&
+            FindShaders(*it, one.hash, one.shaders)) {
+            chosen_hashes.insert(one.hash);
+            one.new_part = vertex_parts.insert(GraphicsPipeline::VertexPart(one.shaders)).second;
+            chosen.push_back(one);
+        }
+    }
+    if (parent.instance.IsPipelineLibraryUsed()) { // each on a thread, before others wait for it
+        std::stable_partition(chosen.begin(), chosen.end(),
+                              [](const Chosen& one) { return one.new_part; });
+    }
+    for (const Chosen& one : chosen) {
+        if (stop_loading) {
+            cleanup_on_error();
+            return true;
+        }
+        PipelineInfo info{};
+        info.state = *one.info;
+        auto& pipeline = graphics_pipelines.try_emplace(one.hash).first.value();
+        pipeline = std::make_unique<GraphicsPipeline>(
+            parent.instance, parent.renderpass_cache, info, *parent.driver_pipeline_cache,
+            *parent.pipeline_layout, one.shaders, &parent.pipeline_workers);
+        if (!pipeline->TryBuild(false)) {
+            loaded_cached_pipelines.push_back(pipeline.get());
+            cached_in_background++;
+        } else {
+            cached_from_driver++;
+        }
+    }
+    if (g_built_at_start != UINT32_MAX) {
+        LOG_INFO(Render_Vulkan, "{} different pipelines stored, {} left for when they're drawn",
+                 stored_pipelines.size(), stored_pipelines.size() - graphics_pipelines.size());
+    }
+
     // AzaharFrame flash3: how the start got the cached pipelines.
     LOG_INFO(Render_Vulkan,
              "PL disk shader cache for title {:016X}: {} pipelines from the driver pipeline cache "
@@ -1510,6 +1619,373 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
 
     // Switch to append mode to receive new entries.
     return pl_cache.SwitchMode(CacheFile::CacheOpMode::APPEND);
+}
+
+bool ShaderDiskCache::FindShaders(const StaticPipelineInfo& info, u64 id,
+                                  std::array<Shader*, MAX_SHADER_STAGES>& shaders) {
+    LOG_DEBUG(Render_Vulkan, "    uses VS: {:016X}, FS: {:016X}, GS: {:016X}",
+              info.shader_ids[ProgramType::VS], info.shader_ids[ProgramType::FS],
+              info.shader_ids[ProgramType::GS]);
+
+    if (info.shader_ids[ProgramType::VS]) {
+        auto it_vs = programmable_vertex_map.find(info.shader_ids[ProgramType::VS]);
+        if (it_vs == programmable_vertex_map.end()) {
+            LOG_ERROR(Render_Vulkan, "Missing vertex shader {:016X} for pipeline {:016X}",
+                      info.shader_ids[ProgramType::VS], id);
+            return false;
+        }
+        shaders[ProgramType::VS] = it_vs->second;
+    } else {
+        shaders[ProgramType::VS] = &parent.trivial_vertex_shader;
+    }
+
+    auto it_fs = fragment_shaders.find(info.shader_ids[ProgramType::FS]);
+    if (it_fs == fragment_shaders.end()) {
+        LOG_ERROR(Render_Vulkan, "Missing fragment shader {:016X} for pipeline {:016X}",
+                  info.shader_ids[ProgramType::FS], id);
+        return false;
+    }
+    shaders[ProgramType::FS] = &it_fs->second;
+
+    if (parent.instance.UseGeometryShaders() &&
+        !parent.instance.IsFragmentShaderBarycentricSupported() &&
+        info.shader_ids[ProgramType::GS]) {
+        auto it_gs = fixed_geometry_shaders.find(info.shader_ids[ProgramType::GS]);
+        if (it_gs == fixed_geometry_shaders.end()) {
+            LOG_ERROR(Render_Vulkan, "Missing geometry shader {:016X} for pipeline {:016X}",
+                      info.shader_ids[ProgramType::GS], id);
+            return false;
+        }
+        shaders[ProgramType::GS] = &it_gs->second;
+    } else {
+        shaders[ProgramType::GS] = nullptr;
+    }
+    return true;
+}
+
+namespace {
+
+/// `config` as if only `program` was in the memory.
+PicaVSConfig Renamed(const PicaVSConfig& config, u64 code_hash, u64 swizzles_hash) {
+    PicaVSConfig named = config;
+    named.state.program_hash = code_hash;
+    named.state.swizzle_hash = swizzles_hash;
+    return named;
+}
+
+std::unique_ptr<Pica::ShaderSetup> SetupOf(const VertexProgram& program) {
+    auto setup = std::make_unique<Pica::ShaderSetup>();
+    setup->UpdateProgramCode(program.code, program.code_len);
+    setup->UpdateSwizzleData(program.swizzles, program.swizzles_len);
+    setup->DoProgramCodeFixup();
+    return setup;
+}
+
+} // namespace
+
+void ShaderDiskCache::NameByUsedProgram(PicaVSConfig& config, const Pica::ShaderSetup& setup,
+                                        std::unique_ptr<Pica::ShaderSetup>& used) const {
+    auto alone = SetupOf(
+        UsedProgram(setup.GetProgramCode(), setup.GetSwizzleData(), config.state.main_offset));
+    const PicaVSConfig named =
+        Renamed(config, alone->GetProgramCodeHash(), alone->GetSwizzleDataHash());
+    const ExtraVSConfig extra = parent.CalcExtraConfig(config);
+    const std::string shader = GLSL::GenerateVertexShader(setup, config, extra);
+    if (shader.empty() || shader != GLSL::GenerateVertexShader(*alone, named, extra)) {
+        LOG_ERROR(Render_Vulkan, "vertex program {:016X} isn't the same alone", config.Hash());
+        return;
+    }
+    config = named;
+    used = std::move(alone);
+}
+
+void ShaderDiskCache::NameStored(const VSConfigEntry& entry, Shader* shader,
+                                 const std::unordered_map<u64, size_t>& programs,
+                                 std::vector<std::pair<u64, Shader*>>& named) {
+    const auto program_at = programs.find(entry.program_entry_id);
+    if (!g_names_by_use.load(std::memory_order_relaxed) || program_at == programs.end()) {
+        return;
+    }
+    const auto cached = vs_cache.ReadAt(program_at->second);
+    const VSProgramEntry* const program = cached.Payload<VSProgramEntry>();
+    if (!cached.Valid() || !program) {
+        return;
+    }
+    const VertexProgram alone = UsedProgram(program->program_code, program->swizzle_code,
+                                            entry.vs_config.state.main_offset);
+    const u64 id = Renamed(entry.vs_config, alone.CodeHash(), alone.SwizzlesHash()).Hash();
+    used_names.emplace(entry.vs_config.Hash(), id);
+    named.emplace_back(id, shader);
+}
+
+bool ShaderDiskCache::NameStored(const CacheEntry& cached, CacheFile* regenerate_file) {
+    const FSConfigEntry* const entry = g_names_by_use.load(std::memory_order_relaxed) &&
+                                               cached.Valid() &&
+                                               cached.Type() == CacheEntryType::FS_CONFIG
+                                           ? cached.Payload<FSConfigEntry>()
+                                           : nullptr;
+    if (!entry || entry->version != FSConfigEntry::EXPECTED_VERSION) {
+        return false; // as without this
+    }
+    FSConfig used = entry->fs_config;
+    used.LeaveOutUnused();
+    const u64 id = used.Hash();
+    if (id == cached.Id()) {
+        return false;
+    }
+    used_names.emplace(cached.Id(), id);
+    if (regenerate_file) { // the stored pipelines still have this name
+        AppendFSConfig(*regenerate_file, *entry, cached.Id());
+    }
+    auto stored = fragment_shaders.extract(cached.Id());
+    if (fragment_shaders.contains(id)) {
+        return true;
+    }
+    if (stored) {
+        stored.key() = id;
+        fragment_shaders.insert(std::move(stored));
+        return true;
+    }
+    bool is_new = false;
+    CacheFile& file = regenerate_file ? *regenerate_file : fs_cache;
+    FragmentShaderFor(used, UserConfig{}, id, is_new, file).RunWork();
+    return true;
+}
+
+void ShaderDiskCache::NameStored(StaticPipelineInfo& info) const {
+    for (const u32 type : {ProgramType::VS, ProgramType::FS}) {
+        if (const auto it = used_names.find(info.shader_ids[type]); it != used_names.end()) {
+            info.shader_ids[type] = it->second;
+        }
+    }
+}
+
+namespace {
+
+/// What one thread builds, in pieces that a crash or a kill leaves (vk_cache_pieces.h).
+struct PieceMaker {
+    vk::Device device;
+    std::string folder;
+    std::atomic_bool& failed; ///< the drive is full
+    vk::UniquePipelineCache cache{};
+    std::vector<u64> built{};
+    std::chrono::steady_clock::time_point begun{};
+
+    vk::PipelineCache Cache() {
+        if (!cache) {
+            cache = device.createPipelineCacheUnique({});
+            begun = std::chrono::steady_clock::now();
+        }
+        return *cache;
+    }
+    void Built(u64 name) {
+        // What's lost is a minute's work at most, and a piece is written in one go.
+        constexpr std::size_t kSize = 4 * 1024 * 1024;
+        constexpr std::chrono::seconds kTime{60};
+        built.push_back(name);
+        std::size_t size = 0;
+        if (device.getPipelineCacheData(*cache, &size, nullptr) == vk::Result::eSuccess &&
+            (size >= kSize || std::chrono::steady_clock::now() - begun >= kTime)) {
+            Write();
+        }
+    }
+    void Write() {
+        if (built.empty()) {
+            return;
+        }
+        if (!CachePieces::Write(folder, {.built = std::move(built),
+                                         .cache = device.getPipelineCacheData(*cache)})) {
+            LOG_ERROR(Render_Vulkan, "Unable to write a prepared piece");
+            failed = true;
+        }
+        built.clear();
+        cache.reset();
+    }
+};
+
+} // namespace
+
+bool ShaderDiskCache::Prepare(const ShaderList& list, const PrepareHow& how,
+                              const std::string& pieces, PrepareProgress& progress) {
+    // A pipeline takes a lot longer than a shader, which only becomes SPIR-V here.
+    constexpr u32 kPipelineShare = 10;
+    using Clock = std::chrono::steady_clock;
+
+    // On how.workers threads: `one` for each number below `count`, with a state of the thread's own
+    // that `end` gets last.
+    const auto all = [&](std::size_t count, u32 share, const auto& one, const auto& end) {
+        std::atomic<std::size_t> next{0};
+        std::atomic_bool failed{false};
+        std::vector<std::jthread> threads;
+        for (u32 i = 0; i < std::max(how.workers, 1u); ++i) {
+            threads.emplace_back([&] {
+                Common::SetCurrentThreadName("Preparing");
+                if (how.begin) {
+                    how.begin();
+                }
+                PieceMaker mine{
+                    .device = parent.instance.GetDevice(), .folder = pieces, .failed = failed};
+                for (std::size_t n; !progress.stop && !failed && (n = next++) < count;) {
+                    const auto start = Clock::now();
+                    one(n, mine);
+                    progress.done += share;
+                    if (how.rest) {
+                        how.rest(std::chrono::duration<double>(Clock::now() - start).count());
+                    }
+                }
+                end(mine);
+            });
+        }
+        threads.clear(); // joins
+        return !progress.stop && !failed;
+    };
+
+    std::vector<StaticPipelineInfo> pipelines;
+    only_read = &pipelines;
+    Init(progress.stop, {});
+    only_read = nullptr;
+    if (progress.stop) {
+        return false;
+    }
+    const std::size_t stored = pipelines.size();
+    pipelines.insert(pipelines.end(), list.pipelines.begin(), list.pipelines.end());
+
+    std::vector<Shader*> shaders; // to make
+    bool is_new = false;
+    for (const auto& config : list.vertex) {
+        const auto program = std::find_if(
+            list.programs.begin(), list.programs.end(), [&config](const VertexProgram& one) {
+                return one.CodeHash() == config.state.program_hash &&
+                       one.SwizzlesHash() == config.state.swizzle_hash;
+            });
+        if (program != list.programs.end()) {
+            Shader* const shader =
+                VertexShaderFor(*SetupOf(*program), config, config.Hash(), is_new);
+            if (shader && is_new) { // few, and their configs are in the store already
+                shader->RunWork();
+            }
+        }
+    }
+    for (const auto& config : list.fragment) {
+        Shader& shader = FragmentShaderFor(config, UserConfig{}, config.Hash(), is_new, fs_cache);
+        if (is_new) {
+            shaders.push_back(&shader);
+        }
+    }
+    for (const auto& config : list.geometry) {
+        Shader* const shader = GeometryShaderFor(config, config.Hash(), is_new);
+        if (is_new) {
+            shaders.push_back(shader);
+        }
+    }
+
+    // Each once: with extended dynamic state many are the same pipeline. Or only each shader, when
+    // that's all there is to compile.
+    using Part = GraphicsPipeline::Part;
+    struct Work {
+        std::size_t pipeline;
+        Part part;
+        u64 name;
+        bool done = false;
+    };
+    // How many there are is known once the shaders are there. Until then about this many.
+    const auto expect = [&](std::size_t count) {
+        progress.pipelines = static_cast<u32>(count);
+        progress.total = static_cast<u32>(shaders.size() + count * kPipelineShare);
+    };
+    expect(parent.instance.IsPipelineLibraryUsed() ? list.fragment.size() + list.vertex.size()
+                                                   : pipelines.size());
+
+    if (!all(
+            shaders.size(), 1, [&](std::size_t n, PieceMaker&) { shaders[n]->RunWork(); },
+            [](PieceMaker&) {})) {
+        return false;
+    }
+
+    std::unordered_map<const Shader*, u64> programs; // many configs have the same one
+    for (const auto& [id, shader] : programmable_vertex_cache) {
+        programs.emplace(&shader, id);
+    }
+    std::vector<Work> work;
+    std::unordered_map<u64, std::size_t> named;
+    std::vector<std::array<std::size_t, 2>> work_of(pipelines.size());
+    const auto add = [&](std::size_t pipeline, Part part, u64 name) {
+        const auto [it, is_new_one] = named.try_emplace(name, work.size());
+        if (is_new_one) {
+            work.push_back({pipeline, part, name});
+        }
+        return it->second;
+    };
+    for (std::size_t i = 0; i < pipelines.size(); ++i) {
+        const StaticPipelineInfo& info = pipelines[i];
+        if (!parent.instance.IsPipelineLibraryUsed()) {
+            work_of[i].fill(add(i, Part::Whole, info.OptimizedHash(parent.instance)));
+            continue;
+        }
+        // Its program, and what this one's fragment shader reads of it (Shader::reads).
+        std::array<Shader*, MAX_SHADER_STAGES> stages{};
+        const bool found = FindShaders(info, 0, stages);
+        const auto program = found ? programs.find(stages[ProgramType::VS]) : programs.end();
+        const u64 vertex =
+            program != programs.end() ? program->second : info.shader_ids[ProgramType::VS];
+        const u32 reads = found ? stages[ProgramType::FS]->reads : ~0u;
+        const auto name = [](Part part, u64 one, u64 other) {
+            return Common::HashCombine(static_cast<u64>(part), Common::HashCombine(one, other));
+        };
+        const auto& ids = info.shader_ids;
+        work_of[i] = {
+            add(i, Part::Vertices,
+                name(Part::Vertices, vertex,
+                     Common::HashCombine(stages[ProgramType::GS] ? ids[ProgramType::GS] : 0,
+                                         reads))),
+            add(i, Part::Fragments,
+                name(Part::Fragments, ids[ProgramType::FS], info.attachments.sample_count))};
+    }
+    expect(work.size());
+
+    std::unordered_set<u64> there; // built by a run before this one
+    for (const std::string& path : CachePieces::List(pieces)) {
+        if (const auto piece = CachePieces::Read(path)) {
+            there.insert(piece->built.begin(), piece->built.end());
+        } else {
+            FileUtil::Delete(path);
+        }
+    }
+    const auto build = [&](std::size_t n, PieceMaker& mine) {
+        Work& one = work[n];
+        const StaticPipelineInfo& state = pipelines[one.pipeline];
+        if (there.contains(one.name)) {
+            one.done = true;
+            return;
+        }
+        PipelineInfo info{};
+        info.state = state;
+        std::array<Shader*, MAX_SHADER_STAGES> stages;
+        if (FindShaders(state, info.Hash(), stages)) {
+            GraphicsPipeline pipeline{parent.instance, parent.renderpass_cache, info,
+                                      mine.Cache(),    *parent.pipeline_layout, stages,
+                                      nullptr};
+            pipeline.Build(false, one.part);
+            one.done = true;
+            mine.Built(one.name);
+        }
+    };
+    const bool done =
+        all(work.size(), kPipelineShare, build, [](PieceMaker& mine) { mine.Write(); });
+    const auto hash_of = [](const StaticPipelineInfo& state) {
+        PipelineInfo info{};
+        info.state = state;
+        return info.Hash();
+    };
+    // Only what's there: a start builds some of the stored ones, and it has to be quick.
+    for (std::size_t i = stored; i < pipelines.size(); ++i) {
+        if (work[work_of[i][0]].done && work[work_of[i][1]].done) {
+            AppendPLConfig(pl_cache,
+                           {.version = PLConfigEntry::EXPECTED_VERSION, .pl_info = pipelines[i]},
+                           hash_of(pipelines[i]));
+        }
+    }
+    return done;
 }
 
 void ShaderDiskCache::AppendVSConfigProgram(CacheFile& file,

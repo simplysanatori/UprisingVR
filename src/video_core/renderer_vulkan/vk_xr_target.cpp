@@ -523,9 +523,10 @@ void XrPresentTarget::Drain() {
     const auto start = std::chrono::steady_clock::now();
     cv.notify_all();
     cv.wait(lock, [this] { return handoff.Idle(); });
-    sink.NoteEmuWait(static_cast<u32>(std::chrono::duration_cast<std::chrono::microseconds>(
-                                          std::chrono::steady_clock::now() - start)
-                                          .count()));
+    const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start);
+    sink.NoteEmuWait(static_cast<u32>(waited.count()));
+    Common::XrPacer::NoteEmuWait(waited.count()); // AzaharVR timing
 }
 
 bool XrPresentTarget::Prepare(const std::array<vk::Extent2D, kScreens>& sizes) {
@@ -534,7 +535,8 @@ bool XrPresentTarget::Prepare(const std::array<vk::Extent2D, kScreens>& sizes) {
     for (std::size_t i = 0; i < kScreens; i++) {
         Screen& screen = screens[i];
         const vk::Extent2D size = sizes[i];
-        if (!Used(i)) {
+        const bool hud = i == static_cast<std::size_t>(VideoCore::XrScreen::Hud); // AzaharVR
+        if (!Used(i) && !(hud && size.width != 0)) {
             continue; // AzaharFrame doubling: the packed right eye has no swapchain of its own
         }
         if (screen.size == size && !screen.framebuffers.empty()) {
@@ -550,6 +552,7 @@ bool XrPresentTarget::Prepare(const std::array<vk::Extent2D, kScreens>& sizes) {
         DestroyTargets(screen);
         {
             std::scoped_lock lock{mutex};
+            hud_used |= hud;
             screen.armed = -1; // a waited image of the old swapchain goes with it
             handoff.Unarm();
         }
@@ -677,6 +680,11 @@ void XrPresentTarget::EndFrame(u64 tick) {
     cv.notify_all();
 }
 
+bool XrPresentTarget::Waiting() {
+    std::scoped_lock lock{mutex};
+    return handoff.Waiting();
+}
+
 void XrPresentTarget::RunArm() {
     std::array<int32_t, kScreens> got{};
     {
@@ -744,6 +752,10 @@ void XrPresentTarget::RunCopySpill(std::size_t slot, u64 tick) {
     // submission comes after, and the queue runs them in that order.
     scheduler.GetMasterSemaphore()->Wait(tick);
     VideoCore::DynamicResolution::NoteGpuDone(); // AzaharFrame menuux
+    const bool one_eye = [&] {
+        std::scoped_lock lock{mutex};
+        return slot_content[slot].top_one_eye;
+    }();
     copy_cmdbuf.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
     constexpr vk::ImageSubresourceRange range = {
         .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -805,12 +817,18 @@ void XrPresentTarget::RunCopySpill(std::size_t slot, u64 tick) {
             continue;
         }
         const Screen& screen = screens[i];
+        // AzaharVR: one picture for both eyes: the upper half alone.
+        const bool half =
+            one_eye && packed && i == static_cast<std::size_t>(VideoCore::XrScreen::TopLeft);
         const vk::ImageCopy region = {
             .srcSubresource{vk::ImageAspectFlagBits::eColor, 0, 0, 1},
             .srcOffset = {},
             .dstSubresource{vk::ImageAspectFlagBits::eColor, 0, 0, 1},
             .dstOffset = {},
-            .extent = {screen.size.width, screen.size.height, 1},
+            .extent = {screen.size.width,
+                       half ? (screen.size.height - VideoCore::kXrPackedGap) / 2
+                            : screen.size.height,
+                       1},
         };
         copy_cmdbuf.copyImage(screen.spill[slot].image, vk::ImageLayout::eTransferSrcOptimal,
                               screen.images[static_cast<std::size_t>(screen.armed)],

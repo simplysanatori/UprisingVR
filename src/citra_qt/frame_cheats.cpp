@@ -4,6 +4,7 @@
 
 #include "citra_qt/frame_cheats.h"
 
+#include <array>
 #include <thread>
 
 #include <QApplication>
@@ -14,12 +15,15 @@
 #include <QWidget>
 
 #include "common/logging/log.h"
+#include "common/settings.h" // AzaharVR sm3dl
 #include "core/cheats/gateway_cheat.h" // AzaharFrame ui2
 #include "core/cheats/online.h"
 #include "core/core.h"
 #include "core/loader/loader.h"
 #include "frame_xr/frame_xr.h"
 #include "frame_xr/menu/cheat_entry.h" // AzaharFrame ui2
+#include "frame_xr/sm3dl_hooks.h"      // AzaharVR sm3dl
+#include "frame_xr/dq8_hooks.h"        // AzaharVR dq8
 #include "frame_xr/swkbd.h"
 
 namespace Online = Cheats::Online;
@@ -37,6 +41,20 @@ Menu::CheatSource ToMenu(Online::Source s) {
         break;
     }
     return Menu::CheatSource::User;
+}
+
+namespace Sm3dl = FrameXr::Sm3dl;
+namespace Dq8 = FrameXr::Dq8;
+
+/// AzaharVR dq8: builtin_at for Dragon Quest VIII's fix (Super Mario 3D Land's are their index).
+constexpr int kDq8Builtin = 100;
+
+const FrameCheats::App* g_app = nullptr; // AzaharVR
+
+/// AzaharVR sm3dl: a built-in fix's setting (per game: 0 automatic, 1 on, 2 off).
+Settings::SwitchableSetting<u32, true>& FixSetting(Sm3dl::Fix fix) {
+    return fix == Sm3dl::Fix::WiderCulling ? Settings::values.vr_sm3dl_wider_culling
+                                           : Settings::values.vr_sm3dl_no_cutscene_bars;
 }
 
 /// `work` on a thread of its own, then `done` with its result on the GUI thread (if `self` is
@@ -72,6 +90,10 @@ FrameCheats::FrameCheats(Core::System& system_, std::function<bool()> menu_open_
 
 FrameCheats::~FrameCheats() = default;
 
+void FrameCheats::SetApp(const App* app) {
+    g_app = app;
+}
+
 void FrameCheats::Open(u64 id, const std::string& path) {
     if (id != title_id) {
         download = Menu::DownloadState::Idle;
@@ -84,13 +106,55 @@ void FrameCheats::Open(u64 id, const std::string& path) {
 
 void FrameCheats::Publish() {
     Menu::CheatsModel m;
+    std::vector<int> builtins;
+    app_count = 0;
     if (title_id != 0) {
         for (const auto& c : Online::ListCheats(system.CheatEngine(), title_id)) {
             m.cheats.push_back({c.name, ToMenu(c.source), c.enabled, c.version_note, c.category});
+            builtins.push_back(-1);
+        }
+        if (g_app) { // AzaharVR
+            auto own = g_app->list(title_id, m.cheats);
+            app_count = static_cast<int>(own.size());
+            m.cheats.insert(m.cheats.begin(), own.begin(), own.end());
+        }
+        // AzaharVR sm3dl: Super Mario 3D Land's built-in fixes, after the game's cheats (not in
+        // its cheat file); switched as they are wanted (the setting and this copy's code).
+        if (Sm3dl::IsTitle(title_id) && Sm3dl::RunningTitle() == title_id) {
+            std::array<Sm3dl::Availability, 2> a{};
+            std::array<bool, 2> on{};
+            for (int i = 0; i < Sm3dl::kFixCount; i++) {
+                const auto fix = static_cast<Sm3dl::Fix>(i);
+                a[static_cast<std::size_t>(i)] = Sm3dl::AvailabilityOf(fix);
+                on[static_cast<std::size_t>(i)] =
+                    Sm3dl::Wanted(FixSetting(fix).GetValue(), a[static_cast<std::size_t>(i)]);
+            }
+            const auto items = Sm3dl::CheatItems(title_id, a, on);
+            for (std::size_t i = 0; i < items.size(); i++) {
+                m.cheats.push_back(items[i]);
+                builtins.push_back(static_cast<int>(i));
+            }
+        }
+        // AzaharVR dq8: Dragon Quest VIII's, the same way.
+        if (Dq8::IsTitle(title_id) && Dq8::RunningTitle() == title_id) {
+            const Dq8::Availability a = Dq8::AvailabilityNow();
+            const auto items = Dq8::CheatItems(
+                title_id, a, Dq8::Wanted(Settings::values.vr_dq8_culling_follows_head.GetValue(), a));
+            for (const auto& item : items) {
+                m.cheats.push_back(item);
+                builtins.push_back(kDq8Builtin);
+            }
         }
     }
+    builtin_at = std::move(builtins);
     m.download = download;
     m.status = status;
+    if (download == Menu::DownloadState::Downloading) { // AzaharVR
+        m.done = lists_done;
+        m.total = lists_total;
+    } else if (download == Menu::DownloadState::Failed) {
+        m.failure = failure;
+    }
     if (m == model && published) {
         return;
     }
@@ -116,15 +180,75 @@ void FrameCheats::Command(const FrameXr::MenuRequest& r) {
     case C::AddCheat: // AzaharFrame ui2
         AddCheat();
         break;
+    case C::RemoveCheat: // AzaharVR
+        RemoveCheat(r.value);
+        break;
     default:
         break;
     }
 }
 
 void FrameCheats::SetCheat(int index, bool on) {
+    if (index >= 0 && index < static_cast<int>(model.cheats.size()) &&
+        model.cheats[static_cast<std::size_t>(index)].unavailable) { // AzaharVR
+        return;
+    }
+    if (index < app_count) { // AzaharVR
+        g_app->set(title_id, index, on);
+        Publish();
+        return;
+    }
+    index -= app_count;
+    // AzaharVR sm3dl: a built-in fix: its own per-game setting, applied at the next VBlank.
+    if (static_cast<std::size_t>(index) < builtin_at.size() &&
+        builtin_at[static_cast<std::size_t>(index)] >= 0) {
+        if (builtin_at[static_cast<std::size_t>(index)] == kDq8Builtin) { // AzaharVR dq8
+            const Dq8::Availability a = Dq8::AvailabilityNow();
+            if (a == Dq8::Availability::NotFound || a == Dq8::Availability::Unknown) {
+                return;
+            }
+            auto& setting = Settings::values.vr_dq8_culling_follows_head;
+            setting.SetGlobal(false);
+            setting.SetValue(on ? 1u : 2u);
+            if (save_game_settings) {
+                save_game_settings();
+            }
+            LOG_INFO(Frontend, "xr: in-game menu: {} {}", Dq8::kText.name, on ? "on" : "off");
+            Publish();
+            return;
+        }
+        const auto fix = static_cast<Sm3dl::Fix>(builtin_at[static_cast<std::size_t>(index)]);
+        if (Sm3dl::AvailabilityOf(fix) == Sm3dl::Availability::NotFound ||
+            Sm3dl::AvailabilityOf(fix) == Sm3dl::Availability::Unknown) {
+            return;
+        }
+        auto& setting = FixSetting(fix);
+        setting.SetGlobal(false);
+        setting.SetValue(on ? 1u : 2u);
+        if (save_game_settings) {
+            save_game_settings();
+        }
+        LOG_INFO(Frontend, "xr: in-game menu: {} {}", Sm3dl::kText[static_cast<std::size_t>(fix)].name,
+                 on ? "on" : "off");
+        Publish();
+        return;
+    }
     if (Online::SetCheatEnabled(system.CheatEngine(), title_id, static_cast<std::size_t>(index),
                                 on)) {
         LOG_INFO(Frontend, "xr: in-game menu: cheat {} {}", index, on ? "on" : "off");
+    }
+    Publish();
+}
+
+// AzaharVR
+void FrameCheats::RemoveCheat(int index) {
+    index -= app_count;
+    if (index < 0 || (static_cast<std::size_t>(index) < builtin_at.size() &&
+                      builtin_at[static_cast<std::size_t>(index)] >= 0)) {
+        return; // built in
+    }
+    if (Online::RemoveCheat(system.CheatEngine(), title_id, static_cast<std::size_t>(index))) {
+        LOG_INFO(Frontend, "xr: in-game menu: cheat {} deleted", index);
     }
     Publish();
 }
@@ -135,6 +259,7 @@ void FrameCheats::Download() {
     }
     download = Menu::DownloadState::Downloading;
     status.clear();
+    lists_done = lists_total = 0;
     Publish();
     LOG_INFO(Frontend, "xr: in-game menu: downloading cheats");
     // AzaharFrame integ: the network part off the GUI thread, tagged with this title; the merge on
@@ -142,8 +267,22 @@ void FrameCheats::Download() {
     // after another game started never lands in that game's list.
     const u64 id = title_id;
     const std::string path = game_path;
+    // AzaharVR: how many of the lists are finished, from the download's thread
+    const auto progress = [guard = QPointer<FrameCheats>(this), id](int done, int total) {
+        QMetaObject::invokeMethod(
+            qApp,
+            [guard, id, done, total] {
+                if (guard && guard->title_id == id &&
+                    guard->download == Menu::DownloadState::Downloading) {
+                    guard->lists_done = done;
+                    guard->lists_total = total;
+                    guard->Publish();
+                }
+            },
+            Qt::QueuedConnection);
+    };
     OffThread(
-        this, [id, path] { return Online::FetchCheats(id, path); },
+        this, [id, path, progress] { return Online::FetchCheats(id, path, progress); },
         [this, id](const Online::Fetch& fetch) {
             const auto result = Online::ApplyFetch(system.CheatEngine(), fetch, RunningTitle());
             if (id != title_id) {
@@ -154,6 +293,11 @@ void FrameCheats::Download() {
                 status.clear();
             } else if (!result.error.empty()) {
                 download = Menu::DownloadState::Failed;
+                failure = result.failure == Online::Failure::NoConnection
+                              ? Menu::CheatsFailure::NoConnection
+                          : result.failure == Online::Failure::TooMany
+                              ? Menu::CheatsFailure::TooMany
+                              : Menu::CheatsFailure::Other;
                 status = Menu::FailureReason(Online::StatusText(result)); // under "Download Failed"
             } else {
                 download = Menu::DownloadState::Done;
@@ -180,7 +324,7 @@ void FrameCheats::AddCheat() {
     if (adding || title_id == 0) {
         return;
     }
-    if (!FrameXr::VrShowing()) {
+    if (!FrameXr::GameKeyboardShows()) {
         AddFlat(title_id);
         return;
     }

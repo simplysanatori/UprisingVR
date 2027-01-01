@@ -9,9 +9,11 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #include <boost/archive/archive_exception.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -20,6 +22,7 @@
 #else
 #include <unistd.h>
 #endif
+#include "common/frame_way.h" // AzaharVR
 #include "common/scm_rev.h"
 #include "common/zstd_compression.h"
 #include "core/save_backup.h"
@@ -89,7 +92,7 @@ TEST_CASE("Save states: the mismatch dialog's words", "[savestate_frame]") {
           "game's progress. Save states are NOT a replacement for saving in the game.");
     CHECK(SaveStateFromText("1.1.1") == "From 1.1.1");
     CHECK(SaveStateFromText("") == "From Another Version");
-    CHECK(std::string(kSaveStatesAboutBody).find("NOT a replacement for saving in the game") !=
+    CHECK(SaveStatesAboutBody().find("NOT a replacement for saving in the game") !=
           std::string::npos);
 }
 
@@ -129,6 +132,23 @@ TEST_CASE("Save states: a failed restore is a clean error", "[savestate_frame]")
           }) == kSaveStateNotLoaded);
     CHECK(message([] { throw 42; }) == kSaveStateNotLoaded);
     CHECK(std::string(kSaveStateNotLoaded) == "This Save State Couldn't Be Loaded");
+}
+
+TEST_CASE("Save states: no other thread gets the console during a load", "[savestate_frame]") {
+    const auto free = [] {
+        bool got = false;
+        std::thread([&got] {
+            got = std::unique_lock{Common::FrameWay::g_console, std::try_to_lock}.owns_lock();
+        }).join();
+        return got;
+    };
+    CHECK(free());
+    bool during = true;
+    RestoreGuarded([&] { during = free(); });
+    CHECK_FALSE(during);
+    CHECK(free());
+    CHECK_THROWS_AS(RestoreGuarded([] { throw 42; }), SaveStateHalfLoaded);
+    CHECK(free());
 }
 
 TEST_CASE("Save states: a slot saved over is this build's at once", "[savestate_frame]") {

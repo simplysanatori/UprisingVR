@@ -3,6 +3,7 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <fstream>
 #include <functional>
@@ -20,6 +21,12 @@
 #include "core/memory.h"
 
 namespace Cheats {
+
+static std::atomic<u64> changed_writes{0};
+
+u64 TakeChangedWrites() {
+    return changed_writes.exchange(0);
+}
 
 struct State {
     u32 reg = 0;
@@ -42,6 +49,7 @@ static inline std::enable_if_t<std::is_integral_v<T>> WriteOp(const GatewayCheat
     if (val != static_cast<T>(line.value)) {
         write_func(addr, static_cast<T>(line.value));
         system.InvalidateCacheRange(addr, sizeof(T));
+        changed_writes.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -154,6 +162,11 @@ static inline void PatchOp(const GatewayCheat::CheatLine& line, State& state, Co
     }
     u32 num_bytes = line.value;
     u32 addr = line.address + state.offset;
+    // AzaharVR: its data has to be in the lines after it (a code cut short, a mistyped length).
+    if ((static_cast<u64>(num_bytes) + 7) / 8 > cheat_lines.size() - state.current_line_nr - 1) {
+        state.current_line_nr = cheat_lines.size();
+        return;
+    }
     system.InvalidateCacheRange(addr, num_bytes);
 
     bool first = true;
@@ -252,8 +265,15 @@ void GatewayCheat::Execute(Core::System& system, u32 process_id) const {
         memory.Write32(*process, addr, value);
     };
 
+    // AzaharVR: a loop's count comes from the code, and the game waits until it is through.
+    constexpr u32 kMostSteps = 1'000'000;
+    u32 steps = 0;
     for (state.current_line_nr = 0; state.current_line_nr < cheat_lines.size();
          state.current_line_nr++) {
+        if (++steps > kMostSteps) {
+            LOG_ERROR(Core_Cheats, "{}: too many steps in a loop, stopped", name);
+            return;
+        }
         auto line = cheat_lines[state.current_line_nr];
         if (state.if_flag > 0) {
             switch (line.type) {

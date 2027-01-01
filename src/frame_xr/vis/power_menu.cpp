@@ -200,7 +200,8 @@ Rect WithHud(At at, const VideoCore::KiuHud::Place& hud, float tan_x, float tan_
                              KH::kScoreLeft, KH::kScoreRight, kScoreBottom);
     const float r = std::tan(kReticleDeg * kDeg);
     const Rect reticle{-r / tan_x, r / tan_x, -r / tan_y, r / tan_y};
-    const Rect words{-hud.subtitle_half_across, hud.subtitle_half_across,
+    const Rect words{hud.subtitle_across - hud.subtitle_half_across,
+                     hud.subtitle_across + hud.subtitle_half_across,
                      hud.subtitle_up - 0.2f * hud.subtitle_half_up,
                      hud.subtitle_up + 0.2f * hud.subtitle_half_up};
     const float gap = kGap * hud.half_up;

@@ -3,7 +3,11 @@
 // Refer to the license.txt file included.
 
 #include <algorithm>
+#include <utility>
 #include "common/alt_core_types.h"
+#include "common/frame_way.h" // AzaharVR
+#include "common/logging/log.h"
+#include "common/pokedaisy_companion.h"
 #include "common/settings.h"
 #include "frame_xr/frame_xr.h"
 #include "frame_xr/input/devices.h" // AzaharFrame pads
@@ -62,19 +66,28 @@ const MapperOutput& InputBridge::Process(const InputFrame& frame, const PanelGeo
     // routes), and give Touchpad Touch its touchpad.
     const TouchpadMode touch_mode = TouchpadModeFrom(Settings::values.vr_touchpad_touch.GetValue());
     GamepadHub::MergeResult pads;
+    // AzaharVR: a program's own layout for the gamepads: their buttons are the 3DS's already and
+    // go past the controllers' layout below.
+    const auto pad_triggers = PadTriggersNow();
+    ControlState pad_buttons;
     const bool mouse_here = mouse && mouse->present; // AzaharFrame padsui
     if (gamepads || touch_mode != TouchpadMode::Off || mouse_here) {
         GamepadHub& hub = Devices::Hub();
         hub.SetFaceButtonsByPosition(by_position);
         pads = hub.Merge(gamepads ? *gamepads : frame, InputCommon::FrameXr::GetProfileRoutes(),
-                         last_.controls, gamepads != nullptr);
+                         last_.controls, gamepads != nullptr,
+                         pad_triggers ? &pad_buttons : nullptr);
     }
     // AzaharFrame kiuturn: Right Stick turning (test switch AZAHARFRAME_KIU_RIGHT_STICK_TURN, in
     // VR only): the right stick's x goes to the land camera's turn (kiu_turn.h); while a land
     // battle runs the game gets a centred C-Stick, Direct Aim does not pause for the stick and
     // the Turn Zone is skipped. Off, or anywhere else, nothing changes.
     bool kiu_turn_land = false;
-    if (gyro_aim && Kiu::Turn::Wanted()) {
+    const TakeStickFn take = g_take_stick.load(std::memory_order_acquire); // AzaharVR
+    const bool taken = take && take(last_.controls.GetStick(AnalogControl::StickR),
+                                    gyro_aim && gyro_aim->target.valid && !gyro_aim->target.resting,
+                                    frame, gyro_aim && gyro_aim->clutch);
+    if (gyro_aim && Kiu::Turn::Wanted() && !taken) {
         Kiu::Turn::Publish(last_.controls.GetStick(AnalogControl::StickR).x,
                            ClampTurnSpeed(Settings::values.vr_light_gun_turn_speed.GetValue()));
         kiu_turn_land = Kiu::Turn::LandActive();
@@ -111,7 +124,9 @@ const MapperOutput& InputBridge::Process(const InputFrame& frame, const PanelGeo
         InputCommon::FrameXr::GetMotion().Set(
             Common::Vec3f{motion.accel.x, motion.accel.y, motion.accel.z},
             Common::Vec3f{gyro.x, gyro.y, gyro.z});
-        if (aim == GyroAimMode::LightGun) {
+        if (taken) { // AzaharVR: the program says where the reticle goes
+            light_gun_on_ = false;
+        } else if (aim == GyroAimMode::LightGun) {
             Kiu::LightGunFrame lg;
             lg.enabled = true;
             lg.target = gyro_aim->target; // AzaharFrame kiuaim2: the beam's own hit
@@ -144,13 +159,16 @@ const MapperOutput& InputBridge::Process(const InputFrame& frame, const PanelGeo
     // pass through as they were.
     TouchpadFrame touch;
     touch.mode = touch_mode;
+    touch.dot = PointerDotFrom(Settings::values.vr_pointer_dot.GetValue()); // AzaharVR input
     touch.bottom_visible = panels.bottom.visible;
     touch.time_ns = frame.time_ns;
     touch.beam = last_.touch_events.data();
     touch.beam_count = last_.touch_event_count;
     if (touch.mode != TouchpadMode::Off) {
-        touch.pad = pads.touchpad.pad; // AzaharFrame pads: the chosen pad's, or the touched one's
-        touch.pad_recentre = pads.touchpad.recentre;
+        // AzaharFrame pads: the chosen pad's, or the touched one's. AzaharVR input: of two pads
+        // the left, the right or both.
+        PickTouchpads(pads.touchpad, Settings::values.vr_touchpad_side.GetValue(), touch_mode,
+                      TouchpadModeFrom(Settings::values.vr_touchpad_touch_left.GetValue()), touch);
         // The pointer over the window (a touchpad as a mouse, Steam Input's); not while a real
         // mouse is read directly (AzaharFrame padsui), whose clicks the window also gets.
         if (!mouse_here) {
@@ -170,6 +188,7 @@ const MapperOutput& InputBridge::Process(const InputFrame& frame, const PanelGeo
     }
     const TouchpadResult result = touchpad_.Update(touch);
     touchpad_cursor_ = result.cursor;
+    LogTouchSource(touch, pads.touchpad.id); // AzaharVR input
     // AzaharFrame kiu: C-Stick at Edge: the push goes onto the C-Stick (the right stick's, after
     // its dead zone and the other gamepads). AzaharFrame kiu2: the touch pipeline hands the
     // reticle's touch over to it in the edge band (reticle.h ReticleEdgeHandoff).
@@ -178,7 +197,7 @@ const MapperOutput& InputBridge::Process(const InputFrame& frame, const PanelGeo
         last_.controls.SetStick(AnalogControl::StickR,
                                 AddStick(last_.controls.GetStick(AnalogControl::StickR), edge_stick_));
     }
-    if (kiu_turn_land) {
+    if (kiu_turn_land || taken) {
         last_.controls.SetStick(AnalogControl::StickR, {}); // AzaharFrame kiuturn: centred C-Stick
     }
     // Optional PokeDaisy 3DS mod: Free Field Camera uses the right stick for yaw/pitch and
@@ -208,7 +227,13 @@ const MapperOutput& InputBridge::Process(const InputFrame& frame, const PanelGeo
         layout.mode = gyro_aim->mode;
         layout.aiming = KiuTriggers::AimingHand(Settings::values.vr_motion_controls.GetValue());
         layout.time_ns = frame.time_ns;
-        layout.air = gyro_aim->kiu_air; // AzaharFrame kiupowers
+        layout.air = gyro_aim->kiu_air || // AzaharFrame kiupowers
+                     (pad_triggers && pad_triggers->air); // AzaharVR: the program's own ways too
+    } else if (pad_triggers) { // AzaharVR: Flat, where the Frame's own controllers are a gamepad
+        layout.fire_and_power = pad_triggers->fire_and_power;
+        layout.mode = GyroAimMode::LightGun;
+        layout.time_ns = frame.time_ns;
+        layout.air = pad_triggers->air;
     }
     if (layout.Active()) {
         gyro_fire_ = kiu_triggers_.Apply(last_.controls, layout);
@@ -220,6 +245,41 @@ const MapperOutput& InputBridge::Process(const InputFrame& frame, const PanelGeo
             gyro_fire_ = true;
         }
     }
+    if (pad_triggers) {
+        for (std::size_t i = 0; i < pad_buttons.buttons.size(); i++) {
+            last_.controls.buttons[i] = last_.controls.buttons[i] || pad_buttons.buttons[i];
+        }
+        last_.controls.mic_blow |= pad_buttons.mic_blow;
+        last_.controls.quick_menu |= pad_buttons.quick_menu;
+        last_.controls.turn_page |= pad_buttons.turn_page;
+        gyro_fire_ |= gyro_aim && gyro_aim->mode != GyroAimMode::Off &&
+                      pad_buttons.Get(Control::BumperL);
+    }
+    // Angel's Aim, and a program's other ways to play: the dodge button (kiu_dodge.h). The click of
+    // a stick leaned over is no gesture of the app's, so only B is taken from the game.
+    if (gyro_aim || Common::FrameWay::OnScreen()) {
+        const bool listens = (gyro_aim && gyro_aim->kiu_dodge) || Common::FrameWay::PlaysOnScreen();
+        const auto lean = last_.controls.GetStick(AnalogControl::StickL);
+        const KiuDodge::Button::Out dodge = kiu_dodge_.Update(
+            {.setting = Settings::values.vr_kiu_dodge.GetValue(),
+             .listens = listens,
+             .stick_click = frame.hand[0].stick_click || last_.controls.Get(Control::StickClickL),
+             .b = last_.controls.Get(Control::B),
+             .x = lean.x,
+             .y = lean.y});
+        if (listens) {
+            kiu_dodge_way_.Update(lean.x, lean.y);
+        } else {
+            kiu_dodge_way_ = {}; // each battle starts with the left
+        }
+        KiuDodge::g_shared.SetWay(kiu_dodge_way_);
+        if (dodge.press) {
+            KiuDodge::g_shared.Press();
+        }
+        if (dodge.take_b) {
+            last_.controls.Set(Control::B, false);
+        }
+    }
     InputCommon::FrameXr::GetPad().SetControls(last_.controls);
     const bool alt_active = FrameXr::HasAltInputSink();
     const Common::AltCore::Capabilities caps =
@@ -227,15 +287,15 @@ const MapperOutput& InputBridge::Process(const InputFrame& frame, const PanelGeo
     const bool alt_touch =
         alt_active &&
         Common::AltCore::TouchEnabled(caps, Settings::values.ds_touch_enabled.GetValue());
-    const bool pd3ds_owns_secondary =
-        !alt_active && FrameXr::PokeDaisy3ds::ShouldReplaceSecondary();
+    // The PokeDaisy Companion in the Secondary Screen's place (a 3DS or a DS game): its taps.
+    const bool companion_owns_secondary = Common::PokeDaisyCompanion::ShouldReplaceSecondary();
     for (int i = 0; i < result.event_count; ++i) {
         const TouchEvent& event = result.events[static_cast<std::size_t>(i)];
-        if (pd3ds_owns_secondary) {
+        if (companion_owns_secondary) {
             if (event.type == TouchEventType::Pressed) {
                 const float u = std::clamp(event.x / kBottomScreenWidthPx, 0.0f, 1.0f);
                 const float v = std::clamp(event.y / kBottomScreenHeightPx, 0.0f, 1.0f);
-                FrameXr::PokeDaisy3ds::OnCompanionTap(u, v);
+                Common::PokeDaisyCompanion::Tap(u, v);
             }
             continue;
         }
@@ -296,6 +356,47 @@ const MapperOutput& InputBridge::Process(const InputFrame& frame, const PanelGeo
         FrameXr::DeliverAltInput(state);
     }
     return last_;
+}
+
+// AzaharVR input: what a controller's trackpad reaches the bottom screen as: SDL's touchpad (one to
+// one) or the window's mouse (a Steam Input layout: one to one only as a Mouse Region).
+void InputBridge::LogTouchSource(const TouchpadFrame& frame, const std::string& pad_id) {
+    const auto once = [this](std::size_t what) {
+        return !std::exchange(touch_logged_[what], true);
+    };
+    if (frame.mouse.inside) {
+        const bool moved = window_mouse_seen_ && (frame.mouse.x != window_mouse_x_ ||
+                                                  frame.mouse.y != window_mouse_y_);
+        window_mouse_seen_ = true;
+        window_mouse_x_ = frame.mouse.x;
+        window_mouse_y_ = frame.mouse.y;
+        if (moved && once(0)) {
+            LOG_INFO(Frontend,
+                     "xr: touch: the window's mouse moves the pointer on the bottom screen "
+                     "(Steam Input's, or the desktop's), at {:.2f}, {:.2f} of the window",
+                     frame.mouse.x, frame.mouse.y);
+        }
+    }
+    switch (touchpad_.owner()) {
+    case TouchSource::Mouse:
+        if (once(1)) {
+            LOG_INFO(Frontend, "xr: touch: first touch by the window's mouse");
+        }
+        break;
+    case TouchSource::Pad:
+        if (once(2)) {
+            LOG_INFO(Frontend, "xr: touch: first touch by the touchpad (the right one of two) of {}",
+                     pad_id);
+        }
+        break;
+    case TouchSource::PadLeft:
+        if (once(3)) {
+            LOG_INFO(Frontend, "xr: touch: first touch by the left touchpad of {}", pad_id);
+        }
+        break;
+    default:
+        break;
+    }
 }
 
 void InputBridge::Release() {

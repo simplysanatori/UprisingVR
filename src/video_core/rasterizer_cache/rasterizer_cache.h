@@ -45,7 +45,7 @@ RasterizerCache<T>::RasterizerCache(Memory::MemorySystem& memory_,
                                     Pica::RegsInternal& regs_, RendererBase& renderer_)
     : memory{memory_}, custom_tex_manager{custom_tex_manager_}, runtime{runtime_}, regs{regs_},
       renderer{renderer_}, resolution_scale_factor{renderer.GetResolutionScaleFactor()},
-      filter{Settings::values.texture_filter.GetValue()},
+      sample_count{renderer.GetSampleCount()}, filter{Settings::values.texture_filter.GetValue()},
       dump_textures{Settings::values.dump_textures.GetValue()},
       use_custom_textures{Settings::values.custom_textures.GetValue()} {
     using TextureConfig = Pica::TexturingRegs::TextureConfig;
@@ -127,21 +127,201 @@ void RasterizerCache<T>::TickFrame() {
     }
 
     const u32 scale_factor = renderer.GetResolutionScaleFactor();
+    const u32 samples = renderer.GetSampleCount();
     const bool resolution_scale_changed = resolution_scale_factor != scale_factor;
+    const bool sample_count_changed = sample_count != samples;
     const bool use_custom_texture_changed =
         Settings::values.custom_textures.GetValue() != use_custom_textures;
 
-    if (resolution_scale_changed || use_custom_texture_changed) {
+    if (resolution_scale_changed || use_custom_texture_changed || sample_count_changed) {
         resolution_scale_factor = scale_factor;
+        sample_count = renderer.GetSampleCount();
         use_custom_textures = Settings::values.custom_textures.GetValue();
         if (use_custom_textures) {
             custom_tex_manager.FindCustomTextures();
         }
         UnregisterAll();
+        if (use_custom_texture_changed) {
+            ForgetPainted(); // AzaharVR: it was the pack's picture, or the game's
+            painted_from.clear();
+        }
         if (use_custom_texture_changed && !use_custom_textures) {
             custom_tex_manager.Unload(); // AzaharFrame memwarn: their memory back at once
         }
     }
+    PaintAgain(); // AzaharVR
+    TakePainted();
+}
+
+template <class T>
+void RasterizerCache<T>::PaintAgain() {
+    const Painted::Painter* const now = Painted::g_painter.load(std::memory_order_acquire);
+    const u32 again = Painted::g_again.load(std::memory_order_acquire);
+    if (now == painter && again == painted_again) {
+        return;
+    }
+    const Painted::Painter* const before = std::exchange(painter, now);
+    painted_again = again;
+    if (now != before) {
+        painted_from.clear();
+    }
+    DropTextures([&](const Painted::Texture& t, const Surface&) {
+        return (now && now->wants(t)) || (before && before->wants(t));
+    });
+    ForgetPainted();
+}
+
+template <class T>
+template <typename Func>
+void RasterizerCache<T>::DropTextures(Func&& which) {
+    std::vector<SurfaceId> loaded;
+    for (const auto& [page, surfaces] : page_table) {
+        for (const SurfaceId id : surfaces) {
+            const Surface& s = slot_surfaces[id];
+            const Painted::Texture t{s.addr, s.width, s.height, static_cast<u32>(s.pixel_format)};
+            if (False(s.flags & SurfaceFlagBits::RenderTarget) && s.type != SurfaceType::Fill &&
+                which(t, s) && std::find(loaded.begin(), loaded.end(), id) == loaded.end()) {
+                loaded.push_back(id);
+            }
+        }
+    }
+    for (const SurfaceId id : loaded) {
+        FlushRegion(slot_surfaces[id].addr, slot_surfaces[id].size, id);
+        UnregisterSurface(id);
+    }
+}
+
+template <class T>
+void RasterizerCache<T>::ForgetPainted() {
+    painted_later.reset();
+    painting.clear();
+    for (auto& [hash, old] : painted) {
+        if (old.texture) {
+            old.texture->Drop(); // `data = {}` would keep its room
+            painted_before.push_back(std::move(old));
+        }
+    }
+    painted.clear();
+}
+
+/// AzaharVR: what is painted on, rows from the top: the pack's picture (`picture`, rows as they are
+/// uploaded), or `game`'s if it has none. Empty: the pack's shows as it is, with the game's
+/// buttons.
+inline Painted::Picture UnderPainted(const Painted::Picture& game,
+                                     CustomTexManager::PackPicture pack, Painted::Picture picture) {
+    if (pack == CustomTexManager::PackPicture::None) {
+        return game;
+    }
+    if (pack == CustomTexManager::PackPicture::Closed || picture.width % game.width != 0 ||
+        picture.height % game.height != 0) {
+        return {};
+    }
+    Painted::TurnRows(picture);
+    return picture;
+}
+
+template <class T>
+void RasterizerCache<T>::PaintLater(const Painted::Texture& guest, u64 hash,
+                                    Painted::Picture&& game, CustomTexManager::PackFile&& file) {
+    if (!painted_later) {
+        painted_later = std::make_shared<PaintedLater>();
+    }
+    painting.insert(hash);
+    auto paint = painter->later(guest, game);
+    custom_tex_manager.QueueWork([to = std::weak_ptr{painted_later}, guest, hash,
+                                  game = std::move(game), file = std::move(file),
+                                  manager = &custom_tex_manager, ready = painter->ready,
+                                  paint = std::move(paint)]() mutable {
+        if (to.expired()) {
+            return;
+        }
+        Painted::Picture under;
+        const auto pack = manager->ReadPicture(file, under.width, under.height, under.rgba);
+        typename PaintedLater::Done done{guest, hash, {std::move(game), {}}, {}};
+        done.from.under = UnderPainted(done.from.game, pack, std::move(under));
+        if (!done.from.under.rgba.empty()) {
+            ready(guest, done.from.under);
+            done.picture = done.from.under;
+            if (paint(done.picture)) {
+                Painted::TurnRows(done.picture);
+            } else {
+                done.picture = {};
+            }
+        }
+        if (const auto still = to.lock()) {
+            std::scoped_lock lock{still->mutex};
+            still->done.push_back(std::move(done));
+        }
+    });
+}
+
+template <class T>
+void RasterizerCache<T>::TakePainted() {
+    if (!painted_later) {
+        return;
+    }
+    typename PaintedLater::Done done;
+    {
+        std::scoped_lock lock{painted_later->mutex};
+        if (painted_later->done.empty()) {
+            return;
+        }
+        done = std::move(painted_later->done.front());
+        painted_later->done.erase(painted_later->done.begin());
+    }
+    painting.erase(done.hash);
+    if (painted.contains(done.hash)) {
+        return; // it was painted here meanwhile
+    }
+    painted_from.insert_or_assign(done.hash, std::move(done.from));
+    if (!painted.emplace(done.hash, MakePainted(done.hash, std::move(done.picture)))
+             .first->second.material) {
+        return; // the pack's, or the game's own, shows and stays
+    }
+    DropTextures([&](const Painted::Texture& t, const Surface& s) {
+        if (t.width != done.guest.width || t.height != done.guest.height ||
+            t.format != done.guest.format) {
+            return false;
+        }
+        const SurfaceInterval level = s.LevelInterval(0);
+        const u32 size = static_cast<u32>(boost::icl::length(level));
+        MemoryRef bytes = memory.GetPhysicalRef(s.addr);
+        return bytes && bytes.GetSize() >= size &&
+               CustomTexManager::NewHash(bytes.GetWriteBytes(size)) == done.hash;
+    });
+}
+
+template <class T>
+auto RasterizerCache<T>::MakePainted(u64 hash, Painted::Picture&& picture) -> PaintedTexture {
+    PaintedTexture made;
+    if (picture.rgba.empty() ||
+        picture.rgba.size() != std::size_t{4} * picture.width * picture.height) {
+        return made;
+    }
+    made.texture =
+        custom_tex_manager.MakeTexture(picture.width, picture.height, std::move(picture.rgba));
+    made.material = std::make_unique<Material>();
+    made.material->hash = hash;
+    made.material->AddMapTexture(made.texture.get());
+    made.material->LoadFromDisk(false); // it's there: only the sizes are taken over
+    return made;
+}
+
+template <class T>
+bool RasterizerCache<T>::IsPainted(const Surface& surface) const {
+    return surface.IsCustom() &&
+           std::any_of(painted.begin(), painted.end(), [&surface](const auto& p) {
+               return p.second.material && p.second.material.get() == surface.material;
+           });
+}
+
+template <class T>
+void RasterizerCache<T>::SentenceSurface(SurfaceId surface_id) {
+    sentenced.push_back({
+        .surface_id = surface_id,
+        .resource_tick = runtime.GetResourceTick(),
+        .frame = renderer.GetCurrentFrame(),
+    });
 }
 
 template <class T>
@@ -153,18 +333,20 @@ void RasterizerCache<T>::RunGarbageCollector(bool free_all) {
     const bool all = sentenced.size() > kMost || free_all;
     const auto start = std::chrono::steady_clock::now();
     const u64 resource_free_tick = runtime.GetResourceFreeTick();
+    const u64 current_frame = renderer.GetCurrentFrame();
     for (auto it = sentenced.begin(); it != sentenced.end();) {
-        const auto [surface_id, resource_last_used_tick] = *it;
         // Tick-values less than or equal to the current resource-tick are possibly still in-use.
         // Tick-values larger than the current resource-tick are not being utilized anymore and can
         // be safely deleted.
-        if (resource_free_tick <= resource_last_used_tick) {
-            // Resource is still in-use, skip deletion
+        const bool in_use = resource_free_tick <= it->resource_tick;
+        // Keep recently sentenced surfaces for a few frames. AzaharFrame: not when all are to go.
+        const bool recyclable = !all && current_frame < it->frame + RECYCLE_FRAMES;
+        if (in_use || recyclable) {
             it++;
             continue;
         }
-        RemoveFramebuffers(surface_id);
-        slot_surfaces.erase(surface_id);
+        RemoveFramebuffers(it->surface_id);
+        slot_surfaces.erase(it->surface_id);
         it = sentenced.erase(it);
         if (!all && std::chrono::steady_clock::now() - start >= kBudget) {
             break;
@@ -200,7 +382,7 @@ void RasterizerCache<T>::RemoveTextureCubeFace(SurfaceId surface_id) {
         }
         if (std::none_of(cube.face_ids.begin(), cube.face_ids.end(),
                          [](SurfaceId id) { return id; })) {
-            sentenced.emplace_back(cube.surface_id, runtime.GetResourceTick());
+            SentenceSurface(cube.surface_id);
             it = texture_cube_cache.erase(it);
         } else {
             it++;
@@ -340,6 +522,7 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
                                                          : config.output_height.Value();
     dst_params.is_tiled = config.input_linear != config.dont_swizzle;
     dst_params.pixel_format = PixelFormatFromGPUPixelFormat(config.output_format);
+    dst_params.sample_count = sample_count;
     dst_params.UpdateParams();
 
     // Using flip_vertically alongside crop_input_lines produces skewed output on hardware.
@@ -380,6 +563,7 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
     }
 
     dst_params.res_scale = slot_surfaces[src_surface_id].res_scale;
+    dst_params.sample_count = slot_surfaces[src_surface_id].sample_count;
 
     const auto [dst_surface_id, dst_rect] =
         GetSurfaceSubRect(dst_params, ScaleMatch::Upscale, false);
@@ -604,6 +788,7 @@ void RasterizerCache<T>::MakeSkyMask(const SurfaceParams& src_params, SurfaceId 
                         runtime.GetTrueStereo().LayersUsed(color);
                         if (live_depth) {
                             runtime.GetTrueStereo().DepthUsed(*live_depth);
+                            live_depth->depth_shown = true;
                         } else {
                             runtime.GetTrueStereo().DepthUsedForAddr(pair->depth_addr);
                         }
@@ -670,6 +855,7 @@ void RasterizerCache<T>::MakeSkyMask(const SurfaceParams& src_params, SurfaceId 
                             dst.GetScaledWidth(), dst.GetScaledHeight(), blit.dst_rect);
                         if (live_depth) {
                             stereo.DepthUsed(*live_depth);
+                            live_depth->depth_shown = true;
                         } else {
                             stereo.DepthUsedForAddr(pair->depth_addr);
                         }
@@ -829,6 +1015,7 @@ void RasterizerCache<T>::CopySurface(Surface& src_surface, Surface& dst_surface,
             dst_surface.sky_clear_depth = clear.value.depth;
             dst_surface.depth_draws_w = 0;
             dst_surface.depth_draws_z = 0;
+            dst_surface.depth_shown = false;
         }
         runtime.ClearTexture(dst_surface, clear);
         return;
@@ -836,8 +1023,10 @@ void RasterizerCache<T>::CopySurface(Surface& src_surface, Surface& dst_surface,
 
     const u32 src_scale = src_surface.res_scale;
     const u32 dst_scale = dst_surface.res_scale;
-    if (src_scale > dst_scale) {
-        dst_surface.ScaleUp(src_scale);
+    const u32 src_sample_count = src_surface.sample_count;
+    const u32 dst_sample_count = dst_surface.sample_count;
+    if ((src_scale > dst_scale) || (src_sample_count > dst_sample_count)) {
+        dst_surface.ScaleUp(src_scale, src_sample_count);
     }
 
     const auto src_rect = src_surface.GetScaledSubRect(subrect_params);
@@ -906,6 +1095,7 @@ typename RasterizerCache<T>::SurfaceRect_Tuple RasterizerCache<T>::GetSurfaceSub
         if (surface_id) {
             SurfaceParams new_params = slot_surfaces[surface_id];
             new_params.res_scale = params.res_scale;
+            new_params.sample_count = params.sample_count;
 
             surface_id = CreateSurface(new_params, create_initial_flags);
             RegisterSurface(surface_id);
@@ -988,7 +1178,7 @@ SurfaceId RasterizerCache<T>::GetTextureSurface(const Pica::Texture::TextureInfo
         SurfaceId tmp_surface_id = CreateSurface(params, initial_flags);
         Surface& src_surface = slot_surfaces[src_surface_id];
         Surface& tmp_surface = slot_surfaces[tmp_surface_id];
-        sentenced.emplace_back(tmp_surface_id, runtime.GetResourceTick());
+        SentenceSurface(tmp_surface_id);
 
         const TextureBlit blit = {
             .src_level = src_surface.LevelOf(params.addr),
@@ -1113,6 +1303,7 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
     SurfaceParams color_params;
     color_params.is_tiled = true;
     color_params.res_scale = resolution_scale_factor;
+    color_params.sample_count = sample_count;
     color_params.width = config.GetWidth();
     color_params.height = config.GetHeight();
     SurfaceParams depth_params = color_params;
@@ -1277,12 +1468,16 @@ SurfaceId RasterizerCache<T>::FindMatch(const SurfaceParams& params, ScaleMatch 
     SurfaceId match_id{};
     bool match_valid = false;
     u32 match_scale = 0;
+    u8 match_sample_count = 0;
     SurfaceInterval match_interval{};
 
     ForEachSurfaceInRegion(params.addr, params.size, [&](SurfaceId surface_id, Surface& surface) {
         const bool res_scale_matched = match_scale_type == ScaleMatch::Exact
                                            ? (params.res_scale == surface.res_scale)
                                            : (params.res_scale <= surface.res_scale);
+        const bool sample_count_matched = match_scale_type == ScaleMatch::Exact
+                                              ? (params.sample_count == surface.sample_count)
+                                              : (params.sample_count <= surface.sample_count);
         const bool is_valid =
             True(find_flags & MatchFlags::Copy)
                 ? true
@@ -1302,11 +1497,16 @@ SurfaceId RasterizerCache<T>::FindMatch(const SurfaceParams& params, ScaleMatch 
                 surface.type != SurfaceType::Fill)
                 return;
 
+            if (!sample_count_matched && match_scale_type != ScaleMatch::Ignore &&
+                surface.type != SurfaceType::Fill)
+                return;
+
             // Found a match, update only if this is better than the previous one
             auto UpdateMatch = [&] {
                 match_id = surface_id;
                 match_valid = is_valid;
                 match_scale = surface.res_scale;
+                match_sample_count = surface.sample_count;
                 match_interval = surface_interval;
             };
 
@@ -1314,6 +1514,13 @@ SurfaceId RasterizerCache<T>::FindMatch(const SurfaceParams& params, ScaleMatch 
                 UpdateMatch();
                 return;
             } else if (surface.res_scale < match_scale) {
+                return;
+            }
+
+            if (surface.sample_count > match_sample_count) {
+                UpdateMatch();
+                return;
+            } else if (surface.sample_count < match_sample_count) {
                 return;
             }
 
@@ -1453,6 +1660,10 @@ void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
             const GpuPasses::ReadbackTally::Scope why{"validate"}; // AzaharFrame gpumerge
             FlushRegion(params.addr, params.size);
         }
+        if (painter && UploadPaintedSurface(surface_id, interval)) { // AzaharVR
+            notify_validated(params.GetInterval());
+            continue;
+        }
         if (!use_custom_textures || !UploadCustomSurface(surface_id, interval)) {
             UploadSurface(slot_surfaces[surface_id], interval);
         }
@@ -1517,6 +1728,108 @@ u64 RasterizerCache<T>::ComputeHash(const SurfaceParams& load_info, std::span<u8
     } else {
         return CustomTexManager::NewHash(upload_data); // AzaharFrame kiuguns: one definition
     }
+}
+
+template <class T>
+bool RasterizerCache<T>::UploadPaintedSurface(SurfaceId surface_id, SurfaceInterval interval) {
+    const Painted::Texture guest = [&] {
+        const Surface& s = slot_surfaces[surface_id];
+        const bool can = s.texture_type == TextureType::Texture2D && s.is_tiled &&
+                         False(s.flags & SurfaceFlagBits::RenderTarget);
+        return can ? Painted::Texture{s.addr, s.width, s.height, static_cast<u32>(s.pixel_format)}
+                   : Painted::Texture{};
+    }();
+    if (guest.width == 0 || !painter->wants(guest)) {
+        return false;
+    }
+    // Whatever part of it is new: it's painted as a whole.
+    const SurfaceInterval whole = slot_surfaces[surface_id].LevelInterval(0);
+    if (boost::icl::first(interval) >= boost::icl::last_next(whole)) {
+        return IsPainted(slot_surfaces[surface_id]); // its other levels are made from the first
+    }
+    if (interval != whole) {
+        FlushRegion(boost::icl::first(whole), static_cast<u32>(boost::icl::length(whole)));
+    }
+    Surface& surface = slot_surfaces[surface_id];
+    const SurfaceParams load_info = surface.FromInterval(whole);
+    MemoryRef source_ptr = memory.GetPhysicalRef(load_info.addr);
+    if (!source_ptr) [[unlikely]] {
+        return false;
+    }
+    const auto upload_data = source_ptr.GetWriteBytes(load_info.end - load_info.addr);
+    const u64 hash = CustomTexManager::NewHash(upload_data);
+    const bool was_painted = IsPainted(surface);
+    if (!was_painted && painting.contains(hash)) {
+        return false; // a worker has it: TakePainted
+    }
+    auto it = painted.find(hash);
+    if (it == painted.end() || (was_painted && !it->second.material)) {
+        auto from = painted_from.find(hash);
+        if (from == painted_from.end()) {
+            Painted::Picture game{guest.width, guest.height, {}};
+            game.rgba.resize(std::size_t{4} * guest.width * guest.height);
+            // The formats that aren't a colour buffer's have no decoder of their own with
+            // `convert`.
+            DecodeTexture(load_info, load_info.addr, load_info.end, upload_data, game.rgba,
+                          surface.type == SurfaceType::Color);
+            Painted::TurnRows(game);
+            const bool known = painter->knows(guest, game);
+            if (!known && !was_painted) {
+                painted.insert_or_assign(hash, PaintedTexture{});
+                return false;
+            }
+            const u64 pack_hash = use_custom_textures ? ComputeHash(load_info, upload_data) : 0;
+            // A file to read and decode takes long: not on this thread. But one that shows what was
+            // painted has to show the new one now.
+            if (use_custom_textures && painter->later && !was_painted) {
+                if (auto file = custom_tex_manager.FileOf(pack_hash)) {
+                    PaintLater(guest, hash, std::move(game), std::move(*file));
+                    return false;
+                }
+            }
+            Painted::Picture picture;
+            const auto pack = use_custom_textures
+                                  ? custom_tex_manager.CopyPicture(pack_hash, picture.width,
+                                                                   picture.height, picture.rgba)
+                                  : CustomTexManager::PackPicture::None;
+            picture = UnderPainted(game, pack, std::move(picture));
+            if (known && !picture.rgba.empty()) {
+                painter->ready(guest, picture);
+            }
+            from =
+                painted_from.emplace(hash, PaintedFrom{std::move(game), std::move(picture)}).first;
+        }
+        Painted::Picture picture = from->second.under;
+        // A surface that shows what was painted before shows this too, painted on or not.
+        if (picture.rgba.empty() ||
+            !(painter->paint(guest, from->second.game, picture) || was_painted)) {
+            picture = {};
+        }
+        Painted::TurnRows(picture);
+        it = painted.insert_or_assign(hash, MakePainted(hash, std::move(picture))).first;
+    }
+    Material* const material = it->second.material.get();
+    if (!material || !material->IsDecoded()) {
+        return false;
+    }
+    // As for a pack's texture (UploadCustomSurface).
+    surface.flags |= SurfaceFlagBits::Custom;
+    if (!surface.IsCustom() || surface.material != material) {
+        SurfaceBase replacement{surface};
+        replacement.res_scale = 1;
+        const SurfaceId old_id =
+            slot_surfaces.swap_and_insert(surface_id, runtime, replacement, material);
+        Surface& replaced = slot_surfaces[old_id];
+        replaced.flags &= ~SurfaceFlagBits::Registered;
+        if (!replaced.IsCustom()) {
+            replaced.flags &= ~SurfaceFlagBits::Custom;
+        }
+        SentenceSurface(old_id);
+    }
+    Surface& custom_surface = slot_surfaces[surface_id];
+    custom_surface.UploadCustom(material, 0);
+    runtime.GenerateMipmaps(custom_surface);
+    return true;
 }
 
 template <class T>
@@ -1589,6 +1902,11 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
             return false;
         }
 
+        // AzaharVR: queued before the app had a painter: it has painted on this one since
+        if (IsPainted(target)) {
+            return false;
+        }
+
         // Guest pixels can change without a new surface. Drop the material when they no longer
         // match the hash captured at queue time
         MemoryRef source_ptr = memory.GetPhysicalRef(load_info.addr);
@@ -1648,7 +1966,7 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
             if (!replaced.IsCustom()) {
                 replaced.flags &= ~SurfaceFlagBits::Custom;
             }
-            sentenced.emplace_back(old_id, runtime.GetResourceTick());
+            SentenceSurface(old_id);
         }
 
         // swap_and_insert can grow slot_surfaces, so the reference above may be dangling
@@ -1791,8 +2109,9 @@ SurfaceRegions RasterizerCache<T>::ValidateByRestride(SurfaceId surface_id,
 
     Surface& source = slot_surfaces[source_id];
     Surface& surface = slot_surfaces[surface_id];
-    if (source.res_scale > surface.res_scale) {
-        surface.ScaleUp(source.res_scale);
+    if (source.res_scale > surface.res_scale || source.sample_count > surface.sample_count) {
+        surface.ScaleUp(std::max(source.res_scale, surface.res_scale),
+                        std::max(source.sample_count, surface.sample_count));
     }
 
     const u32 rows = surface.is_tiled ? 8 : 1;
@@ -1849,8 +2168,9 @@ bool RasterizerCache<T>::ValidateByReinterpretation(Surface& surface, SurfacePar
             return false;
         }
         const u32 res_scale = src_surface.res_scale;
-        if (res_scale > surface.res_scale) {
-            surface.ScaleUp(res_scale);
+        const u8 sample_count = src_surface.sample_count;
+        if ((res_scale > surface.res_scale) || (sample_count > surface.sample_count)) {
+            surface.ScaleUp(res_scale, sample_count);
         }
         const PAddr addr = boost::icl::lower(interval);
         const SurfaceParams copy_params = surface.FromInterval(copy_interval);
@@ -2040,29 +2360,42 @@ template <class T>
 SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
                                             const SurfaceFlagBits& initial_flags) {
     const SurfaceId surface_id = [&] {
-        const u64 resource_free_tick = runtime.GetResourceFreeTick();
+        const u64 resource_recycle_tick = runtime.GetResourceRecycleTick();
         // Try to find a matching texture in the deletion queue
-        const auto it = std::find_if(sentenced.begin(), sentenced.end(), [&](const auto& pair) {
-            return (slot_surfaces[pair.first] == params) &&
-                   // Only recycle the texture if its resolution scale is equal or less than the
-                   // incoming texture
-                   (slot_surfaces[pair.first].res_scale <= params.res_scale) &&
-                   // Only recycle the texture if the texture runtime is completely done with it
-                   (resource_free_tick > pair.second);
+        const auto it = std::find_if(sentenced.begin(), sentenced.end(), [&](const auto& entry) {
+            const Surface& surface = slot_surfaces[entry.surface_id];
+            return
+                // Only recycle the texture if:
+                // The texture-runtime allows it to be reused
+                (resource_recycle_tick > entry.resource_tick)
+                // The surface parameters match the incoming texture
+                && (surface == params)
+                // Its resolution scale is equal or less than the incoming texture
+                && (surface.res_scale <= params.res_scale)
+                // Its sample count is equal or less than the incoming texture
+                && (surface.sample_count <= params.sample_count);
         });
         // If a matching texture was found in the deletion queue, recycle it.
         if (it != sentenced.end()) {
-            const SurfaceId surface_id = it->first;
+            const SurfaceId surface_id = it->surface_id;
             sentenced.erase(it);
+            // AzaharVR: a new use: what was noted about the old contents goes (the 3D features'
+            // depth records, and that it was a render target, which keeps custom textures off it).
+            Surface& recycled = slot_surfaces[surface_id];
+            recycled.sky_clear_depth = 1.0f;
+            recycled.depth_draws_w = 0;
+            recycled.depth_draws_z = 0;
+            recycled.depth_shown = false;
+            recycled.flags &= ~SurfaceFlagBits::RenderTarget;
             return surface_id;
         }
         return slot_surfaces.insert(runtime, params, initial_flags);
     }();
     Surface& surface = slot_surfaces[surface_id];
-    if (params.res_scale > surface.res_scale) {
+    if ((params.res_scale > surface.res_scale) || (params.sample_count > surface.sample_count)) {
         // Texture is going to be upscaled, remove any previous framebuffer references
         RemoveFramebuffers(surface_id);
-        surface.ScaleUp(params.res_scale);
+        surface.ScaleUp(params.res_scale, params.sample_count);
     }
     surface.MarkInvalid(surface.GetInterval());
     return surface_id;
@@ -2133,7 +2466,7 @@ void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
 
     if (surface.type != SurfaceType::Fill) {
         RemoveTextureCubeFace(surface_id);
-        sentenced.emplace_back(surface_id, runtime.GetResourceTick());
+        SentenceSurface(surface_id);
         return;
     }
 

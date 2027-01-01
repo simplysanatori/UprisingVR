@@ -1813,3 +1813,195 @@ TEST_CASE("FrameXr mapper: the reticle's controller has no pointer dot", "[frame
         REQUIRE(out.cursor.hand == Hand::Right);
     }
 }
+
+// AzaharVR scframe: a Steam Controller's trigger and back buttons (gamepads.h AddPadToFrame).
+TEST_CASE("FrameXr mapper: a Steam Controller's trigger is ZL/ZR, never a touch", "[frame_xr]") {
+    Runner runner;
+    InputFrame frame = IdleFrame();
+    SECTION("with the Frame controllers asleep (not tracked)") {
+        frame.hand[0].active = false;
+        frame.hand[1].active = false;
+        frame.hand[0].pad_trigger = 1.0f;
+        MapperOutput out = runner.Step(frame);
+        REQUIRE(out.controls.Get(Control::TriggerL));
+        frame.hand[0].pad_trigger = 0.0f;
+        out = runner.Step(frame);
+        REQUIRE_FALSE(out.controls.Get(Control::TriggerL));
+    }
+    SECTION("with the Frame's beam on the bottom screen") {
+        Point(frame, Hand::Right, kOnBottomCentre);
+        runner.Step(frame);
+        frame.hand[1].pad_trigger = 1.0f;
+        const MapperOutput out = runner.Step(frame);
+        REQUIRE(out.controls.Get(Control::TriggerR));
+        REQUIRE(out.touch_event_count == 0);
+    }
+    SECTION("View, then its Right Trigger, is fast forward") {
+        frame.view = true;
+        runner.Step(frame);
+        frame.hand[1].pad_trigger = 1.0f;
+        MapperOutput out = runner.Step(frame);
+        REQUIRE_FALSE(out.controls.Get(Control::TriggerR));
+        frame.hand[1].pad_trigger = 0.0f;
+        out = runner.Step(frame);
+        REQUIRE(out.commands.toggle_fast_forward);
+    }
+}
+
+TEST_CASE("FrameXr mapper: a Steam Controller's back button grips but grabs nothing",
+          "[frame_xr]") {
+    Runner runner;
+    InputFrame frame = IdleFrame();
+    Point(frame, Hand::Right, Vec3f{0.5f, 0.2f, -2.0f}); // the Frame's beam on the top screen
+    frame.hand[1].grip = 1.0f;
+    frame.hand[1].grip_from_pad = true;
+    const MapperOutput out = runner.Step(frame);
+    REQUIRE(out.controls.Get(Control::GripR));
+    REQUIRE_FALSE(out.commands.top_drag_active);
+}
+
+// AzaharVR: PanelGeometry::top_dot, a page in Angel's Aim.
+TEST_CASE("FrameXr mapper: a page's top screen has the dot when nothing to touch is pointed at",
+          "[frame_xr]") {
+    Runner runner;
+    InputFrame frame = IdleFrame();
+    Point(frame, Hand::Right, {0.0f, 0.0f, -2.0f});
+    CHECK_FALSE(runner.Step(frame).cursor.visible); // as in Azahar VR
+    runner.panels.top_dot = true;
+    MapperOutput out = runner.Step(frame);
+    REQUIRE(out.cursor.visible);
+    CHECK(out.cursor.panel == Panel::Top);
+    CHECK(out.cursor.hand == Hand::Right);
+    // The other hand on the bottom screen has it, whichever pulled last.
+    frame.hand[1].trigger = 1.0f;
+    out = runner.Step(frame);
+    CHECK(out.controls.Get(Control::TriggerR)); // the pull is the game's, as before
+    CHECK(out.touch_event_count == 0);
+    frame.hand[1].trigger = 0.0f;
+    runner.Step(frame);
+    Point(frame, Hand::Left, runner.panels.bottom.pose.position);
+    out = runner.Step(frame);
+    CHECK(out.cursor.panel == Panel::Bottom);
+    CHECK(out.cursor.hand == Hand::Left);
+    frame.hand[0].active = false;
+    frame.hand[1].aim_locked = true; // a battle's aim
+    CHECK_FALSE(runner.Step(frame).cursor.visible);
+}
+
+// AzaharVR: the bottom screen's parts in the top one's picture (PanelGeometry::top_touch).
+TEST_CASE("FrameXr mapper: a pull on a part in the top screen's picture is a touch", "[frame_xr]") {
+    Runner runner;
+    runner.panels.bottom.visible = false;
+    // The left half is a part, wherever it is held; the right half is none.
+    runner.panels.top_touch = [](float& u, float& v, bool held) {
+        if (!held && u >= 0.5f) {
+            return false;
+        }
+        u = std::min(u, 0.75f);
+        v = 0.25f;
+        return true;
+    };
+    InputFrame frame = IdleFrame();
+    Point(frame, Hand::Right, {-0.2f, 0.0f, -2.0f});
+    MapperOutput out = runner.Step(frame);
+    CHECK(out.cursor.visible);
+    CHECK(out.cursor.panel == Panel::Top);
+    CHECK(out.touch_event_count == 0);
+
+    frame.hand[1].trigger = 1.0f;
+    out = runner.Step(frame);
+    REQUIRE(CountTouch(out, TouchEventType::Pressed) == 1);
+    CHECK(out.touch_events[0].y == Approx(60.0f));
+    CHECK_FALSE(out.controls.Get(Control::TriggerR));
+
+    Point(frame, Hand::Right, {0.3f, 0.0f, -2.0f}); // off the part, held
+    out = runner.Step(frame);
+    CHECK(CountTouch(out, TouchEventType::Moved) == 1);
+    CHECK_FALSE(out.controls.Get(Control::TriggerR));
+    frame.hand[1].trigger = 0.0f;
+    CHECK(CountTouch(runner.Step(frame), TouchEventType::Released) == 1);
+
+    // Beside the parts: in a battle it is the game's button, in a menu nothing.
+    frame.hand[1].trigger = 1.0f;
+    out = runner.Step(frame);
+    CHECK(out.touch_event_count == 0);
+    CHECK(out.controls.Get(Control::TriggerR));
+    frame.hand[1].trigger = 0.0f;
+    runner.Step(frame);
+    runner.panels.pulls_only_touch = true;
+    frame.hand[1].trigger = 1.0f;
+    out = runner.Step(frame);
+    CHECK(out.touch_event_count == 0);
+    CHECK_FALSE(out.controls.Get(Control::TriggerR));
+    frame.hand[1].trigger = 0.0f;
+    runner.Step(frame);
+
+    // Held on as the menu goes and the battle has the aim again, the pull is no shot.
+    Point(frame, Hand::Right, {-0.2f, 0.0f, -2.0f});
+    frame.hand[1].trigger = 1.0f;
+    REQUIRE(CountTouch(runner.Step(frame), TouchEventType::Pressed) == 1);
+    runner.panels.pulls_only_touch = false;
+    frame.hand[1].aim_locked = true; // the battle has the aim again
+    for (int i = 0; i < 20; i++) {
+        CHECK_FALSE(runner.Step(frame).controls.Get(Control::TriggerR));
+    }
+    frame.hand[1].trigger = 0.0f;
+    CHECK(CountTouch(runner.Step(frame), TouchEventType::Released) == 1);
+    frame.hand[1].trigger = 1.0f;
+    CHECK(runner.Step(frame).controls.Get(Control::TriggerR));
+    frame.hand[1].trigger = 0.0f;
+    frame.hand[1].aim_locked = false;
+    runner.Step(frame);
+    runner.panels.pulls_only_touch = true;
+
+    // Pointing alone asks what is there, in a menu too: that is how a part is outlined.
+    static int asked = 0;
+    runner.panels.top_touch = [](float&, float&, bool held) {
+        asked += held ? 0 : 1;
+        return false;
+    };
+    out = runner.Step(frame);
+    CHECK(asked > 0);
+    CHECK(out.cursor.visible);
+    CHECK(out.touch_event_count == 0);
+}
+
+// AzaharVR: the bottom screen's quad with its parts elsewhere (PanelGeometry::bottom_touch).
+TEST_CASE("FrameXr mapper: a part that floats is touched where it is drawn", "[frame_xr]") {
+    Runner runner;
+    runner.panels.top.visible = false;
+    static int asked = 0;
+    // The left half is a part, wherever it is held; the right half is none.
+    runner.panels.bottom_touch = [](float& u, float& v, bool held) {
+        asked += held ? 0 : 1;
+        if (!held && u >= 0.5f) {
+            return false;
+        }
+        u = 0.75f;
+        v = 0.25f;
+        return true;
+    };
+    const Vec3f middle = runner.panels.bottom.pose.position;
+    const float aside = 0.25f * runner.panels.bottom.width_m;
+    InputFrame frame = IdleFrame();
+    Point(frame, Hand::Right, {middle.x - aside, middle.y, middle.z});
+    MapperOutput out = runner.Step(frame);
+    CHECK(out.cursor.visible);
+    CHECK(out.cursor.panel == Panel::Bottom);
+    CHECK(asked > 0); // pointing alone outlines it
+    frame.hand[1].trigger = 1.0f;
+    out = runner.Step(frame);
+    REQUIRE(CountTouch(out, TouchEventType::Pressed) == 1);
+    CHECK(out.touch_events[0].x == Approx(240.0f));
+    CHECK(out.touch_events[0].y == Approx(60.0f));
+    frame.hand[1].trigger = 0.0f;
+    CHECK(CountTouch(runner.Step(frame), TouchEventType::Released) == 1);
+
+    // Beside the parts the dot is there, and a pull is neither a touch nor a button.
+    Point(frame, Hand::Right, {middle.x + aside, middle.y, middle.z});
+    CHECK(runner.Step(frame).cursor.visible);
+    frame.hand[1].trigger = 1.0f;
+    out = runner.Step(frame);
+    CHECK(out.touch_event_count == 0);
+    CHECK_FALSE(out.controls.Get(Control::TriggerR));
+}

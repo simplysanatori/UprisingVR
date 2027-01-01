@@ -150,6 +150,9 @@ public:
     explicit Module(Core::System& system);
     ~Module();
     void ReloadCameraDevices();
+    /// AzaharVR: as ReloadCameraDevices, for every camera that runs: that one is taken by the first
+    /// that asks for a picture, and a game can have both outer ones on.
+    void ReloadEachCamera();
 
     class Interface : public ServiceFramework<Interface> {
     public:
@@ -758,6 +761,7 @@ private:
     Core::TimingEventType* completion_event_callback;
     Core::TimingEventType* vsync_interrupt_event_callback;
     std::atomic<bool> is_camera_reload_pending{false};
+    std::atomic<u8> cameras_to_reload{0}; ///< AzaharVR: a bit for each
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int file_version);

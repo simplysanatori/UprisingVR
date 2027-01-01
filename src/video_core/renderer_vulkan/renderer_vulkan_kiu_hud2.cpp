@@ -20,20 +20,25 @@ namespace Vulkan {
 
 namespace K2 = VideoCore::KiuHud2;
 
+void RendererVulkan::KiuHud2Pass() {
+    if (kiu_hud2_pass && kiu_hud2_generation == xr_target_generation) {
+        return;
+    }
+    const auto format = static_cast<vk::Format>(VideoCore::GetXrScreenSink()->SwapchainFormat());
+    kiu_hud2_generation = xr_target_generation;
+    scheduler.Finish(); // the old ones may be in use
+    kiu_hud2_pass = std::make_unique<KiuTalkPass>(
+        instance, xr_target->RenderPass(), *present_pipeline_layout,
+        format == vk::Format::eR8G8B8A8Srgb || format == vk::Format::eB8G8R8A8Srgb);
+}
+
 /// Outside the pass: the sprites' textures may be uploaded here.
 void RendererVulkan::PrepareKiuHud2() {
     kiu_hud2_sets.clear();
     if (!K2::g_live.part.load(std::memory_order_relaxed)) {
         return;
     }
-    const auto format = static_cast<vk::Format>(VideoCore::GetXrScreenSink()->SwapchainFormat());
-    if (!kiu_hud2_pass || kiu_hud2_generation != xr_target_generation) {
-        kiu_hud2_generation = xr_target_generation;
-        scheduler.Finish(); // the old ones may be in use
-        kiu_hud2_pass = std::make_unique<KiuTalkPass>(
-            instance, xr_target->RenderPass(), *present_pipeline_layout,
-            format == vk::Format::eR8G8B8A8Srgb || format == vk::Format::eB8G8R8A8Srgb);
-    }
+    KiuHud2Pass();
     if (!K2::g_live.shown.load(std::memory_order_relaxed)) {
         return;
     }
@@ -76,6 +81,12 @@ void RendererVulkan::DrawKiuHud2(u32 width, u32 height, vk::DescriptorSet pictur
         };
         cmdbuf.clearAttachments(clear, rect);
     });
+    DrawKiuHud2Pieces(0.0f, static_cast<float>(part.y), static_cast<float>(part.width),
+                      static_cast<float>(part.height));
+}
+
+/// In a pass of the XR images', the part there (pixels).
+void RendererVulkan::DrawKiuHud2Pieces(float part_x, float part_y, float pw, float ph) {
     if (!K2::g_live.shown.load(std::memory_order_relaxed) || !kiu_hud2_pass ||
         kiu_hud2_sets.empty()) {
         return;
@@ -87,12 +98,23 @@ void RendererVulkan::DrawKiuHud2(u32 width, u32 height, vk::DescriptorSet pictur
     }
     const KiuHud2Draws& draws = rasterizer.KiuHud2();
     const auto& sprites = draws.Sprites();
-    const float pw = static_cast<float>(part.width), ph = static_cast<float>(part.height);
     const float opacity = std::clamp(layout.opacity, 0.0f, 1.0f);
 
+    const auto within = [&](const K2::Box& box) {
+        const s32 left = std::max(static_cast<s32>(std::floor(part_x + box.x0 * pw)), 0);
+        const s32 top = std::max(static_cast<s32>(std::floor(part_y + box.y0 * ph)), 0);
+        const s32 right = static_cast<s32>(std::ceil(part_x + box.x1 * pw));
+        const s32 foot = static_cast<s32>(std::ceil(part_y + box.y1 * ph));
+        return vk::Rect2D{{left, top},
+                          {static_cast<u32>(std::max(right - left, 0)),
+                           static_cast<u32>(std::max(foot - top, 0))}};
+    };
+
     struct Item {
-        std::size_t sprite;
+        vk::DescriptorSet set;
+        int tev;
         vk::Rect2D scissor;
+        u32 first, count;
     };
     std::vector<Item> items;
     std::vector<float> vertices;
@@ -109,15 +131,9 @@ void RendererVulkan::DrawKiuHud2(u32 width, u32 height, vk::DescriptorSet pictur
         const float sy = (cut.dst.y1 - cut.dst.y0) * ph / cut.src.Height();
         const float ox = cut.dst.x0 * pw - cut.src.x0 * sx;
         const float oy = cut.dst.y0 * ph - cut.src.y0 * sy;
-        const s32 left = static_cast<s32>(std::floor(cut.dst.x0 * pw));
-        const s32 top = static_cast<s32>(std::floor(cut.dst.y0 * ph));
-        const vk::Rect2D scissor = {
-            {left, static_cast<s32>(part.y) + top},
-            {static_cast<u32>(std::max<s32>(
-                 0, static_cast<s32>(std::ceil(cut.dst.x1 * pw)) - left)),
-             static_cast<u32>(std::max<s32>(
-                 0, static_cast<s32>(std::ceil(cut.dst.y1 * ph)) - top))}};
+        const vk::Rect2D scissor = within(cut.dst);
         const K2::Region region = K2::RegionFor(piece);
+        const float share = piece == K2::Piece::Boss ? std::min(pieces.alpha[i], 1.0f) : 1.0f;
         for (std::size_t n = 0; n < sprites.size(); ++n) {
             const KiuHud2Draws::Sprite& sp = sprites[n];
             if (sp.region != region || !sp.plain || !draws.Keep(sp) ||
@@ -127,20 +143,66 @@ void RendererVulkan::DrawKiuHud2(u32 width, u32 height, vk::DescriptorSet pictur
             for (u32 k = 0; k < 4; ++k) {
                 // The hearts' card (white at 0.8: grey over a dark sky) opaque, its rim as it is
                 // (the texture's alpha); the marks and numbers on it as the game has them.
-                const u32 color = region == K2::Region::Hearts && sp.quad.color[k] == K2::kHeartsCard
-                                      ? 0xFFFFFFFFu
-                                      : sp.quad.color[k];
+                // A boss's card in its own colours (dimmed behind the talk by the game), by its share.
+                const u32 color =
+                    (region == K2::Region::Hearts && sp.quad.color[k] == K2::kHeartsCard) ||
+                            region == K2::Region::Boss
+                        ? 0xFFFFFFFFu
+                        : sp.quad.color[k];
                 vertices.push_back(ox + sp.quad.x[k] * sx);
                 vertices.push_back(oy + sp.quad.y[k] * sy);
                 vertices.push_back(sp.quad.u[k]);
                 vertices.push_back(sp.quad.v[k]);
                 for (u32 c = 0; c < 4; ++c) {
                     float f = static_cast<float>(color >> (8 * c) & 0xFF) / 255.0f;
-                    vertices.push_back(c == 3 ? f * opacity : f); // HUD Opacity
+                    vertices.push_back(c == 3 ? f * opacity * share : f); // HUD Opacity
                 }
             }
-            items.push_back({n, scissor});
+            items.push_back({kiu_hud2_sets[sp.set], sp.tev, scissor,
+                             static_cast<u32>(vertices.size() / KiuTalkPass::kFloats) - 4, 4});
         }
+    }
+    // AzaharVR: what is at work, a strip for each of its sheets.
+    if (const auto& to = layout.effects; !to.Empty()) {
+        namespace KE = VideoCore::KiuEffects;
+        KE::List work = KE::g_live.Get();
+        work.count = std::min(work.count, layout.effects_count);
+        const KE::Quads quads = KE::Draw(work, layout.effects_columns);
+        const float sx = to.Width() * pw / std::max(KE::Wide(layout.effects_columns), 1.0f);
+        const float sy = to.Height() * ph /
+                         std::max(KE::High(KE::RowsOf(layout.effects_count,
+                                                      layout.effects_columns)),
+                                  1.0f);
+        const float ox = to.x0 * pw, oy = to.y0 * ph;
+        const auto put = [&](const std::vector<KE::Quad>& from, u32 sheet) {
+            if (from.empty() || sheet >= kiu_hud2_sets.size()) {
+                return;
+            }
+            const u32 first = static_cast<u32>(vertices.size() / KiuTalkPass::kFloats);
+            for (const KE::Quad& q : from) {
+                const auto corner = [&](float x, float y, float u, float v) {
+                    vertices.insert(vertices.end(),
+                                    {ox + x * sx, oy + y * sy, u, v, q.color[0], q.color[1],
+                                     q.color[2], q.color[3] * opacity});
+                };
+                if (vertices.size() / KiuTalkPass::kFloats != first) {
+                    std::array<float, KiuTalkPass::kFloats> last;
+                    std::copy(vertices.end() - KiuTalkPass::kFloats, vertices.end(), last.begin());
+                    vertices.insert(vertices.end(), last.begin(), last.end());
+                    corner(q.x0, q.y0, q.u0, q.v0);
+                }
+                corner(q.x0, q.y0, q.u0, q.v0);
+                corner(q.x1, q.y0, q.u1, q.v0);
+                corner(q.x0, q.y1, q.u0, q.v1);
+                corner(q.x1, q.y1, q.u1, q.v1);
+            }
+            items.push_back({kiu_hud2_sets[sheet], static_cast<int>(VideoCore::KiuTalk::Tev::Plain),
+                             within({0.0f, 0.0f, 1.0f, 1.0f}), first,
+                             static_cast<u32>(vertices.size() / KiuTalkPass::kFloats) - first});
+        };
+        put(quads.icons, draws.IconSheet());
+        put(quads.ailments, draws.AilmentSheet());
+        put(quads.rest, draws.DigitSheet());
     }
     if (items.empty()) {
         return;
@@ -160,8 +222,8 @@ void RendererVulkan::DrawKiuHud2(u32 width, u32 height, vk::DescriptorSet pictur
     // clang-format on
     info.screen_id_l = static_cast<int>(VideoCore::KiuTalk::Tev::Plain);
     const vk::Viewport viewport = {
-        .x = 0.0f,
-        .y = static_cast<float>(part.y),
+        .x = part_x,
+        .y = part_y,
         .width = pw,
         .height = ph,
         .minDepth = 0.0f,
@@ -172,12 +234,11 @@ void RendererVulkan::DrawKiuHud2(u32 width, u32 height, vk::DescriptorSet pictur
         cmdbuf.setViewport(0, viewport);
         cmdbuf.bindVertexBuffers(0, vertex_buffer.Handle(), {0});
     });
-    for (std::size_t n = 0; n < items.size(); ++n) {
-        const u32 first = static_cast<u32>(offset / kStride + n * 4);
-        info.screen_id_l = sprites[items[n].sprite].tev;
-        const vk::DescriptorSet set = kiu_hud2_sets[sprites[items[n].sprite].set];
-        const vk::Rect2D scissor = items[n].scissor;
-        scheduler.Record([this, first, info, scissor, set](vk::CommandBuffer cmdbuf) {
+    for (const Item& item : items) {
+        const u32 first = static_cast<u32>(offset / kStride) + item.first;
+        info.screen_id_l = item.tev;
+        scheduler.Record([this, first, info, count = item.count, scissor = item.scissor,
+                          set = item.set](vk::CommandBuffer cmdbuf) {
             cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *present_pipeline_layout,
                                       0, set, {});
             cmdbuf.setScissor(0, scissor);
@@ -185,7 +246,7 @@ void RendererVulkan::DrawKiuHud2(u32 width, u32 height, vk::DescriptorSet pictur
                                  vk::ShaderStageFlagBits::eFragment |
                                      vk::ShaderStageFlagBits::eVertex,
                                  0, sizeof(info), &info);
-            cmdbuf.draw(4, 1, first, 0);
+            cmdbuf.draw(count, 1, first, 0);
         });
     }
 }

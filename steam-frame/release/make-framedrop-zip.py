@@ -3,6 +3,7 @@
 
   make-framedrop-zip.py ARCHIVE.tar.gz --version X.Y.Z [--out DIR] [--run-sh FILE] [--repo Repo] [--tag vX.Y.Z]
         [--name "Display name"] [--zip-name NAME.zip]
+        [--manifest-name NAME.json]
 
 The zip holds the same files as the archive (a single top-level folder is dropped, as Frametanium does), plus
 run.sh at the top (framedrop-run.sh by default).  Writes DIR/azaharframe-X.Y.Z-framedrop-linux-arm64.zip and
@@ -18,6 +19,7 @@ ap.add_argument("archive"); ap.add_argument("--version", required=True); ap.add_
 ap.add_argument("--run-sh", default=os.path.join(here, "..", "framedrop-run.sh"))
 ap.add_argument("--repo", default="AzaharFrame"); ap.add_argument("--tag"); ap.add_argument("--name", default="Azahar for Frame")
 ap.add_argument("--zip-name")
+ap.add_argument("--manifest-name")
 a = ap.parse_args()
 tag = a.tag or "v" + a.version
 zip_name = a.zip_name or "azaharframe-%s-framedrop-linux-arm64.zip" % a.version
@@ -72,7 +74,7 @@ try:
     man = {"schema": "framedrop.install/v1", "name": a.name, "files": [{
         "url": "https://github.com/simplysanatori/%s/releases/download/%s/%s" % (a.repo, tag, zip_name),
         "sha256": h.hexdigest()}]}
-    mp = os.path.join(out, a.repo.lower() + ".framedrop.json")
+    mp = os.path.join(out, a.manifest_name or a.repo.lower() + ".framedrop.json")
     open(mp, "w").write(json.dumps(man, indent=2) + "\n")
     print(zpath); print(mp); print(h.hexdigest() + "  " + zip_name)
 finally:

@@ -122,6 +122,11 @@ Packet& Packet::operator>>(std::vector<T>& out_data) {
     // First extract the size
     u32 size = 0;
     *this >> size;
+    // The size is what the other side says, there can't be more than what came with it.
+    if (!is_valid || read_pos > data.size() || size > data.size() - read_pos) {
+        is_valid = false;
+        size = 0;
+    }
     out_data.resize(size);
 
     // Then extract the data

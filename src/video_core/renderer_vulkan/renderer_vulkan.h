@@ -102,7 +102,10 @@ private:
                                      const Pica::FramebufferConfig& framebuffer);
     void ConfigureRenderPipeline();
     void PrepareRendertarget();
-    void LimitFramesAheadOfGpu();
+    void LimitFramesAheadOfGpu() override;
+    /// AzaharFrame: VR waits for the VBlank before the last one's work, whatever the setting says:
+    /// its pacing relies on the GPU never being further behind.
+    void LimitXrFramesAheadOfGpu();
     void RenderScreenshot();
     void RenderScreenshotWithStagingCopy();
     bool TryRenderScreenshotWithHostMemory();
@@ -111,6 +114,7 @@ private:
                         bool flipped);
 #ifndef HAVE_LIBRETRO
     bool RenderToXr(); // AzaharFrame: renderer_vulkan_xr.cpp; true: drew and submitted
+    bool HeldAfterLoad() const; // AzaharVR: video_core/load_hold.h
     /// AzaharFrame kiupowers: the power bar's sprites into the strip (in the bottom screen's pass).
     void DrawKiuPowers(u32 width, u32 height, float alpha);
     /// AzaharFrame kiutalk: renderer_vulkan_kiu_talk.cpp.
@@ -118,7 +122,38 @@ private:
     void DrawKiuTalk(u32 width, u32 height, float dim, float alpha, vk::DescriptorSet picture);
     void PrepareKiuHud2(); ///< AzaharFrame kiuhud2
     void DrawKiuHud2(u32 width, u32 height, vk::DescriptorSet picture); ///< AzaharFrame kiuhud2
+    void KiuHud2Pass(); ///< makes it, if it isn't there
+    void DrawKiuHud2Pieces(float part_x, float part_y, float pw, float ph);
+    /// AzaharVR: a battle's 2D by itself (video_core/kiu_hud_apart.h):
+    /// renderer_vulkan_kiu_hud_layer.cpp.
+    /// The 2D that was taken out of the top screen's picture on view. Null: that has all of it.
+    const KiuHudLayer::Picture* KiuHudOnView() const;
+    /// A screenshot is asked for and that picture is without its 2D: the next one has it.
+    bool KiuScreenshotWaits();
+    /// Before the pass: what of it goes with the picture on the screens now, noted in `content`.
+    void PrepareKiuHudApart(VideoCore::XrContentPose& content, bool held);
+    void DrawKiuHudApart(const XrPresentTarget::Target& target);
     bool XrShowsScreens() const; // AzaharFrame: the headset shows the screens (no window)
+    /// AzaharVR: one screen in a battle (video_core/kiu_hud2.h KiuOneScreen):
+    /// renderer_vulkan_kiu_one_screen.cpp. Before the pass, for the window's or the XR screens';
+    /// then in it, after the picture: `to` is its rectangle in a viewport `width` x `height`.
+    void PrepareKiuOneScreen(bool xr);
+    void PrepareKiuPass(bool xr);
+    void UploadKiuOneScreen();
+    /// AzaharVR: where one of a turned window's or an eye's pictures lies in the window's frame:
+    /// renderer_vulkan_window_view.cpp.
+    struct ViewPlace {
+        Layout::Place place;
+        float frame_width, frame_height;
+        vk::Pipeline pipeline;
+        /// What draws into a picture `width` x `height` draws there.
+        void Apply(std::array<f32, 16>& modelview, vk::Viewport& viewport, vk::Rect2D& scissor,
+                   float width, float height) const;
+    };
+    void PrepareView(); ///< before the pass
+    void DrawView(const Layout::FramebufferLayout& layout, bool one_screen);
+    void DrawKiuOneScreen(int eye, const Common::Rectangle<float>& to, float width, float height,
+                          float offset_y, const ViewPlace* place = nullptr);
 #endif
 
     void DrawScreens(Frame* frame, const Layout::FramebufferLayout& layout, bool flipped);
@@ -168,6 +203,7 @@ private:
     u32 current_pipeline = 0;
 
     std::array<ScreenInfo, 3> screen_infos{};
+    bool top_one_eye = false; ///< AzaharVR: common/frame_way.h one_eye, of this picture
     struct PostTarget {
         vk::Image image{};
         VmaAllocation alloc{};
@@ -177,6 +213,7 @@ private:
         u32 height = 0;
     };
     std::unique_ptr<PostProcess> post_process;
+    std::array<PostTarget, 3> sr_targets{};
     std::array<PostTarget, 3> post_targets{};
     u32 post_frame_count = 0;
     PresentUniformData draw_info{};
@@ -190,7 +227,7 @@ private:
     bool isSecondaryWindow;
     bool secondaryWindowEnabled;
     bool screenRendered;
-    u64 previous_frame_tick{};
+    u64 previous_frame_tick{}; // AzaharFrame: LimitXrFramesAheadOfGpu's, by VBlank
 #ifndef HAVE_LIBRETRO
     // AzaharFrame kiutalk
     std::unique_ptr<KiuTalkPass> kiu_talk_pass;
@@ -202,10 +239,41 @@ private:
     std::unique_ptr<KiuTalkPass> kiu_hud2_pass;
     u64 kiu_hud2_generation = 0;
     std::vector<vk::DescriptorSet> kiu_hud2_sets; ///< by texture
+    struct {                                      // AzaharVR: the frame's, from PrepareKiuHudApart
+        const KiuHudLayer::Picture* picture = nullptr;
+        vk::DescriptorSet set;
+        bool pieces = false; ///< the bottom screen's
+        VideoCore::KiuHudApart::Rect rect;
+    } kiu_hud_apart;
+    u32 kiu_screenshot_waited = 0;                ///< AzaharVR: pictures, for one with its 2D
+    struct KiuOneScreenDraws {                    // AzaharVR
+        struct Draw {
+            u32 first, count;
+            vk::DescriptorSet set;
+            int tev;
+            Common::Vec4f constant;
+            vk::DescriptorSet right{}; ///< the right eye's, where it isn't the same
+            int eye = -1;              ///< only this one's
+        };
+        std::unique_ptr<KiuTalkPass> window_pass, xr_pass;
+        u64 xr_generation = 0;
+        VideoCore::KiuTalk::Choice choice;
+        std::vector<float> vertices;
+        std::vector<Draw> draws; ///< of the pass being prepared
+        bool panel = false;      ///< they are the bottom screen's own (kiu_menu.h Table::panel)
+        std::size_t told = 0;    ///< how many the log said last
+        vk::Pipeline pipeline;
+        float wide = 1.0f;
+    } kiu_one_screen;
+    // AzaharVR: the turned window's, or each eye's
+    std::array<std::unique_ptr<KiuTalkPass>, static_cast<std::size_t>(KiuTalkPass::Eye::Count)>
+        view_passes;
+    std::array<vk::DescriptorSet, 3> view_sets; ///< the game's screens, one each
     std::unique_ptr<XrPresentTarget> xr_target; // AzaharFrame
     u64 xr_target_generation = 0;               // AzaharFrame: of the swapchains it uses
     std::chrono::steady_clock::time_point xr_window_alive{}; // AzaharFrame: last window present in VR
 #endif
+    u64 previous_game_frame_tick{};
 };
 
 } // namespace Vulkan

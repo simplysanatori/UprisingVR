@@ -1,6 +1,7 @@
 add_library(input_common STATIC EXCLUDE_FROM_ALL
     analog_from_button.cpp
     analog_from_button.h
+    frame_battery.h # AzaharVR
     frame_xr.cpp # AzaharFrame
     frame_xr.h # AzaharFrame
     keyboard.cpp

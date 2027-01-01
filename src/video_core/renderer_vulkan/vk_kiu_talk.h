@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -60,14 +61,35 @@ private:
     static constexpr std::size_t kMost = 16; ///< four places of two quads, four pieces
 };
 
+/// AzaharVR: the line somebody says, as it was last drawn on the top screen: its shadow, then its
+/// letters. On one screen it is drawn once more, over the portraits, which come after the picture.
+struct KiuWords {
+    struct Vertex {
+        float x, y, u, v; ///< x, y: the picture's, -1 to 1 to the right and down
+        std::array<float, 4> color;
+    };
+    std::array<Vertex, 12> vertices{};                             ///< two quads of two triangles
+    std::optional<Pica::TexturingRegs::FullTextureConfig> texture; ///< none: no words
+    u64 drawn = 0;
+};
+
 /// The quads' pipelines, for one render pass of the XR screens.
 class KiuTalkPass {
 public:
     /// A vertex: position, texture coordinates, colour (straight alpha).
     static constexpr u32 kFloats = 8;
 
+    /// AzaharVR: what of the target the draws are let at: for one eye's in a window that has both.
+    enum class Eye {
+        Whole,
+        Red,  ///< the left eye's in red
+        Cyan, ///< the right eye's in green and blue
+        Rows, ///< every other row; which one: PresentUniformData::o_resolution's first
+        Count
+    };
+
     KiuTalkPass(const Instance& instance, vk::RenderPass render_pass, vk::PipelineLayout layout,
-                bool srgb);
+                bool srgb, Eye eye = Eye::Whole);
     ~KiuTalkPass();
     KiuTalkPass(const KiuTalkPass&) = delete;
     KiuTalkPass& operator=(const KiuTalkPass&) = delete;
@@ -87,6 +109,7 @@ private:
 
     vk::Device device;
     bool srgb;
+    Eye eye;
     vk::ShaderModule vertex, fragment;
     vk::Pipeline over, scale;
 };

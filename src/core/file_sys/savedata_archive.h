@@ -5,6 +5,7 @@
 #pragma once
 
 #include <string>
+#include "common/state_paths.h"
 #include "core/file_sys/archive_backend.h"
 #include "core/file_sys/directory_backend.h"
 #include "core/file_sys/file_backend.h"
@@ -44,6 +45,9 @@ private:
     void serialize(Archive& ar, const unsigned int) {
         ar& boost::serialization::base_object<ArchiveBackend>(*this);
         ar & mount_point;
+        if (Archive::is_loading::value) { // AzaharVR: ours (common/state_paths.h)
+            mount_point = Common::StatePaths::SaveHere(mount_point, Common::StatePaths::OurRoots());
+        }
         ar & allow_zero_size_create;
     }
     friend class boost::serialization::access;

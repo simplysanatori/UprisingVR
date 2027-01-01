@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include "frame_xr/input/key_names.h"
 #include "frame_xr/input/types.h"
@@ -66,5 +67,13 @@ private:
 constexpr float kKeyModifierScale = 0.5f;
 Vec2f KeyStickValue(const std::array<bool, kNumKeys>& held, const std::array<int8_t, 4>& keys,
                     bool modifier);
+
+/// The Circle Pad's modifier key in a program that knows its game: how far it leans then, and
+/// that it leans so unless the key is held. Azahar VR leaves it as it is here.
+struct KeyWalk {
+    std::atomic<float> scale{kKeyModifierScale};
+    std::atomic<bool> unless_held{false};
+};
+inline KeyWalk g_key_walk;
 
 } // namespace FrameXr::Input

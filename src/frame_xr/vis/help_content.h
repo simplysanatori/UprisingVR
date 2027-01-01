@@ -74,11 +74,14 @@ struct DiagramLine {
     bool sub = false;     ///< in a sub-list (indented)
 };
 
+constexpr float kDiagramLabelLine = 27.0f; ///< a label's line, panel pixels (help_layout.h)
+
 /// A label, and the parts of one controller its leader line points at (the middle of them).
 struct DiagramLabel {
     int hand = 0; ///< 0 left, 1 right
     std::vector<CtrlPart> parts;
     std::vector<DiagramLine> lines;
+    float line = kDiagramLabelLine; ///< higher with larger words (Sizes::diagram_text)
 };
 
 enum class DiagramPageId : int { Game, Window, Count };

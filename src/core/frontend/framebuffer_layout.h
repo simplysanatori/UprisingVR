@@ -4,8 +4,12 @@
 
 #pragma once
 
+#include <atomic>
+#include <optional>
+#include <utility>
 #include "common/math_util.h"
 #include "common/settings.h"
+#include "core/frontend/window_view.h" // AzaharVR
 
 namespace Layout {
 
@@ -60,7 +64,30 @@ struct FramebufferLayout {
     static float GetAspectRatioValue(Settings::AspectRatio aspect_ratio);
 
     Settings::StereoRenderOption render_3d_mode = Settings::values.render_3d.GetValue();
+
+    /// AzaharVR: how the picture, which all of the above is in, lies in the window's frame. Its
+    /// size; 0: the picture's.
+    WindowView view{};
+    u32 frame_width = 0, frame_height = 0;
+    u32 FrameWidth() const {
+        return frame_width != 0 ? frame_width : width;
+    }
+    u32 FrameHeight() const {
+        return frame_height != 0 ? frame_height : height;
+    }
 };
+
+/// AzaharVR: a program's own layout for its window (Uprising VR: src/uprising_vr/one_screen/shape),
+/// asked first at each change of its size. Nothing given, or none set: the layouts below.
+using AppLayout = std::optional<FramebufferLayout> (*)(u32 width, u32 height, bool swap);
+inline std::atomic<AppLayout> g_app_layout{nullptr};
+
+/// AzaharVR: where a press on the window touches the bottom screen while that isn't shown (0 to 1
+/// from its top left): a program that draws its parts elsewhere says so. `held`: the press goes on
+/// and may have moved off what it began on. Nothing given: no touch.
+using AppTouch = std::optional<std::pair<float, float>> (*)(const FramebufferLayout& layout, u32 x,
+                                                            u32 y, bool held);
+inline std::atomic<AppTouch> g_app_touch{nullptr};
 
 /**
  * Method to create a rotated copy of a framebuffer layout, used to rotate to upright mode

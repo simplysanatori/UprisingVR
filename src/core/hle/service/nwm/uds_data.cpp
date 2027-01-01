@@ -12,6 +12,7 @@
 #include <cryptopp/md5.h>
 #include <cryptopp/modes.h>
 #include "core/hle/service/nwm/nwm_uds.h"
+#include "core/hle/service/nwm/uds_connection.h"
 #include "core/hle/service/nwm/uds_data.h"
 #include "core/hw/aes/key.h"
 
@@ -264,6 +265,64 @@ static std::vector<u8> GenerateCCMPAAD(const MacAddress& sender, const MacAddres
     }
 
     return {};
+}
+
+bool IsWellFormed(const Network::WifiPacket& packet) {
+    const std::span<const u8> data = packet.data;
+    switch (packet.type) {
+    case Network::WifiPacket::PacketType::Beacon:
+    case Network::WifiPacket::PacketType::Deauthentication: // carries nothing
+        return true;
+    case Network::WifiPacket::PacketType::Authentication:
+        return data.size() >= sizeof(AuthenticationFrame);
+    case Network::WifiPacket::PacketType::AssociationResponse:
+        return data.size() >= sizeof(AssociationResponseFrame);
+    case Network::WifiPacket::PacketType::NodeMap: {
+        // How many there are, then an address and a number for each.
+        std::size_t entries = 0;
+        if (data.size() < sizeof(entries)) {
+            return false;
+        }
+        std::memcpy(&entries, data.data(), sizeof(entries));
+        return entries <= UDSMaxNodes &&
+               data.size() >= sizeof(entries) + entries * (sizeof(MacAddress) + sizeof(u16));
+    }
+    case Network::WifiPacket::PacketType::Data:
+        break;
+    default:
+        return false;
+    }
+
+    if (data.size() < sizeof(LLCHeader)) {
+        return false;
+    }
+    const std::size_t inside = data.size() - sizeof(LLCHeader);
+    switch (GetFrameEtherType(data)) {
+    case EtherType::SecureData: {
+        if (inside < sizeof(SecureDataHeader)) {
+            return false;
+        }
+        const u16 size = ParseSecureDataHeader(data).protocol_size;
+        return size >= sizeof(SecureDataHeader) && size <= inside;
+    }
+    case EtherType::EAPoL: {
+        if (inside < sizeof(u16)) {
+            return false;
+        }
+        if (GetEAPoLFrameType(data) == EAPoLStartMagic) {
+            return inside >= sizeof(EAPoLStartPacket);
+        }
+        if (inside < sizeof(EAPoLLogoffPacket)) {
+            return false;
+        }
+        const auto logoff = ParseEAPoLLogoffFrame(data);
+        return logoff.max_nodes <= UDSMaxNodes &&
+               std::ranges::all_of(logoff.nodes, [&logoff](const EAPoLNodeInfo& node) {
+                   return node.network_node_id <= logoff.max_nodes;
+               });
+    }
+    }
+    return false;
 }
 
 std::vector<u8> GenerateDataPayload(std::span<const u8> data, u8 channel, u16 dest_node,

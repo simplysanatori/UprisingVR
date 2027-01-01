@@ -13,6 +13,7 @@
 #include "frame_xr/vis/async_overlay.h"
 #include "frame_xr/vis/power_menu.h"
 #include "frame_xr/xr_includes.h"
+#include "video_core/kiu_hud2.h" // AzaharVR
 
 namespace FrameXr {
 
@@ -30,13 +31,29 @@ public:
         XrPosef top_pose[2]{{{0, 0, 0, 1}, {0, 0, 0}}, {{0, 0, 0, 1}, {0, 0, 0}}};
         XrExtent2Df top_size[2]{{0.0f, 0.0f}, {0.0f, 0.0f}};
         bool top_in_view = false; ///< VIEW space, else LOCAL
+        /// AzaharVR: with the HUD they are in VIEW space, on the screen as it is there
+        /// (Immersive::ScreenLayers::hud_locked).
+        bool locked = false;
+        XrPosef lock_pose[2]{{{0, 0, 0, 1}, {0, 0, 0}}, {{0, 0, 0, 1}, {0, 0, 0}}};
+        XrExtent2Df lock_size{0.0f, 0.0f};
         ViewPose head;
         XrTime time = 0;
         // The bottom screen's image on view (none: no handle).
         XrSwapchain bottom = XR_NULL_HANDLE;
         uint32_t bottom_width = 0, bottom_height = 0;
         bool bottom_whole = false; ///< AzaharFrame kiuhud2: the Secondary Screen whole on view
+        // AzaharVR: the image of the battle's 2D on view (none: no handle), whether it has
+        // anything in it, of what part of the screen it is and where that is drawn
+        // (kiu_hud_apart.h).
+        XrSwapchain hud = XR_NULL_HANDLE;
+        uint32_t hud_width = 0, hud_height = 0;
+        bool hud_drawn = false;
+        VideoCore::KiuHud2::ScreenRect hud_rect, hud_used;
     };
+    /// AzaharVR: the quads Update and UpdateHud2 gave last are in VIEW space (In::locked).
+    bool PowersInView() const {
+        return powers_in_view_;
+    }
     /// The powers' and the dots' quads that have an image, in LOCAL space: with the HUD one an eye,
     /// in the plane of its screen (AzaharFrame kiuhs3a). One with `visible` off only keeps its
     /// place in the list (layer_slots.h).
@@ -46,6 +63,10 @@ public:
     /// (Update's, this frame). Its quads as Update's.
     std::vector<Quad> UpdateHud2(const In& in);
 
+    /// AzaharVR: the battle's 2D by itself, the bottom screen's pieces with it: a quad an eye, in
+    /// VIEW space if In::locked. Not `visible`: there is nothing to see of it now.
+    std::vector<Quad> HudQuads(const In& in) const;
+
 private:
     Vis::AsyncOverlay dots_chain_;
     bool dots_failed_ = false;
@@ -53,6 +74,7 @@ private:
     std::vector<uint8_t> pixels_;
     Vis::Powers::Show show_;
     bool aimed_ = false;
+    bool powers_in_view_ = false;                   ///< AzaharVR
     float powers_width_ = 0.0f, dots_width_ = 0.0f; ///< over the hand, kept while up
     Vis::Powers::Billboard powers_face_, dots_face_;
     XrTime time_ = 0;

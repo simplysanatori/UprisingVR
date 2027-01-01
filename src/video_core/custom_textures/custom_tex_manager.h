@@ -109,6 +109,29 @@ public:
     /// Returns the material assigned to the provided data hash
     Material* GetMaterial(u64 data_hash);
 
+    /// AzaharVR: the pack's picture for this hash, for one that is painted on
+    /// (custom_textures/painted.h).
+    enum class PackPicture {
+        None, ///< the pack has none, or its file is broken: the game's own shows
+        Copied,
+        Closed ///< it shows, but there is no decoder here for its format
+    };
+    PackPicture CopyPicture(u64 data_hash, u32& width, u32& height, std::vector<u8>& rgba);
+    /// AzaharVR: the same in two steps, the second one on a worker: the file, if the pack has one,
+    /// and its picture, read for itself. Nothing of the pack's own is touched.
+    struct PackFile {
+        std::string path;
+        CustomFileFormat format;
+    };
+    std::optional<PackFile> FileOf(u64 data_hash) const;
+    PackPicture ReadPicture(const PackFile& file, u32& width, u32& height,
+                            std::vector<u8>& rgba) const;
+    /// AzaharVR: one more thing for the threads that read the pack. What is still waiting when the
+    /// manager goes never runs, and one that runs is waited for.
+    void QueueWork(Common::UniqueFunction<void>&& work);
+    /// AzaharVR: a texture of these pixels, rows as they are uploaded.
+    std::unique_ptr<CustomTexture> MakeTexture(u32 width, u32 height, std::vector<u8>&& rgba);
+
     /// Decodes the textures in material to a consumable format and uploads it.
     bool Decode(Material* material, std::function<bool()>&& upload);
 

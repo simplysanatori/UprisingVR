@@ -31,6 +31,7 @@
 #include "core/loader/ncch.h"
 #include "core/loader/smdh.h"
 #include "core/memory.h"
+#include "core/state_mods.h" // AzaharVR
 #include "core/system_titles.h"
 #include "network/network.h"
 
@@ -157,7 +158,16 @@ ResultStatus AppLoader_NCCH::LoadExec(std::shared_ptr<Kernel::Process>& process)
 
         // TODO(yuriks): Not sure if the bss size is added to the page-aligned .data size or just
         //               to the regular size. Playing it safe for now.
-        u32 bss_page_size = (overlay_ncch->exheader_header.codeset_info.bss_size + 0xFFF) & ~0xFFF;
+        u32 bss_size = overlay_ncch->exheader_header.codeset_info.bss_size;
+        // AzaharVR timing: a mod's patch may need more of it (code_manifest.h)
+        if (overlay_ncch->CheckCodeManifest(code, bss_size) ==
+            FileSys::NCCHContainer::ManifestResult::LeftOut) {
+            code.clear();
+            if (const auto result = ReadCode(code); result != ResultStatus::Success) {
+                return result;
+            }
+        }
+        u32 bss_page_size = (bss_size + 0xFFF) & ~0xFFF;
         code.resize(code.size() + bss_page_size, 0);
 
         codeset->DataSegment().offset =
@@ -172,6 +182,18 @@ ResultStatus AppLoader_NCCH::LoadExec(std::shared_ptr<Kernel::Process>& process)
         const ResultStatus patch_result = overlay_ncch->ApplyCodePatch(code);
         if (patch_result != ResultStatus::Success && patch_result != ResultStatus::ErrorNotUsed)
             return patch_result;
+
+        // AzaharVR: what a save state may come without. The game alone, not an applet or a module
+        if (Core::StateMods::g_on && static_cast<u32>(program_id >> 32) == 0x00040000) {
+            std::vector<u8> own;
+            const bool modded = FileUtil::Exists(
+                fmt::format("{}mods/{:016X}/", FileUtil::GetUserPath(FileUtil::UserPath::LoadDir),
+                            overlay_ncch->ncch_header.program_id & ~0x0000000E'00000000ULL));
+            if (modded) {
+                overlay_ncch->LoadSectionExeFS(".code", own, false);
+            }
+            Core::StateMods::NewRun(program_id, Core::StateMods::SpotsOf(own, code));
+        }
 
         // AzaharFrame kiu60: Kid Icarus: Uprising at 60 (kiu_60fps.h), after the mods' patch.
         if (const FileSys::Kiu60::Build* build =

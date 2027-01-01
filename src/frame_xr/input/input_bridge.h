@@ -4,7 +4,11 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
+#include <string>
 #include "frame_xr/input/gyro_aim.h" // AzaharFrame kiugyro
+#include "frame_xr/input/kiu_dodge.h"
 #include "frame_xr/input/kiu_trigger_layout.h" // AzaharFrame kiufire
 #include "frame_xr/input/mapper.h"
 #include "frame_xr/input/motion.h"
@@ -31,7 +35,16 @@ struct GyroAimFrame {
     /// (controls.cpp; kiu_trigger_layout.h).
     bool kiu_fire_and_power = false;
     bool kiu_air = false; ///< AzaharFrame kiupowers: an air battle (KiuTriggers::Frame::air)
+    bool kiu_dodge = false; ///< the dodge button acts (KiuDodge::Button::In::listens)
 };
+
+/// AzaharVR: a program's own aim (Uprising VR: one_screen/aim), asked each Process with the right
+/// stick, whether a beam aims (not one that rests past the screen's edge), and the controllers as
+/// they are, for their turning; `clutch`: the grip frees the aim. True: the program has both now,
+/// so no aim and no turn come from here and the game's C-Stick is centred. Null: as before there
+/// was one.
+using TakeStickFn = bool (*)(Vec2f stick, bool beam, const InputFrame& frame, bool clutch);
+inline std::atomic<TakeStickFn> g_take_stick{nullptr};
 
 class InputBridge {
 public:
@@ -111,8 +124,17 @@ private:
     bool kiu_turn_on_ = false; ///< AzaharFrame kiuturn: Right Stick turning's stick published
     bool gyro_fire_ = false;
     KiuTriggers::Layout kiu_triggers_; ///< AzaharFrame kiufire: Trigger Layout's Fire and Power
+    KiuDodge::Button kiu_dodge_;
+    KiuDodge::Way kiu_dodge_way_;
     TouchpadTouch touchpad_;
     TouchpadCursor touchpad_cursor_;
+    /// AzaharVR input: once a run each: a touchpad's first touch, the window's mouse's first
+    /// motion and first touch on the bottom screen.
+    void LogTouchSource(const TouchpadFrame& frame, const std::string& pad_id);
+    std::array<bool, 4> touch_logged_{};
+    bool window_mouse_seen_ = false;
+    float window_mouse_x_ = 0.0f;
+    float window_mouse_y_ = 0.0f;
     Vec2f edge_stick_; ///< AzaharFrame kiu
     bool alt_touching_ = false;
     uint16_t alt_touch_x_ = 0;

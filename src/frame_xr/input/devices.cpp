@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -511,11 +512,14 @@ public:
         // Once per change: what came, for the owner's logs (no serials, names and ids only).
         for (const auto& info : out) {
             LOG_INFO(Frontend,
-                     "xr: gamepad {:04x}:{:04x} \"{}\" type {} ({}){}{}{}", info.vendor,
+                     "xr: gamepad {:04x}:{:04x} \"{}\" type {} ({}){}, {} touchpad{}{}", info.vendor,
                      info.product, info.name, info.type, PadTypeName(PadTypeOf(info)),
                      info.steam_virtual ? ", Steam Input" : "",
-                     info.has_touchpad ? ", touchpad" : "",
-                     IsFrameOwnPad(info) ? ", the Frame's own: not merged" : "");
+                     info.touchpads, info.touchpads == 1 ? "" : "s", // AzaharVR input
+                     IsFrameOwnPad(info) ? ", the Frame's own: not merged"
+                     : DrivesFrameControls(info.vendor, info.product) // AzaharVR scframe
+                         ? ", drives the Frame controls"
+                         : "");
         }
         if (out.empty()) {
             LOG_INFO(Frontend, "xr: no gamepads");
@@ -598,16 +602,34 @@ uint32_t Revision() {
     return Hub().Revision();
 }
 
+namespace {
+std::atomic<OwnDefault> g_own_default{nullptr};
+
+std::optional<GamepadMapping> OwnDefaultOf(const std::string& id) {
+    const OwnDefault own = g_own_default.load();
+    return own ? own(id) : std::nullopt;
+}
+} // namespace
+
+void SetOwnDefault(OwnDefault own) {
+    g_own_default = own;
+}
+
 GamepadMapping GetMapping(const std::string& id) {
-    return Hub().Mapping(id, InputCommon::FrameXr::GetProfileRoutes());
+    const GamepadMapping saved = Hub().Mapping(id, InputCommon::FrameXr::GetProfileRoutes());
+    const auto own = OwnDefaultOf(id);
+    return own ? SwapBindings(saved, Hub().DefaultMapping(id), *own) : saved;
 }
 
 GamepadMapping GetDefaultMapping(const std::string& id) {
-    return Hub().DefaultMapping(id);
+    const GamepadMapping standard = Hub().DefaultMapping(id);
+    const auto own = OwnDefaultOf(id);
+    return own ? SwapBindings(standard, standard, *own) : standard;
 }
 
 bool SetMapping(const std::string& id, const GamepadMapping& mapping) {
-    return Hub().SetMapping(id, mapping);
+    const auto own = OwnDefaultOf(id);
+    return Hub().SetMapping(id, own ? SwapBindings(mapping, *own, Hub().DefaultMapping(id)) : mapping);
 }
 
 bool SetButton(const std::string& id, int button, int input) {
@@ -647,7 +669,7 @@ std::string TouchpadDevice() {
     return Hub().TouchpadDevice();
 }
 
-PadSample GetTouchpad(const std::string& id) {
+TouchpadPick GetTouchpad(const std::string& id) {
     return Hub().Touchpad(id);
 }
 

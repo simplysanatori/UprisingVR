@@ -247,7 +247,7 @@ float Ring(const DiagramAnchors& an, int hand, const std::vector<CtrlPart>& part
 // Where a leader from `p` meets the label: its side facing p, by the first line, or its top or
 // bottom edge when p is above or below it.
 DiagramPoint Attach(const DiagramPlaced& b, const DiagramPoint& p) {
-    const float first = b.y0 + kDiagramLabelLine * 0.5f;
+    const float first = b.y0 + b.label->line * 0.5f;
     if (p.x < b.x0 - kAttachGap) {
         return {b.x0 - kAttachGap, first};
     }
@@ -305,7 +305,7 @@ void StackOrder(const std::vector<Block*>& order) {
     float total = 0.0f;
     for (std::size_t i = 0; i < n; i++) {
         off[i] = total;
-        want[i] = order[i]->want_y + order[i]->nudge - kDiagramLabelLine * 0.5f - total;
+        want[i] = order[i]->want_y + order[i]->nudge - order[i]->placed.label->line * 0.5f - total;
         total += order[i]->placed.y1 - order[i]->placed.y0 + kBlockGap;
     }
     total -= kBlockGap;
@@ -357,7 +357,7 @@ float ColumnCost(const std::vector<Block*>& order, const DiagramAnchors& an,
                 rings.push_back(l);
             }
         }
-        const float dy = b->placed.y0 + kDiagramLabelLine * 0.5f - b->want_y;
+        const float dy = b->placed.y0 + b->placed.label->line * 0.5f - b->want_y;
         cost += dy * dy;
     }
     // Past `bound` the rest no longer matters.
@@ -513,7 +513,7 @@ std::vector<DiagramPlaced> LayoutHelpDiagram(const DiagramPage& page, const Diag
         float width = 0.0f, height = 0.0f;
         for (std::size_t i = 0; i < label.lines.size(); i++) {
             width = std::max(width, DiagramLineWidth(label.lines[i], measure));
-            height += kDiagramLabelLine + (label.lines[i].heading && i > 0 ? kDiagramHeadingGap : 0.0f);
+            height += label.line + (label.lines[i].heading && i > 0 ? kDiagramHeadingGap : 0.0f);
         }
         Block b;
         b.placed.label = &label;

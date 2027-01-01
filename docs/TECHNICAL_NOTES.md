@@ -26,11 +26,11 @@ New code, in files of its own:
 
 ## Upstream files changed
 
-The base is Azahar's `2127.0-alpha4` tag. Every change this fork made in a file that exists upstream is marked `AzaharFrame` on or next to the line (the first command below lists them), so that a merge conflict is easy to resolve and the list below is easy to check:
+The base is Azahar's `2127.1.1` tag. Every change this fork made in a file that exists upstream is marked `AzaharFrame` on or next to the line (the first command below lists them), so that a merge conflict is easy to resolve and the list below is easy to check:
 
 ```sh
 git grep -n "AzaharFrame" -- src CMakeLists.txt externals ':!src/frame_xr' ':!src/tests'
-git diff --stat 2127.0-alpha4...HEAD -- src CMakeLists.txt externals ':!src/android'
+git diff --stat 2127.1.1...HEAD -- src CMakeLists.txt externals ':!src/android'
 ```
 
 Files with `AzaharFrame` marks (53 files differ from the tag in `src`, `CMakeLists.txt` and `externals`; these are the ones this fork changed):
@@ -74,7 +74,7 @@ The CitraVR changes that came with the fork and that Azahar for Frame keeps unch
 
 The remotes are `azahar` (azahar-emu/azahar), `citravr` (amwatson/CitraVR) and `origin` (this repository).
 
-**Where it stands.** The branch `steam-frame` last took Azahar 2127.0-alpha4 in the merge commit `c7873cd44` ("Merge Azahar 2127.0-alpha4 into the Steam Frame branch"). Its second parent is Azahar's `e3c916e41`, the commit the `2127.0-alpha4` tag points at. CitraVR master as of that merge is `f71bf657d`.
+**Where it stands.** Azahar 2127.1.1 (stable) came in with the merge commit `3df36cf8e` ("Merge Azahar 2127.1.1 (upstream stable)"). Its second parent is Azahar's `5f885223e`, the commit the `2127.1.1` tag points at. Before it, 2127.0-alpha4 (`e3c916e41`) came in with `c7873cd44`. CitraVR master as of that merge is `f71bf657d`.
 
 **The content-level merge base.** CitraVR carries Azahar's code, but under rewritten commit ids: its history was rebuilt, so `git merge-base citravr/master azahar/master` finds an old commit (`3a4ebb141`) and a plain merge of either side shows a large false difference. That is why the two are never merged the same way:
 
@@ -143,6 +143,8 @@ AZAHAR_VERSION=1.5.0 android/build-apk.sh
 ```
 
 `AZAHAR_ANDROID_FLAVOR=xrelite` builds the XR Elite's (Android 10). `AZAHAR_RELEASE=1` builds it as a release, `AZAHAR_UNSIGNED=1` leaves the APK unsigned. The folders are the `ANDROID_SDK_ROOT`, `ANDROID_NDK_ROOT`, `QT_ANDROID_ROOT`, `QT_HOST_PATH`, `OPENXR_ANDROID_DIR` and `AZAHAR_QUEST_BUILD_DIR` variables. `android/quest-adb.sh install` installs an APK and allows it the `AzaharVR` folder.
+
+`AZAHAR_ANDROID_APP=uprising` for both scripts, and the target `uprising_vr`, make Uprising VR's APK instead. Its manifest, which has the app's id, and its activities are in `android/uprising`: the game and the pages before it have one each, in processes of their own (`src/uprising_vr/android/app.h`).
 
 The APK is Azahar's Qt program as a library (`src/citra_qt/quest_android_main.cpp`), started by `AzaharVrActivity` with Qt's offscreen platform and shown through the headset's OpenXR runtime.
 
@@ -227,6 +229,8 @@ Set these in `~/.local/share/AzaharFrame/session.env` (one `VAR=value` per line)
 | `AZAHARFRAME_IMMERSIVE_FOV`, `_DISTANCE`, `_LOCAL` | `frame_xr/immersive.cpp` | immersive mode tuning (the FOV one overrides the Immersive Game FOV setting), see [IMMERSIVE.md](../src/frame_xr/IMMERSIVE.md) |
 | `AZAHARFRAME_PADS=0` | `frame_xr/input/devices.cpp` | other gamepads stay out of the game in VR (they are still listed in Edit Controls), see [MAPPING.md](../src/frame_xr/input/MAPPING.md#other-gamepads-in-vr-azaharframe-pads) |
 | `AZAHARFRAME_OPENXR_LOADER` | `frame_xr/xr_loader.cpp` | path of an OpenXR loader to use before SteamVR's |
+| `AZAHARVR_DEPTH_SHIFT_MAP=0`, `AZAHARVR_DEPTH_SHIFT_EDGE=<pixels>`, `AZAHARVR_DEPTH_SHIFT_BOX=0`, `AZAHARVR_DEPTH_SHIFT_VIEW=1` | `vk_depth_shift.cpp` | Z-Buffer 3D comparisons: the old single pass per eye without the shift map; how far an edge's near side spreads over the far one in the game's own pixels (default 2, 0 none: the outline drawn around a character moves with it); no layer pixels taken from the layers around them (a text box the colour of the scene under it); the shift drawn as grey, layers green |
+| `AZAHARVR_TEST_HOLO_X=-1..1[@seconds]` | `frame_xr/app.cpp` | holds Window Parallax's head move there (from that many seconds after the first VR frame) (the mock's head stays still). Test builds only |
 | `AZAHARFRAME_ART` | picker, Qt icon | folder with `logo.png` and `icon.png` (default: `art/` next to the program) |
 | `XR_RUNTIME_JSON` | the OpenXR loader | the runtime; the launcher sets SteamVR's when nothing else names one |
 | `QT_SCALE_FACTOR` | Qt | scales the settings window |
@@ -266,7 +270,7 @@ Set these in `~/.local/share/AzaharFrame/session.env` (one `VAR=value` per line)
 | `AZAHARFRAME_DEBUG_STALL=<where>:<ms>[:<s>]` | `common/debug_stall.h` | sleeps `ms` every `s` seconds (default 5) at `tick` (emu thread after a frame, no lock), `submit` (inside the queue lock), `acquire` (XR frame drawn, not yet handed off) or `release` (the handoff thread, before a release). A test, never for playing |
 | `AZAHARFRAME_VMA_BLOCK_MIB` | `vk_instance.cpp` | the size of VMA's memory blocks in MiB (default 32 on the XR device; `0`: VMA's own, 256), to compare |
 | `AZAHARFRAME_TEST_RESOLUTIONS` | `citra_qt.cpp` | sets Internal Resolution at those seconds after start (`20:1,35:4`, seconds:value), as the settings would. For mock runs |
-| `AZAHARFRAME_TEST_SHAPES` | `citra_qt.cpp` | sets Screen Shape at those seconds after start (`20:3,30:0`, seconds:value), as the settings would. For mock runs |
+| `AZAHARFRAME_TEST_SHAPES` | `citra_qt.cpp` | sets Aspect Ratio at those seconds after start (`20:3,30:0`, seconds:value), as the settings would. For mock runs |
 | `AZAHARFRAME_TEST_FLAT_PAD` | `citra_qt/frame_mode.cpp`, `frame_xr/controls.cpp` | a file of gamepad events (`<seconds since start> <control> <value>`; controls a b x y menu view lb rb ls rs up down left right lt rt lx ly rx ry) read instead of SDL's gamepad in flat, and a log line ("xr test: flat: the game sees ...") for each change of what the game is sent. For mock runs |
 | `AZAHARFRAME_TEST_BOOTS`, `AZAHARFRAME_TEST_SECONDS` | `citra_qt.cpp` | boot the listed games (`a.3ds\|b.cci`) in turn, each for that many seconds. For the headless runs |
 

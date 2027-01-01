@@ -199,6 +199,11 @@ public:
      */
     bool TouchPressed(unsigned framebuffer_x, unsigned framebuffer_y);
 
+    /// AzaharVR: a press, or its move, at a place of the bottom screen (0 to 1 from its left top),
+    /// for a program that draws its parts elsewhere (framebuffer_layout.h g_app_touch). False:
+    /// the window's layout has that screen, nothing was done.
+    bool TouchBottom(float x, float y);
+
     /// Signal that a touch released event has occurred (e.g. mouse click released)
     void TouchReleased();
 

@@ -586,6 +586,13 @@ qreal GRenderWindow::windowPixelRatio() const {
 
 std::pair<u32, u32> GRenderWindow::ScaleTouch(const QPointF pos) const {
     const qreal pixel_ratio = windowPixelRatio();
+    if (const auto& layout = GetFramebufferLayout(); !layout.view.Plain()) { // AzaharVR
+        const auto [x, y] = Layout::InPicture(
+            layout.view, static_cast<float>(pos.x() * pixel_ratio),
+            static_cast<float>(pos.y() * pixel_ratio), layout.FrameWidth(), layout.FrameHeight());
+        return {static_cast<u32>(std::max(std::round(x), 0.0f)),
+                static_cast<u32>(std::max(std::round(y), 0.0f))};
+    }
     return {static_cast<u32>(std::max(std::round(pos.x() * pixel_ratio), qreal{0.0})),
             static_cast<u32>(std::max(std::round(pos.y() * pixel_ratio), qreal{0.0}))};
 }
@@ -657,6 +664,8 @@ void GRenderWindow::mousePressEvent(QMouseEvent* event) {
         this->TouchPressed(x, y);
     } else if (event->button() == Qt::RightButton) {
         InputCommon::GetMotionEmu()->BeginTilt(pos.x(), pos.y());
+    } else if (event->button() == Qt::MiddleButton) {
+        InputCommon::GetMotionEmu()->BeginLook(pos.x(), pos.y());
     }
     emit MouseActivity();
 }
@@ -673,6 +682,7 @@ void GRenderWindow::mouseMoveEvent(QMouseEvent* event) {
     const auto [x, y] = ScaleTouch(pos);
     this->TouchMoved(x, y);
     InputCommon::GetMotionEmu()->Tilt(pos.x(), pos.y());
+    InputCommon::GetMotionEmu()->Look(pos.x(), pos.y());
     emit MouseActivity();
 }
 
@@ -688,6 +698,8 @@ void GRenderWindow::mouseReleaseEvent(QMouseEvent* event) {
         this->TouchReleased();
     else if (event->button() == Qt::RightButton)
         InputCommon::GetMotionEmu()->EndTilt();
+    else if (event->button() == Qt::MiddleButton)
+        InputCommon::GetMotionEmu()->EndLook();
     emit MouseActivity();
 }
 
@@ -819,6 +831,12 @@ bool GRenderWindow::InitRenderTarget(bool force_vulkan) {
     BackupGeometry();
 
     return true;
+}
+
+void GRenderWindow::RefreshWindowInfo() {
+    if (child_widget && child_widget->windowHandle()) {
+        window_info = GetWindowSystemInfo(child_widget->windowHandle());
+    }
 }
 
 void GRenderWindow::ReleaseRenderTarget() {
