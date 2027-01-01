@@ -38,7 +38,7 @@ jobs:
           submodules: recursive
           fetch-depth: 0
       - name: Cache the compiler cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.CCACHE_DIR }}
           key: uprising-windows-${{ github.sha }}
@@ -95,6 +95,12 @@ jobs:
             -DENABLE_WEB_SERVICE=OFF
           ninja -k 0 uprising_vr uprising_vr_tests # every error in one run
           ninja uprising_vr_windows_bundle
+      - name: Keep the compiler cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: uprising-windows-${{ github.sha }}-${{ github.run_attempt }}
       - name: Package
         run: |
           wget "https://github.com/KhronosGroup/OpenXR-SDK-Source/releases/download/release-${OPENXR_SDK_VERSION}/openxr_loader_windows-${OPENXR_SDK_VERSION}.zip" -O D:/a/_temp/openxr.zip
