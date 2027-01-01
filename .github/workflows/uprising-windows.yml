@@ -93,7 +93,7 @@ jobs:
             -DENABLE_DISCORD_RPC=OFF \
             -DENABLE_QT_UPDATE_CHECKER=ON \
             -DENABLE_WEB_SERVICE=OFF
-          ninja uprising_vr uprising_vr_tests
+          ninja -k 0 uprising_vr uprising_vr_tests # every error in one run
           ninja uprising_vr_windows_bundle
       - name: Package
         run: |
