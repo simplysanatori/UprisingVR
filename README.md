@@ -150,6 +150,8 @@ https://ko-fi.com/sana748653
 - [UprisingHack](https://github.com/patricksmill/UprisingHack) by fearkov and Patrick Mill: 60 FPS, the one-screen layout, dodging on a button, and mouse, stick and gyro aiming started from their work
 - [Sharkive](https://github.com/FlagBrew/Sharkive) by FlagBrew: cheats
 
+The emulator is the work of hundreds of people. Their full history is in the [Azahar](https://github.com/azahar-emu/azahar) repository.
+
 Everything else is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Licence

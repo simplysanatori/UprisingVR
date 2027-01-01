@@ -37,4 +37,4 @@ Uprising VR is a second program in Azahar VR's source tree. It links Azahar VR's
 
 ## History
 
-The repository starts from Azahar VR 1.6.0 and Azahar 2127.1.1. The work on Uprising VR before 0.1.0 is one commit.
+The repository starts from Azahar VR 1.6.0 and Azahar 2127.1.1. Their history isn't in `main`; it's in their own repositories. The work on Uprising VR before 0.1.0 is one commit.
